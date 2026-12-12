@@ -563,8 +563,8 @@ private struct ScopeBenchView: View {
                 Text(EngineeringFormat.time(t, digits: 3))
                     .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(palette.instrumentMuted),
-                at: CGPoint(x: x, y: plotRect.maxY + 4),
-                anchor: .top
+                at: CGPoint(x: x + (i == 0 ? 4 : 0), y: plotRect.maxY + 4),
+                anchor: i == 0 ? .topLeading : (i == vDivs ? .topTrailing : .top)
             )
         }
         context.stroke(gridPath, with: .color(palette.instrumentGrid), lineWidth: 1)

@@ -1976,39 +1976,90 @@ struct SchematicCanvasView: View {
                 }
             }
 
-            // Component ID & engineering value readout
+            // Component ID & engineering value readout (smart side placement for vertical parts so wires never cross text)
             let labelFont = (store.largeSchematicLabels ? 14.0 : 12.0) * min(max(zoom, 0.65), 1.35)
             let valueFont = (store.largeSchematicLabels ? 12.5 : 10.5) * min(max(zoom, 0.65), 1.35)
             if part.kind != "junction" && labelFont >= 7 {
-                let labelAnchorY = (part.bounds.count == 4 ? part.bounds[1] : part.position.y - 24) + dy - 10
-                let labelPos = worldToScreen(CGPoint(x: centerWorld.x, y: labelAnchorY), size: size)
                 let titleText = part.kind == "net-label" ? (part.label ?? part.id) : part.id
-                context.draw(
-                    Text(titleText)
-                        .font(.system(size: labelFont, weight: .semibold, design: .rounded))
-                        .foregroundStyle(isSelected ? palette.selectionGlow : palette.schematicLabel),
-                    at: labelPos,
-                    anchor: .bottom
-                )
+                let hasTopPin = part.pins.contains { abs($0.x - part.position.x) < 12 && $0.y < part.position.y - 6 }
+                let hasBottomPin = part.pins.contains { abs($0.x - part.position.x) < 12 && $0.y > part.position.y + 6 }
+                let useSideLabels = (hasTopPin && hasBottomPin) && part.kind != "net-label"
+                let hasValText = (part.valueText?.isEmpty == false) && part.kind != "net-label"
 
-                if let val = part.valueText, !val.isEmpty, part.kind != "net-label" {
-                    let valAnchorY = (part.bounds.count == 4 ? part.bounds[3] : part.position.y + 24) + dy + 8
-                    let valPos = worldToScreen(CGPoint(x: centerWorld.x, y: valAnchorY), size: size)
-                    context.draw(
-                        Text(val)
-                            .font(.system(size: valueFont, weight: .medium, design: .monospaced))
-                            .foregroundStyle(palette.schematicValue),
-                        at: valPos,
-                        anchor: .top
-                    )
+                func drawHaloText(_ text: Text, at pt: CGPoint, anchor: UnitPoint) {
+                    let resolved = context.resolve(text)
+                    let sz = resolved.measure(in: CGSize(width: 180, height: 32))
+                    let originX: CGFloat = {
+                        switch anchor {
+                        case .leading, .topLeading, .bottomLeading: return pt.x
+                        case .trailing, .topTrailing, .bottomTrailing: return pt.x - sz.width
+                        default: return pt.x - sz.width * 0.5
+                        }
+                    }()
+                    let originY: CGFloat = {
+                        switch anchor {
+                        case .top, .topLeading, .topTrailing: return pt.y
+                        case .bottom, .bottomLeading, .bottomTrailing: return pt.y - sz.height
+                        default: return pt.y - sz.height * 0.5
+                        }
+                    }()
+                    let bg = CGRect(x: originX - 3, y: originY - 1, width: sz.width + 6, height: sz.height + 2)
+                    context.fill(Path(roundedRect: bg, cornerRadius: 3), with: .color(palette.canvasBackground.opacity(0.84)))
+                    context.draw(resolved, at: pt, anchor: anchor)
                 }
 
-                // Opt-in Live Telemetry Badge cleanly below value text
+                let titleStyled = Text(titleText)
+                    .font(.system(size: labelFont, weight: .semibold, design: .rounded))
+                    .foregroundStyle(isSelected ? palette.selectionGlow : palette.schematicLabel)
+
+                if part.kind == "ground" {
+                    let gndAnchorY = (part.bounds.count == 4 ? part.bounds[3] : part.position.y + 20) + dy + 6
+                    let gndPos = worldToScreen(CGPoint(x: centerWorld.x, y: gndAnchorY), size: size)
+                    drawHaloText(titleStyled, at: gndPos, anchor: .top)
+                } else if useSideLabels {
+                    let sideX = (part.bounds.count == 4 ? part.bounds[2] : part.position.x + 24) + dx + 10
+                    let titlePos = worldToScreen(CGPoint(x: sideX, y: centerWorld.y - (hasValText ? 3 : 0)), size: size)
+                    drawHaloText(titleStyled, at: titlePos, anchor: hasValText ? .bottomLeading : .leading)
+                    if let val = part.valueText, hasValText {
+                        let valPos = worldToScreen(CGPoint(x: sideX, y: centerWorld.y + 3), size: size)
+                        drawHaloText(
+                            Text(val)
+                                .font(.system(size: valueFont, weight: .medium, design: .monospaced))
+                                .foregroundStyle(palette.schematicValue),
+                            at: valPos,
+                            anchor: .topLeading
+                        )
+                    }
+                } else {
+                    let labelAnchorY = (part.bounds.count == 4 ? part.bounds[1] : part.position.y - 24) + dy - 10
+                    let labelPos = worldToScreen(CGPoint(x: centerWorld.x, y: labelAnchorY), size: size)
+                    drawHaloText(titleStyled, at: labelPos, anchor: .bottom)
+
+                    if let val = part.valueText, hasValText {
+                        let valAnchorY = (part.bounds.count == 4 ? part.bounds[3] : part.position.y + 24) + dy + 8
+                        let valPos = worldToScreen(CGPoint(x: centerWorld.x, y: valAnchorY), size: size)
+                        drawHaloText(
+                            Text(val)
+                                .font(.system(size: valueFont, weight: .medium, design: .monospaced))
+                                .foregroundStyle(palette.schematicValue),
+                            at: valPos,
+                            anchor: .top
+                        )
+                    }
+                }
+
+                // Opt-in Live Telemetry Badge cleanly positioned next to part
                 if store.showLiveTelemetryBadges && zoom >= 0.55,
                    let badge = PartTelemetryBadge.resolve(for: part, snapshot: store.snapshot) {
-                    let hasValText = (part.valueText?.isEmpty == false) && part.kind != "net-label"
-                    let badgeWorldY = (part.bounds.count == 4 ? part.bounds[3] : part.position.y + 24) + dy + (hasValText ? 26 : 10)
-                    let badgeCenter = worldToScreen(CGPoint(x: centerWorld.x, y: badgeWorldY), size: size)
+                    let badgeCenter: CGPoint = {
+                        if useSideLabels {
+                            let sideX = (part.bounds.count == 4 ? part.bounds[2] : part.position.x + 24) + dx + 10
+                            return worldToScreen(CGPoint(x: sideX + 26, y: centerWorld.y + (hasValText ? 22 : 12)), size: size)
+                        } else {
+                            let badgeWorldY = (part.bounds.count == 4 ? part.bounds[3] : part.position.y + 24) + dy + (hasValText ? 26 : 10)
+                            return worldToScreen(CGPoint(x: centerWorld.x, y: badgeWorldY), size: size)
+                        }
+                    }()
 
                     let badgeColor: Color = {
                         switch badge.tone {
