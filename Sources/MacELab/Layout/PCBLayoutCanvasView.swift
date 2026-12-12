@@ -274,7 +274,9 @@ struct PCBLayoutCanvasView: View {
             Spacer()
 
             Button {
-                store.activeModal = .pcb3DPreview
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    store.canvasMode = .pcb3D
+                }
             } label: {
                 Label("3D View", systemImage: "cube.transparent")
                     .font(.system(size: 11.5, weight: .semibold))

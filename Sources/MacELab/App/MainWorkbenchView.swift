@@ -100,6 +100,8 @@ struct MainWorkbenchView: View {
                             BreadboardCanvasView(store: store, palette: palette)
                         case .pcb:
                             PCBLayoutCanvasView(store: store, palette: palette)
+                        case .pcb3D:
+                            PCB3DCanvasView(store: store, palette: palette)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -518,8 +520,6 @@ struct MainWorkbenchView: View {
             SaveProjectSheet(store: store, isCopy: isCopy)
         case .helpAndShortcuts:
             HelpAndShortcutsSheet(store: store)
-        case .pcb3DPreview:
-            PCB3DPreviewSheet(store: store)
         case .smartBOM:
             SmartBOMSheet(store: store)
         }

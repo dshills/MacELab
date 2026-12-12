@@ -7,6 +7,7 @@ enum WorkspaceCanvasMode: String, CaseIterable, Identifiable, Codable, Sendable 
     case schematic = "Schematic"
     case breadboard = "Breadboard"
     case pcb = "PCB"
+    case pcb3D = "3D"
 
     var id: String { rawValue }
 
@@ -15,6 +16,7 @@ enum WorkspaceCanvasMode: String, CaseIterable, Identifiable, Codable, Sendable 
         case .schematic: return "scribble.variable"
         case .breadboard: return "rectangle.grid.3x2"
         case .pcb: return "cpu"
+        case .pcb3D: return "cube.transparent"
         }
     }
 }

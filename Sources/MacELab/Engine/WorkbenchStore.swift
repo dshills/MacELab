@@ -45,7 +45,6 @@ enum ActiveSheetModal: Identifiable, Equatable {
     case recordDialog
     case saveProject(isCopy: Bool)
     case helpAndShortcuts
-    case pcb3DPreview
     case smartBOM
 
     var id: String {
@@ -63,7 +62,6 @@ enum ActiveSheetModal: Identifiable, Equatable {
         case .recordDialog: return "record"
         case .saveProject(let copy): return "save-\(copy)"
         case .helpAndShortcuts: return "help"
-        case .pcb3DPreview: return "pcb3d"
         case .smartBOM: return "smartbom"
         }
     }

@@ -257,6 +257,8 @@ private struct MacELabCommands: Commands {
                 .keyboardShortcut("2", modifiers: .command)
             Button("2-Layer PCB Editor") { store?.canvasMode = .pcb }
                 .keyboardShortcut("3", modifiers: .command)
+            Button("3D Board View") { store?.canvasMode = .pcb3D }
+                .keyboardShortcut("4", modifiers: .command)
             Divider()
             Button("Auto-Build Breadboard") {
                 store?.canvasMode = .breadboard
@@ -271,8 +273,6 @@ private struct MacELabCommands: Commands {
                 store?.autoRoutePCB()
             }
             Divider()
-            Button("3D Board Preview…") { store?.activeModal = .pcb3DPreview }
-                .keyboardShortcut("3", modifiers: [.command, .shift])
             Button("Smart Bill of Materials…") { store?.activeModal = .smartBOM }
                 .keyboardShortcut("b", modifiers: [.command, .option])
             Divider()
