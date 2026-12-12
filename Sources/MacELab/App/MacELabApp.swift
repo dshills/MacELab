@@ -249,6 +249,37 @@ private struct MacELabCommands: Commands {
             Button("Manage Sheets…") { store?.activeModal = .manageSheets }
         }
 
+        // Physical Layout Menu
+        CommandMenu("Layout") {
+            Button("Schematic View") { store?.canvasMode = .schematic }
+                .keyboardShortcut("1", modifiers: .command)
+            Button("Breadboard Studio") { store?.canvasMode = .breadboard }
+                .keyboardShortcut("2", modifiers: .command)
+            Button("2-Layer PCB Editor") { store?.canvasMode = .pcb }
+                .keyboardShortcut("3", modifiers: .command)
+            Divider()
+            Button("Auto-Build Breadboard") {
+                store?.canvasMode = .breadboard
+                store?.autoBuildBreadboard()
+            }
+            Button("Auto-Place PCB Footprints") {
+                store?.canvasMode = .pcb
+                store?.autoPlacePCB()
+            }
+            Button("Auto-Route PCB Traces") {
+                store?.canvasMode = .pcb
+                store?.autoRoutePCB()
+            }
+            Divider()
+            Button("3D Board Preview…") { store?.activeModal = .pcb3DPreview }
+                .keyboardShortcut("3", modifiers: [.command, .shift])
+            Button("Smart Bill of Materials…") { store?.activeModal = .smartBOM }
+                .keyboardShortcut("b", modifiers: [.command, .option])
+            Divider()
+            Button("Export Gerber + Drill (.zip)…") { store?.exportGerberZip() }
+            Button("Export 1:1 Printable Layout PDF…") { store?.exportTrueScaleLayoutPDF() }
+        }
+
         // Studio Menu
         CommandMenu("Studio") {
             Button("Fit Circuit to View") { store?.fitRequestCounter += 1 }

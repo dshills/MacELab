@@ -940,4 +940,112 @@ final class MacELabTests: XCTestCase {
         XCTAssertNotNil(capBadge, "Capacitor should resolve a live voltage/charge badge")
         XCTAssertTrue(capBadge?.text.contains("V") == true)
     }
+
+    /// Full Physical Layout Studio verification (Phases 1, 2 & 3):
+    /// Resistor color bands, all 61 footprints, Breadboard Auto-Build & Wiring Check,
+    /// 2-Layer PCB Auto-Place/Auto-Route/Ratsnest/DRC, Smart BOM, Gerber+Excellon ZIP, 1:1 PDF, and persistence.
+    @MainActor
+    func testPhysicalLayoutStudioBreadboardPCBGerbersBOMAndDRC() async throws {
+        // 1. IEC 60062 Resistor Color Bands
+        XCTAssertEqual(ResistorColorBands.description(forOhms: 1000), "Brown–Black–Red–Gold")
+        XCTAssertEqual(ResistorColorBands.description(forOhms: 2200), "Red–Red–Red–Gold")
+        XCTAssertEqual(ResistorColorBands.description(forOhms: 10_000), "Brown–Black–Orange–Gold")
+        XCTAssertEqual(ResistorColorBands.description(forOhms: 470), "Yellow–Violet–Brown–Gold")
+
+        // 2. IPC-2221 ampacity scaling
+        let wLow = PCBAutoLayoutEngine.ipc2221RecommendedWidthMM(currentA: 0.1)
+        let wHigh = PCBAutoLayoutEngine.ipc2221RecommendedWidthMM(currentA: 2.5)
+        XCTAssertGreaterThan(wHigh, wLow)
+        XCTAssertGreaterThanOrEqual(wLow, 0.25)
+
+        let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-layout-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+        let catalog = try XCTUnwrap(store.catalog)
+
+        // 3. Verify Footprint Library maps all 61 component kinds cleanly in both THT & SMD
+        for part in catalog.parts where PhysicalFootprintLibrary.isPhysicalPart(kind: part.kind) {
+            let tht = PhysicalFootprintLibrary.footprint(kind: part.kind, terminals: part.terminals ?? ["1", "2"], style: .tht)
+            let smd = PhysicalFootprintLibrary.footprint(kind: part.kind, terminals: part.terminals ?? ["1", "2"], style: .smd)
+            XCTAssertFalse(tht.pads.isEmpty, "THT footprint for \(part.kind) must have pads")
+            XCTAssertFalse(smd.pads.isEmpty, "SMD footprint for \(part.kind) must have pads")
+        }
+
+        // 4. Breadboard Auto-Build & Continuity Verification across LED, RC, and 555 Flasher
+        for exID in ["led", "rc", "555-flasher"] {
+            _ = await store.runCommand("example.load", params: ["id": .string(exID), "discard_changes": .bool(true)])
+            let bb = BreadboardAutoBuilder.autoBuild(from: store.snapshot)
+            XCTAssertFalse(bb.placements.isEmpty, "Breadboard should place parts for \(exID)")
+            let issues = BreadboardWiringChecker.check(layout: bb, snapshot: store.snapshot)
+            XCTAssertTrue(issues.isEmpty, "Auto-built breadboard for \(exID) should pass wiring check cleanly, got: \(issues.map(\.title))")
+        }
+
+        // Removing a jumper on LED breadboard must be caught by BreadboardWiringChecker
+        _ = await store.runCommand("example.load", params: ["id": .string("led"), "discard_changes": .bool(true)])
+        var brokenBB = BreadboardAutoBuilder.autoBuild(from: store.snapshot)
+        XCTAssertFalse(brokenBB.jumpers.isEmpty)
+        brokenBB.jumpers.removeFirst()
+        let brokenIssues = BreadboardWiringChecker.check(layout: brokenBB, snapshot: store.snapshot)
+        XCTAssertFalse(brokenIssues.isEmpty, "Removing a required breadboard jumper must trigger a wiring check issue")
+
+        // 5. 2-Layer PCB Auto-Place, Ratsnest, Auto-Route & DRC
+        let placedPCB = PCBAutoLayoutEngine.autoPlace(from: store.snapshot)
+        XCTAssertGreaterThanOrEqual(placedPCB.placements.count, 3)
+        let unroutedBefore = PCBAutoLayoutEngine.computeRatsnest(layout: placedPCB, snapshot: store.snapshot)
+        XCTAssertFalse(unroutedBefore.isEmpty, "Unrouted PCB should show ratsnest airwires")
+
+        let routedPCB = PCBAutoLayoutEngine.autoRoute(layout: placedPCB, snapshot: store.snapshot)
+        XCTAssertFalse(routedPCB.traces.isEmpty, "Auto-router should create copper traces")
+        let unroutedAfter = PCBAutoLayoutEngine.computeRatsnest(layout: routedPCB, snapshot: store.snapshot)
+        XCTAssertTrue(unroutedAfter.isEmpty, "Auto-routed LED PCB should have 0 remaining airwires")
+
+        // Moving a part outside the board edge must trigger DRC 'board-edge' error
+        var badEdgePCB = routedPCB
+        badEdgePCB.placements[0].xMM = 0.5
+        let edgeViolations = PCBDrcEngine.runDRC(layout: badEdgePCB, snapshot: store.snapshot)
+        XCTAssertTrue(edgeViolations.contains(where: { $0.code == "board-edge" }))
+
+        // 6. Smart BOM CSV & Markdown
+        let bomRows = SmartBOMGenerator.rows(from: store.snapshot, pcb: routedPCB)
+        XCTAssertFalse(bomRows.isEmpty)
+        let csv = SmartBOMGenerator.csv(rows: bomRows)
+        XCTAssertTrue(csv.contains("Brown–Black–Red–Gold"))
+        let md = SmartBOMGenerator.markdown(title: "LED Circuit", rows: bomRows)
+        XCTAssertTrue(md.contains("# Bill of Materials"))
+
+        // 7. Gerber RS-274X + Excellon Drill + Pure-Swift ZIP + 1:1 True-Scale PDF
+        let gerberBundle = ManufacturingExporter.generateGerbers(title: "LED", layout: routedPCB, snapshot: store.snapshot)
+        XCTAssertEqual(gerberBundle.files.count, 9)
+        let fCuText = String(decoding: try XCTUnwrap(gerberBundle.files.first(where: { $0.name == "F_Cu.gbr" })?.data), as: UTF8.self)
+        XCTAssertTrue(fCuText.contains("%FSLAX46Y46*%"))
+        XCTAssertTrue(fCuText.contains("M02*"))
+        let drlText = String(decoding: try XCTUnwrap(gerberBundle.files.first(where: { $0.name == "drill.drl" })?.data), as: UTF8.self)
+        XCTAssertTrue(drlText.contains("M48"))
+        XCTAssertTrue(drlText.contains("M30"))
+
+        let zipData = ManufacturingExporter.makeGerberZip(title: "LED", layout: routedPCB, snapshot: store.snapshot)
+        XCTAssertEqual(Array(zipData.prefix(4)), [0x50, 0x4B, 0x03, 0x04], "Gerber export must be a valid PKZIP archive")
+
+        let pdfData = ManufacturingExporter.makeTrueScalePDF(title: "LED", layout: routedPCB, snapshot: store.snapshot)
+        XCTAssertTrue(pdfData.prefix(4) == Data("%PDF".utf8), "1:1 Printable Layout must be a valid PDF")
+
+        // 8. Sidecar Layout Persistence round-trip
+        let bundle = SavedPhysicalBundle(breadboard: store.breadboardLayout, pcb: routedPCB)
+        PhysicalLayoutStorage.save(bundle: bundle, key: "test_led", dataDirectory: tmpDir)
+        let loaded = PhysicalLayoutStorage.load(key: "test_led", dataDirectory: tmpDir)
+        XCTAssertEqual(loaded?.pcb.traces.count, routedPCB.traces.count)
+    }
 }

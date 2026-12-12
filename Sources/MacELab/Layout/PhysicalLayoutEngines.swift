@@ -1,0 +1,1365 @@
+import Foundation
+import CoreGraphics
+import SwiftUI
+
+// MARK: - Shared Netlist & Simulation Telemetry Extraction
+
+struct PhysicalNetInfo: Sendable {
+    let terminalToNet: [String: String]
+    let netToTerminals: [String: [String]]
+    let groundNetID: String?
+    let supplyNetID: String?
+    let netPeakCurrentA: [String: Double]
+    let componentPowerW: [String: Double]
+}
+
+enum PhysicalNetlistHelper {
+    static func circuitSignature(for snapshot: WorkbenchSnapshot?) -> String {
+        guard let snap = snapshot else { return "" }
+        let comps = snap.components.filter { PhysicalFootprintLibrary.isPhysicalPart(kind: $0.kind) }
+            .map { "\($0.id):\($0.kind)" }.sorted().joined(separator: ",")
+        let wires = snap.wires.map { "\($0.from)-\($0.to)" }.sorted().joined(separator: ",")
+        return "\(comps)|\(wires)"
+    }
+
+    static func buildNetInfo(from snapshot: WorkbenchSnapshot?) -> PhysicalNetInfo {
+        guard let snap = snapshot else {
+            return PhysicalNetInfo(terminalToNet: [:], netToTerminals: [:], groundNetID: nil, supplyNetID: nil, netPeakCurrentA: [:], componentPowerW: [:])
+        }
+
+        var termToNet: [String: String] = [:]
+        var netToTerms: [String: [String]] = [:]
+
+        if let nets = snap.nets, !nets.isEmpty {
+            for net in nets {
+                let terms = net.terminals ?? []
+                netToTerms[net.id] = terms
+                for t in terms {
+                    termToNet[t] = net.id
+                }
+            }
+        } else {
+            // Derive nets from wires via Union-Find fallback
+            var parent: [String: String] = [:]
+            func find(_ x: String) -> String {
+                if parent[x] == nil { parent[x] = x }
+                if parent[x] == x { return x }
+                let root = find(parent[x]!)
+                parent[x] = root
+                return root
+            }
+            for w in snap.wires where w.connected {
+                let ra = find(w.from), rb = find(w.to)
+                if ra != rb { parent[ra] = rb }
+            }
+            var grouped: [String: [String]] = [:]
+            for t in parent.keys {
+                grouped[find(t), default: []].append(t)
+            }
+            for (idx, (_, terms)) in grouped.sorted(by: { $0.key < $1.key }).enumerated() {
+                let id = "N\(idx + 1)"
+                netToTerms[id] = terms
+                for t in terms { termToNet[t] = id }
+            }
+        }
+
+        // Identify GND net (connected to any ground component) and primary supply net (connected to positive of DC source/battery)
+        var groundNet: String?
+        var supplyNet: String?
+        for comp in snap.components {
+            if comp.kind == "ground" {
+                for t in comp.terminals {
+                    if let n = termToNet["\(comp.id).\(t)"] { groundNet = n }
+                }
+            } else if comp.kind == "dc-source" || comp.kind == "battery" {
+                if let n = termToNet["\(comp.id).positive"] ?? termToNet["\(comp.id).1"] {
+                    if supplyNet == nil { supplyNet = n }
+                }
+            }
+        }
+
+        // Estimate live peak current per net from wire display & scope traces
+        var netCurrent: [String: Double] = [:]
+        if let dispWires = snap.display?.wires {
+            for w in dispWires {
+                guard let curr = w.current, curr.isFinite else { continue }
+                let absI = abs(curr)
+                if let f = w.from, let n = termToNet[f] {
+                    netCurrent[n] = max(netCurrent[n] ?? 0, absI)
+                }
+                if let t = w.to, let n = termToNet[t] {
+                    netCurrent[n] = max(netCurrent[n] ?? 0, absI)
+                }
+            }
+        }
+
+        // Estimate component power dissipation (V * I)
+        var compPower: [String: Double] = [:]
+        let readings = snap.measurementInspection?.readings ?? []
+        var vMap: [String: Double] = [:]
+        var iMap: [String: Double] = [:]
+        for r in readings {
+            guard let val = r.value, val.isFinite else { continue }
+            if r.probe.id.hasPrefix("v:") {
+                vMap[String(r.probe.id.dropFirst(2))] = val
+            } else if r.probe.id.hasPrefix("i:") {
+                iMap[String(r.probe.id.dropFirst(2))] = val
+            }
+        }
+        if let traces = snap.scope?.traces {
+            for tr in traces {
+                let peak = tr.points.compactMap(\.value).map(abs).max() ?? 0
+                if tr.probe.id.hasPrefix("v:") {
+                    let id = String(tr.probe.id.dropFirst(2))
+                    vMap[id] = max(abs(vMap[id] ?? 0), peak)
+                } else if tr.probe.id.hasPrefix("i:") {
+                    let id = String(tr.probe.id.dropFirst(2))
+                    iMap[id] = max(abs(iMap[id] ?? 0), peak)
+                }
+            }
+        }
+        for comp in snap.components {
+            if let v = vMap[comp.id], let i = iMap[comp.id] {
+                compPower[comp.id] = abs(v * i)
+            } else if comp.kind == "resistor", let rVal = comp.value, rVal > 0 {
+                if let i = iMap[comp.id] {
+                    compPower[comp.id] = i * i * rVal
+                } else if let v = vMap[comp.id] {
+                    compPower[comp.id] = (v * v) / rVal
+                }
+            }
+        }
+
+        return PhysicalNetInfo(
+            terminalToNet: termToNet,
+            netToTerminals: netToTerms,
+            groundNetID: groundNet,
+            supplyNetID: supplyNet,
+            netPeakCurrentA: netCurrent,
+            componentPowerW: compPower
+        )
+    }
+
+    static func padWorldPosition(pad: FootprintPad, placement: PCBPlacement) -> PCBPointMM {
+        let rad = Double(placement.rotationDeg) * .pi / 180.0
+        let c = cos(rad), s = sin(rad)
+        let rx = pad.xMM * c - pad.yMM * s
+        let ry = pad.xMM * s + pad.yMM * c
+        return PCBPointMM(x: placement.xMM + rx, y: placement.yMM + ry)
+    }
+}
+
+// MARK: - Breadboard Auto-Builder & Wiring Verification
+
+enum BreadboardAutoBuilder {
+    static let signalWireColors = ["#38BDF8", "#F59E0B", "#A855F7", "#22C55E", "#EC4899", "#14B8A6", "#F97316", "#818CF8"]
+
+    static func autoBuild(from snapshot: WorkbenchSnapshot?) -> BreadboardLayout {
+        guard let snap = snapshot else { return BreadboardLayout() }
+        let physicalComps = snap.components
+            .filter { PhysicalFootprintLibrary.isPhysicalPart(kind: $0.kind) }
+            .sorted { a, b in
+                if abs(a.position.x - b.position.x) > 40 { return a.position.x < b.position.x }
+                return a.position.y < b.position.y
+            }
+
+        let size: BreadboardSize = physicalComps.count > 10 ? .full830 : .half400
+        let maxCol = size.columns
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+
+        var placements: [BreadboardPlacement] = []
+        var usedUpperCols: Set<Int> = []
+        var usedLowerCols: Set<Int> = []
+
+        // 1. Place trench-straddling parts (DIP ICs, tactile buttons) first
+        var cursorTrench = 3
+        var remaining: [ComponentModel] = []
+        for comp in physicalComps {
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: .tht)
+            if fp.straddlesTrench {
+                let span = max(2, fp.breadboardSpanCols)
+                if cursorTrench + span <= maxCol - 1 {
+                    var pinHoles: [String: BreadboardHole] = [:]
+                    let half = max(1, (comp.terminals.count + 1) / 2)
+                    for (idx, term) in comp.terminals.enumerated() {
+                        let isTop = idx >= half
+                        let offset = isTop ? (half - 1 - (idx - half)) : idx
+                        let col = min(maxCol, cursorTrench + offset)
+                        let hole = BreadboardHole(zone: isTop ? .upperStrip : .lowerStrip, col: col, row: isTop ? 4 : 0)
+                        pinHoles[term] = hole
+                        usedUpperCols.insert(col)
+                        usedLowerCols.insert(col)
+                    }
+                    placements.append(BreadboardPlacement(
+                        componentID: comp.id,
+                        pinHoles: pinHoles,
+                        anchorCol: cursorTrench,
+                        isLowerHalf: false,
+                        rotatedVertical: false
+                    ))
+                    cursorTrench += span + 3
+                    continue
+                }
+            }
+            remaining.append(comp)
+        }
+
+        // 2. Place remaining 2-pin and 3-pin parts alternating cleanly between upper & lower halves
+        var upperCursor = 2
+        var lowerCursor = 2
+
+        func findFreeSpan(start: Int, span: Int, used: Set<Int>) -> Int {
+            var c = max(2, start)
+            while c + span <= maxCol - 1 {
+                let range = c...(c + span)
+                if range.allSatisfy({ !used.contains($0) }) {
+                    return c
+                }
+                c += 1
+            }
+            return max(2, min(maxCol - span, start))
+        }
+
+        for (idx, comp) in remaining.enumerated() {
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: .tht)
+            let span = max(1, fp.breadboardSpanCols)
+            let preferLower = (idx % 2 == 1) && (lowerCursor <= upperCursor + 4)
+
+            let zone: BreadboardHole.Zone = preferLower ? .lowerStrip : .upperStrip
+            let startCol = preferLower
+                ? findFreeSpan(start: lowerCursor, span: span, used: usedLowerCols)
+                : findFreeSpan(start: upperCursor, span: span, used: usedUpperCols)
+
+            var pinHoles: [String: BreadboardHole] = [:]
+            let pinRow = preferLower ? 2 : 2
+            let terms = comp.terminals.isEmpty ? ["1", "2"] : comp.terminals
+            if terms.count == 2 {
+                pinHoles[terms[0]] = BreadboardHole(zone: zone, col: startCol, row: pinRow)
+                pinHoles[terms[1]] = BreadboardHole(zone: zone, col: min(maxCol, startCol + span), row: pinRow)
+            } else {
+                for (pIdx, t) in terms.enumerated() {
+                    pinHoles[t] = BreadboardHole(zone: zone, col: min(maxCol, startCol + pIdx), row: pinRow)
+                }
+            }
+
+            for c in startCol...min(maxCol, startCol + span) {
+                if preferLower { usedLowerCols.insert(c) } else { usedUpperCols.insert(c) }
+            }
+            if preferLower {
+                lowerCursor = min(maxCol - 2, startCol + span + 2)
+            } else {
+                upperCursor = min(maxCol - 2, startCol + span + 2)
+            }
+
+            placements.append(BreadboardPlacement(
+                componentID: comp.id,
+                pinHoles: pinHoles,
+                anchorCol: startCol,
+                isLowerHalf: preferLower,
+                rotatedVertical: false
+            ))
+        }
+
+        // 3. Build color-coded jumper wires connecting every schematic net
+        var jumpers: [BreadboardJumper] = []
+        var occupiedHoles: Set<BreadboardHole> = Set(placements.flatMap { $0.pinHoles.values })
+
+        func pickFreeHoleInStrip(near hole: BreadboardHole, preferEdge: Bool = false) -> BreadboardHole {
+            let candidateRows: [Int] = {
+                switch hole.zone {
+                case .upperStrip: return preferEdge ? [0, 1, 2, 3, 4] : [1, 3, 0, 4, 2]
+                case .lowerStrip: return preferEdge ? [4, 3, 2, 1, 0] : [3, 1, 4, 0, 2]
+                default: return [0]
+                }
+            }()
+            for r in candidateRows {
+                let cand = BreadboardHole(zone: hole.zone, col: hole.col, row: r)
+                if !occupiedHoles.contains(cand) {
+                    occupiedHoles.insert(cand)
+                    return cand
+                }
+            }
+            return hole
+        }
+
+        // Lookup terminal -> placed breadboard hole
+        var termToHole: [String: BreadboardHole] = [:]
+        for pl in placements {
+            for (term, hole) in pl.pinHoles {
+                termToHole["\(pl.componentID).\(term)"] = hole
+            }
+        }
+
+        var colorIdx = 0
+        var jumperSeq = 1
+        for (netID, terms) in netInfo.netToTerminals.sorted(by: { $0.key < $1.key }) {
+            let holes = terms.compactMap { termToHole[$0] }
+            guard !holes.isEmpty else { continue }
+
+            // Deduplicate by stripID so terminals already on the same strip don't need a redundant wire
+            var uniqueStrips: [String: BreadboardHole] = [:]
+            for h in holes {
+                if uniqueStrips[h.stripID] == nil {
+                    uniqueStrips[h.stripID] = h
+                }
+            }
+            let stripReps = uniqueStrips.values.sorted { ($0.col, $0.zone.rawValue) < ($1.col, $1.zone.rawValue) }
+
+            let isGround = netID == netInfo.groundNetID
+            let isSupply = netID == netInfo.supplyNetID
+
+            if isGround || isSupply {
+                // Route every pin on GND or +V directly to its nearest power rail!
+                let wireColor = isGround ? "#1E293B" : "#EF4444"
+                var usedTopRail = false
+                var usedBotRail = false
+                for rep in stripReps {
+                    let useTop = rep.zone == .upperStrip
+                    if useTop { usedTopRail = true } else { usedBotRail = true }
+                    let railZone: BreadboardHole.Zone = isGround
+                        ? (useTop ? .topMinus : .bottomMinus)
+                        : (useTop ? .topPlus : .bottomPlus)
+                    let fromHole = pickFreeHoleInStrip(near: rep, preferEdge: true)
+                    let toRail = BreadboardHole(zone: railZone, col: rep.col, row: 0)
+                    occupiedHoles.insert(toRail)
+                    jumpers.append(BreadboardJumper(id: "J\(jumperSeq)", from: fromHole, to: toRail, colorHex: wireColor, netID: netID))
+                    jumperSeq += 1
+                }
+                // Bridge top and bottom rails if both sides use this rail
+                if usedTopRail && usedBotRail {
+                    let bridgeCol = maxCol - (isGround ? 1 : 2)
+                    let topR = BreadboardHole(zone: isGround ? .topMinus : .topPlus, col: bridgeCol, row: 0)
+                    let botR = BreadboardHole(zone: isGround ? .bottomMinus : .bottomPlus, col: bridgeCol, row: 0)
+                    jumpers.append(BreadboardJumper(id: "J\(jumperSeq)", from: topR, to: botR, colorHex: wireColor, netID: netID))
+                    jumperSeq += 1
+                }
+            } else if stripReps.count >= 2 {
+                let wireColor = signalWireColors[colorIdx % signalWireColors.count]
+                colorIdx += 1
+                for i in 0..<(stripReps.count - 1) {
+                    let a = pickFreeHoleInStrip(near: stripReps[i])
+                    let b = pickFreeHoleInStrip(near: stripReps[i + 1])
+                    jumpers.append(BreadboardJumper(id: "J\(jumperSeq)", from: a, to: b, colorHex: wireColor, netID: netID))
+                    jumperSeq += 1
+                }
+            }
+        }
+
+        return BreadboardLayout(
+            size: size,
+            placements: placements,
+            jumpers: jumpers,
+            circuitSignature: PhysicalNetlistHelper.circuitSignature(for: snap)
+        )
+    }
+
+    /// Translates a placed component to a new anchor column / half cleanly.
+    static func movePlacement(_ placement: BreadboardPlacement, toCol newCol: Int, isLowerHalf: Bool, maxCol: Int) -> BreadboardPlacement {
+        var next = placement
+        let dCol = newCol - placement.anchorCol
+        var updatedHoles: [String: BreadboardHole] = [:]
+        for (term, hole) in placement.pinHoles {
+            let shiftedCol = max(1, min(maxCol, hole.col + dCol))
+            let newZone: BreadboardHole.Zone = {
+                if placement.isLowerHalf == isLowerHalf { return hole.zone }
+                switch hole.zone {
+                case .upperStrip: return .lowerStrip
+                case .lowerStrip: return .upperStrip
+                default: return hole.zone
+                }
+            }()
+            updatedHoles[term] = BreadboardHole(zone: newZone, col: shiftedCol, row: hole.row)
+        }
+        next.pinHoles = updatedHoles
+        next.anchorCol = max(1, min(maxCol, newCol))
+        next.isLowerHalf = isLowerHalf
+        return next
+    }
+}
+
+enum BreadboardWiringChecker {
+    /// Compares physical breadboard continuity (strips + jumper wires) against the schematic netlist.
+    static func check(layout: BreadboardLayout, snapshot: WorkbenchSnapshot?) -> [BreadboardIssue] {
+        guard let snap = snapshot else { return [] }
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        var issues: [BreadboardIssue] = []
+
+        // Union-Find over physical breadboard strips connected by jumpers
+        var parent: [String: String] = [:]
+        func find(_ s: String) -> String {
+            if parent[s] == nil { parent[s] = s }
+            if parent[s] == s { return s }
+            let r = find(parent[s]!)
+            parent[s] = r
+            return r
+        }
+        func union(_ a: String, _ b: String) {
+            let ra = find(a), rb = find(b)
+            if ra != rb { parent[ra] = rb }
+        }
+
+        for j in layout.jumpers {
+            union(j.from.stripID, j.to.stripID)
+        }
+
+        // Map each schematic terminal to its physical strip root
+        var termToRoot: [String: String] = [:]
+        var rootToSchematicNets: [String: Set<String>] = [:]
+        var placedIDs: Set<String> = []
+
+        for pl in layout.placements {
+            placedIDs.insert(pl.componentID)
+            // Detect accidental same-strip short across a single 2-pin part!
+            if pl.pinHoles.count == 2 {
+                let strips = Set(pl.pinHoles.values.map(\.stripID))
+                if strips.count == 1 {
+                    issues.append(BreadboardIssue(
+                        severity: "error",
+                        title: "\(pl.componentID) legs are shorted in the same row",
+                        detail: "Both pins of \(pl.componentID) sit in the same connected 5-hole strip (\(pl.pinHoles.values.first?.label ?? "")). Move one pin to a different column.",
+                        highlightComponentID: pl.componentID
+                    ))
+                }
+            }
+            for (term, hole) in pl.pinHoles {
+                let ref = "\(pl.componentID).\(term)"
+                let root = find(hole.stripID)
+                termToRoot[ref] = root
+                if let netID = netInfo.terminalToNet[ref] {
+                    rootToSchematicNets[root, default: []].insert(netID)
+                }
+            }
+        }
+
+        // Check unplaced physical components
+        for comp in snap.components where PhysicalFootprintLibrary.isPhysicalPart(kind: comp.kind) {
+            if !placedIDs.contains(comp.id) {
+                issues.append(BreadboardIssue(
+                    severity: "warning",
+                    title: "\(comp.id) is not placed on the breadboard",
+                    detail: "Click Auto-Build to place \(comp.name) (\(comp.id)) automatically.",
+                    highlightComponentID: comp.id
+                ))
+            }
+        }
+
+        // Check unintended shorts between two different schematic nets
+        for (_, nets) in rootToSchematicNets where nets.count > 1 {
+            let list = nets.sorted().joined(separator: " & ")
+            issues.append(BreadboardIssue(
+                severity: "error",
+                title: "Short circuit between \(list)",
+                detail: "Pins belonging to different schematic nets (\(list)) are electrically joined on the breadboard. Separate their strips or remove the shorting jumper.",
+                highlightComponentID: nil
+            ))
+        }
+
+        // Check missing schematic connections
+        for (netID, terms) in netInfo.netToTerminals.sorted(by: { $0.key < $1.key }) {
+            let placedTerms = terms.filter { termToRoot[$0] != nil }
+            let roots = Set(placedTerms.compactMap { termToRoot[$0] })
+            if roots.count > 1 {
+                let firstPart = placedTerms.first.map { String($0.split(separator: ".").first ?? "") }
+                issues.append(BreadboardIssue(
+                    severity: "warning",
+                    title: "Missing jumper on net \(netID)",
+                    detail: "\(placedTerms.joined(separator: ", ")) should be connected together, but sit on \(roots.count) separate strips.",
+                    highlightComponentID: firstPart
+                ))
+            }
+        }
+
+        return issues
+    }
+}
+
+// MARK: - PCB Auto-Placer, Ratsnest, Starter Auto-Router & Simulation-Aware DRC
+
+enum PCBAutoLayoutEngine {
+    static func autoPlace(from snapshot: WorkbenchSnapshot?, existing: PCBLayout? = nil) -> PCBLayout {
+        guard let snap = snapshot else { return existing ?? PCBLayout() }
+        let physicalComps = snap.components
+            .filter { PhysicalFootprintLibrary.isPhysicalPart(kind: $0.kind) }
+            .sorted { a, b in
+                if abs(a.position.x - b.position.x) > 40 { return a.position.x < b.position.x }
+                return a.position.y < b.position.y
+            }
+
+        let existingStyles = Dictionary(uniqueKeysWithValues: (existing?.placements ?? []).map { ($0.componentID, $0.footprintStyle) })
+        let cols = max(2, min(6, Int(ceil(sqrt(Double(max(1, physicalComps.count)) * 1.35)))))
+        let rows = max(1, Int(ceil(Double(max(1, physicalComps.count)) / Double(cols))))
+
+        let cellW = 19.05 // 7.5 * 2.54 mm
+        let cellH = 17.78 // 7 * 2.54 mm
+        let marginX = 12.0
+        let marginY = 11.0
+        let boardW = max(70.0, (Double(cols) * cellW + marginX * 2).rounded())
+        let boardH = max(50.0, (Double(rows) * cellH + marginY * 2).rounded())
+
+        var placements: [PCBPlacement] = []
+        for (idx, comp) in physicalComps.enumerated() {
+            let col = idx % cols
+            let row = idx / cols
+            let x = snapToGrid(marginX + cellW * (Double(col) + 0.5), grid: 1.27)
+            let y = snapToGrid(marginY + cellH * (Double(row) + 0.5), grid: 1.27)
+            placements.append(PCBPlacement(
+                componentID: comp.id,
+                xMM: x,
+                yMM: y,
+                rotationDeg: 0,
+                footprintStyle: existingStyles[comp.id] ?? .tht
+            ))
+        }
+
+        var layout = existing ?? PCBLayout()
+        layout.widthMM = boardW
+        layout.heightMM = boardH
+        layout.placements = placements
+        layout.traces = []
+        layout.vias = []
+        layout.circuitSignature = PhysicalNetlistHelper.circuitSignature(for: snap)
+        return layout
+    }
+
+    static func snapToGrid(_ v: Double, grid: Double) -> Double {
+        guard grid > 0 else { return v }
+        return (v / grid).rounded() * grid
+    }
+
+    /// Computes Minimum Spanning Tree ratsnest airwires for all unrouted schematic connections.
+    static func computeRatsnest(layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> [PCBRatsnestLine] {
+        guard let snap = snapshot else { return [] }
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
+        let placementsByID = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.componentID, $0) })
+
+        // Map terminalRef -> world pad point
+        var termToPt: [String: PCBPointMM] = [:]
+        for (id, pl) in placementsByID {
+            guard let comp = compsByID[id] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            for pad in fp.pads {
+                termToPt["\(id).\(pad.terminalName)"] = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
+            }
+        }
+
+        var airwires: [PCBRatsnestLine] = []
+
+        for (netID, terms) in netInfo.netToTerminals.sorted(by: { $0.key < $1.key }) {
+            // If 1-click Ground Copper Pour is enabled, all GND pads are connected by the back plane!
+            if layout.groundPourEnabled && netID == netInfo.groundNetID {
+                continue
+            }
+
+            let padPoints = terms.compactMap { termToPt[$0] }
+            guard padPoints.count >= 2 else { continue }
+
+            // Build connectivity groups from existing copper traces + vias on this net
+            let netTraces = layout.traces.filter { $0.netID == netID }
+            let netVias = layout.vias.filter { $0.netID == netID }
+            let connectedComponents = connectedPadClusters(pads: padPoints, traces: netTraces, vias: netVias)
+            guard connectedComponents.count >= 2 else { continue }
+
+            // Prim's MST between disconnected pad clusters
+            var inTree: Set<Int> = [0]
+            var remaining = Set(1..<connectedComponents.count)
+            var edgeIdx = 0
+            while !remaining.isEmpty {
+                var bestPair: (from: PCBPointMM, to: PCBPointMM, targetCluster: Int, dist: Double)?
+                for aCluster in inTree {
+                    for bCluster in remaining {
+                        for pa in connectedComponents[aCluster] {
+                            for pb in connectedComponents[bCluster] {
+                                let d = hypot(pa.x - pb.x, pa.y - pb.y)
+                                if bestPair == nil || d < bestPair!.dist {
+                                    bestPair = (pa, pb, bCluster, d)
+                                }
+                            }
+                        }
+                    }
+                }
+                guard let best = bestPair else { break }
+                airwires.append(PCBRatsnestLine(
+                    id: "\(netID)-\(edgeIdx)",
+                    netID: netID,
+                    from: best.from,
+                    to: best.to
+                ))
+                edgeIdx += 1
+                inTree.insert(best.targetCluster)
+                remaining.remove(best.targetCluster)
+            }
+        }
+        return airwires
+    }
+
+    private static func connectedPadClusters(pads: [PCBPointMM], traces: [PCBTrace], vias: [PCBVia]) -> [[PCBPointMM]] {
+        let n = pads.count
+        var parent = Array(0..<n)
+        func find(_ x: Int) -> Int {
+            var r = x
+            while parent[r] != r { r = parent[r] }
+            var c = x
+            while parent[c] != r { let nxt = parent[c]; parent[c] = r; c = nxt }
+            return r
+        }
+        func union(_ a: Int, _ b: Int) {
+            let ra = find(a), rb = find(b)
+            if ra != rb { parent[ra] = rb }
+        }
+
+        let tol = 0.75
+        // Nodes: 0..<n are pads, n..<(n+traces.count) are traces, rest are vias
+        let total = n + traces.count + vias.count
+        parent = Array(0..<total)
+
+        for (tIdx, tr) in traces.enumerated() {
+            let tNode = n + tIdx
+            for (pIdx, pad) in pads.enumerated() {
+                if traceTouches(trace: tr, point: pad, tolerance: tol) {
+                    union(pIdx, tNode)
+                }
+            }
+            for (vIdx, via) in vias.enumerated() {
+                if traceTouches(trace: tr, point: PCBPointMM(x: via.xMM, y: via.yMM), tolerance: tol) {
+                    union(tNode, n + traces.count + vIdx)
+                }
+            }
+            for tIdx2 in (tIdx + 1)..<traces.count {
+                let tr2 = traces[tIdx2]
+                if tr.layer == tr2.layer, tracesTouch(tr, tr2, tolerance: tol) {
+                    union(tNode, n + tIdx2)
+                }
+            }
+        }
+
+        var clusters: [Int: [PCBPointMM]] = [:]
+        for i in 0..<n {
+            clusters[find(i), default: []].append(pads[i])
+        }
+        return Array(clusters.values)
+    }
+
+    private static func traceTouches(trace: PCBTrace, point: PCBPointMM, tolerance: Double) -> Bool {
+        guard trace.points.count >= 2 else { return false }
+        for i in 0..<(trace.points.count - 1) {
+            if distToSegment(p: point, a: trace.points[i], b: trace.points[i + 1]) <= tolerance + trace.widthMM * 0.5 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func tracesTouch(_ a: PCBTrace, _ b: PCBTrace, tolerance: Double) -> Bool {
+        for pt in a.points {
+            if traceTouches(trace: b, point: pt, tolerance: tolerance) { return true }
+        }
+        for pt in b.points {
+            if traceTouches(trace: a, point: pt, tolerance: tolerance) { return true }
+        }
+        return false
+    }
+
+    /// 1-Click 2-Layer Starter Auto-Router: horizontal on F.Cu, vertical on B.Cu, via at elbows, current-aware trace widths!
+    static func autoRoute(layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> PCBLayout {
+        var next = layout
+        next.traces = []
+        next.vias = []
+
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snapshot)
+        let airwires = computeRatsnest(layout: next, snapshot: snapshot)
+
+        var traceSeq = 1
+        var viaSeq = 1
+        var channelOffsets: [Int: Double] = [:]
+
+        for wire in airwires {
+            let peakI = netInfo.netPeakCurrentA[wire.netID] ?? 0
+            let isPower = wire.netID == netInfo.supplyNetID || wire.netID == netInfo.groundNetID || peakI >= 0.25
+            let widthMM = max(next.defaultTraceWidthMM, isPower ? max(0.65, ipc2221RecommendedWidthMM(currentA: peakI)) : 0.30)
+
+            let a = wire.from
+            let b = wire.to
+            let dx = abs(b.x - a.x)
+            let dy = abs(b.y - a.y)
+
+            if dx < 0.2 {
+                // Pure vertical on B.Cu
+                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .backCopper, widthMM: widthMM, points: [a, b]))
+                traceSeq += 1
+            } else if dy < 0.2 {
+                // Pure horizontal on F.Cu
+                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .frontCopper, widthMM: widthMM, points: [a, b]))
+                traceSeq += 1
+            } else {
+                // Clean L-route with slight staggered channel offset to avoid overlapping parallel tracks
+                let bucket = Int((a.y / 4.0).rounded())
+                let stagger = (channelOffsets[bucket] ?? 0)
+                channelOffsets[bucket] = stagger + 0.9
+                let cornerX = max(4.0, min(next.widthMM - 4.0, b.x))
+                let midY = max(4.0, min(next.heightMM - 4.0, a.y + (stagger.truncatingRemainder(dividingBy: 3.6))))
+                let bend = PCBPointMM(x: cornerX, y: midY)
+
+                // Front copper horizontal run (with 45-degree entry if staggered)
+                var fPts: [PCBPointMM] = [a]
+                if abs(midY - a.y) > 0.1 {
+                    let jogX = a.x + (cornerX >= a.x ? min(1.5, dx * 0.25) : -min(1.5, dx * 0.25))
+                    fPts.append(PCBPointMM(x: jogX, y: midY))
+                }
+                fPts.append(bend)
+                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .frontCopper, widthMM: widthMM, points: fPts))
+                traceSeq += 1
+
+                // Via at bend to hop cleanly to Back Copper for vertical run
+                next.vias.append(PCBVia(id: "V\(viaSeq)", netID: wire.netID, xMM: bend.x, yMM: bend.y, drillMM: 0.4, outerMM: 0.85))
+                viaSeq += 1
+
+                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .backCopper, widthMM: widthMM, points: [bend, b]))
+                traceSeq += 1
+            }
+        }
+        return next
+    }
+
+    /// IPC-2221 external layer (1 oz / 35 µm copper, 10 °C temp rise) recommended trace width in mm.
+    static func ipc2221RecommendedWidthMM(currentA: Double) -> Double {
+        let absI = abs(currentA)
+        guard absI > 0.01 else { return 0.25 }
+        // IPC-2221 external: Area(mil^2) = (I / (0.048 * dT^0.44))^(1 / 0.725), 1 oz = 1.378 mil thickness
+        let areaMil2 = pow(absI / (0.048 * pow(10.0, 0.44)), 1.0 / 0.725)
+        let widthMil = areaMil2 / 1.378
+        let widthMM = widthMil * 0.0254
+        return max(0.25, (widthMM * 20.0).rounded() / 20.0)
+    }
+
+    static func distToSegment(p: PCBPointMM, a: PCBPointMM, b: PCBPointMM) -> Double {
+        let vx = b.x - a.x, vy = b.y - a.y
+        let len2 = vx * vx + vy * vy
+        if len2 < 1e-9 { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * vx + (p.y - a.y) * vy) / len2))
+        return hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy))
+    }
+}
+
+// MARK: - Simulation-Aware Live PCB DRC
+
+enum PCBDrcEngine {
+    static func runDRC(layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> [PCBDrcViolation] {
+        guard let snap = snapshot else { return [] }
+        var violations: [PCBDrcViolation] = []
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
+
+        // 1. Unrouted Airwires
+        let airwires = PCBAutoLayoutEngine.computeRatsnest(layout: layout, snapshot: snap)
+        if !airwires.isEmpty {
+            violations.append(PCBDrcViolation(
+                code: "unrouted-nets",
+                severity: "warning",
+                title: "\(airwires.count) unrouted connection\(airwires.count == 1 ? "" : "s") remaining",
+                action: "Route the yellow airwires using the Trace tool (T), or click Auto-Route to connect them automatically.",
+                locationMM: airwires.first?.from,
+                componentID: nil
+            ))
+        }
+
+        // 2. Parts outside board outline & overlapping courtyards
+        var rects: [(id: String, rect: CGRect, center: PCBPointMM)] = []
+        for pl in layout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let isRotated90 = (abs(pl.rotationDeg) % 180) == 90
+            let w = isRotated90 ? fp.bodyHeightMM : fp.bodyWidthMM
+            let h = isRotated90 ? fp.bodyWidthMM : fp.bodyHeightMM
+            let r = CGRect(x: pl.xMM - w * 0.5, y: pl.yMM - h * 0.5, width: w, height: h)
+            let edgeMargin = 1.5
+            if r.minX < edgeMargin || r.minY < edgeMargin || r.maxX > layout.widthMM - edgeMargin || r.maxY > layout.heightMM - edgeMargin {
+                violations.append(PCBDrcViolation(
+                    code: "board-edge",
+                    severity: "error",
+                    title: "\(pl.componentID) is too close to the board edge",
+                    action: "Move \(pl.componentID) inside the board outline with at least 1.5 mm edge clearance.",
+                    locationMM: PCBPointMM(x: pl.xMM, y: pl.yMM),
+                    componentID: pl.componentID
+                ))
+            }
+            for prev in rects where prev.rect.intersects(r.insetBy(dx: 0.4, dy: 0.4)) {
+                violations.append(PCBDrcViolation(
+                    code: "courtyard-overlap",
+                    severity: "error",
+                    title: "\(pl.componentID) overlaps \(prev.id)",
+                    action: "Move \(pl.componentID) or \(prev.id) so their physical bodies do not collide.",
+                    locationMM: PCBPointMM(x: pl.xMM, y: pl.yMM),
+                    componentID: pl.componentID
+                ))
+            }
+            rects.append((pl.componentID, r, PCBPointMM(x: pl.xMM, y: pl.yMM)))
+        }
+
+        // 3. Copper trace clearance check (< 0.20 mm between different nets on same layer)
+        let minClearanceMM = 0.20
+        var clearanceHits = 0
+        for i in 0..<layout.traces.count {
+            let a = layout.traces[i]
+            guard a.points.count >= 2 else { continue }
+            for j in (i + 1)..<layout.traces.count {
+                let b = layout.traces[j]
+                guard a.layer == b.layer, a.netID != b.netID, b.points.count >= 2 else { continue }
+                let minCenterDist = (a.widthMM + b.widthMM) * 0.5 + minClearanceMM
+                if segmentGap(a.points, b.points) < minCenterDist {
+                    clearanceHits += 1
+                    if clearanceHits <= 3 {
+                        violations.append(PCBDrcViolation(
+                            code: "copper-clearance",
+                            severity: "error",
+                            title: "Copper clearance < 0.20 mm on \(a.layer.rawValue)",
+                            action: "Traces for \(a.netID) and \(b.netID) are too close on \(a.layer.rawValue). Nudge one trace or hop to the opposite layer with a Via.",
+                            locationMM: a.points.first,
+                            componentID: nil
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 4. Simulation-Aware IPC-2221 Current-Capacity Check!
+        for trace in layout.traces {
+            guard let peakI = netInfo.netPeakCurrentA[trace.netID], peakI > 0.25 else { continue }
+            let requiredW = PCBAutoLayoutEngine.ipc2221RecommendedWidthMM(currentA: peakI)
+            if trace.widthMM + 0.02 < requiredW {
+                violations.append(PCBDrcViolation(
+                    code: "ampacity-width",
+                    severity: "warning",
+                    title: "Trace \(trace.id) (\(trace.netID)) is narrow for \(EngineeringFormat.value(peakI, unit: "A"))",
+                    action: "Simulated peak current is \(EngineeringFormat.value(peakI, unit: "A")). Widen this trace from \(String(format: "%.2f", trace.widthMM)) mm to ≥ \(String(format: "%.2f", requiredW)) mm (1 oz copper, 10 °C rise).",
+                    locationMM: trace.points.first,
+                    componentID: nil
+                ))
+            }
+        }
+
+        // 5. Simulation-Aware Resistor Power Dissipation Check (> 0.25 W)
+        for comp in snap.components where comp.kind == "resistor" {
+            if let watts = netInfo.componentPowerW[comp.id], watts > 0.25 {
+                let rec = watts > 0.5 ? "1 W" : "1/2 W"
+                violations.append(PCBDrcViolation(
+                    code: "resistor-power",
+                    severity: "warning",
+                    title: "\(comp.id) dissipates \(EngineeringFormat.value(watts, unit: "W"))",
+                    action: "Standard 1/4 W resistors may overheat here. Use a \(rec) resistor on your physical build.",
+                    locationMM: layout.placements.first(where: { $0.componentID == comp.id }).map { PCBPointMM(x: $0.xMM, y: $0.yMM) },
+                    componentID: comp.id
+                ))
+            }
+        }
+
+        return violations
+    }
+
+    private static func segmentGap(_ ptsA: [PCBPointMM], _ ptsB: [PCBPointMM]) -> Double {
+        var best = Double.greatestFiniteMagnitude
+        for i in 0..<(ptsA.count - 1) {
+            let a1 = ptsA[i], a2 = ptsA[i + 1]
+            for j in 0..<(ptsB.count - 1) {
+                let b1 = ptsB[j], b2 = ptsB[j + 1]
+                if segmentsIntersect(a1, a2, b1, b2) { return 0 }
+                best = min(best, PCBAutoLayoutEngine.distToSegment(p: a1, a: b1, b: b2))
+                best = min(best, PCBAutoLayoutEngine.distToSegment(p: a2, a: b1, b: b2))
+                best = min(best, PCBAutoLayoutEngine.distToSegment(p: b1, a: a1, b: a2))
+                best = min(best, PCBAutoLayoutEngine.distToSegment(p: b2, a: a1, b: a2))
+            }
+        }
+        return best
+    }
+
+    private static func segmentsIntersect(_ p1: PCBPointMM, _ p2: PCBPointMM, _ p3: PCBPointMM, _ p4: PCBPointMM) -> Bool {
+        func ccw(_ a: PCBPointMM, _ b: PCBPointMM, _ c: PCBPointMM) -> Double {
+            (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        }
+        let d1 = ccw(p3, p4, p1), d2 = ccw(p3, p4, p2)
+        let d3 = ccw(p1, p2, p3), d4 = ccw(p1, p2, p4)
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+    }
+}
+
+// MARK: - Smart Bill of Materials (BOM)
+
+enum SmartBOMGenerator {
+    static func rows(from snapshot: WorkbenchSnapshot?, pcb: PCBLayout) -> [SmartBOMRow] {
+        guard let snap = snapshot else { return [] }
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        let styleByID = Dictionary(uniqueKeysWithValues: pcb.placements.map { ($0.componentID, $0.footprintStyle) })
+
+        struct GroupKey: Hashable {
+            let kind: String
+            let valueDisplay: String
+            let footprintID: String
+        }
+
+        var grouped: [GroupKey: (name: String, fpName: String, comps: [ComponentModel], notes: String)] = [:]
+
+        for comp in snap.components where PhysicalFootprintLibrary.isPhysicalPart(kind: comp.kind) {
+            let style = styleByID[comp.id] ?? .tht
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: style)
+            let valStr: String = {
+                if let v = comp.value, let u = comp.unit, !u.isEmpty {
+                    return EngineeringFormat.value(v, unit: u, digits: 3)
+                }
+                if let model = comp.model, !model.isEmpty { return model }
+                return "Standard"
+            }()
+
+            let notes: String = {
+                if comp.kind == "resistor", let ohms = comp.value, ohms > 0 {
+                    return "Color bands: \(ResistorColorBands.description(forOhms: ohms))"
+                }
+                if comp.kind == "led" {
+                    return "Polarized: longer lead = Anode (+), flat edge = Cathode (−)"
+                }
+                if comp.kind == "capacitor", let f = comp.value, f >= 1e-6 {
+                    return "Electrolytic: observe polarity stripe (−)"
+                }
+                if fp.straddlesTrench {
+                    return "Align Pin 1 notch left; straddles breadboard trench"
+                }
+                return comp.model ?? ""
+            }()
+
+            let key = GroupKey(kind: comp.kind, valueDisplay: valStr, footprintID: fp.id)
+            if var entry = grouped[key] {
+                entry.comps.append(comp)
+                grouped[key] = entry
+            } else {
+                grouped[key] = (comp.name, fp.name, [comp], notes)
+            }
+        }
+
+        return grouped.map { key, val in
+            let ids = val.comps.map(\.id).sorted()
+            let peakW = val.comps.compactMap { netInfo.componentPowerW[$0.id] }.max()
+            let rating: String = {
+                if key.kind == "resistor" {
+                    if let w = peakW {
+                        if w > 0.5 { return "≥ 1 W (sim: \(EngineeringFormat.value(w, unit: "W")))" }
+                        if w > 0.20 { return "≥ 1/2 W (sim: \(EngineeringFormat.value(w, unit: "W")))" }
+                        return "1/4 W (sim: \(EngineeringFormat.value(w, unit: "W")))"
+                    }
+                    return "1/4 W (5%)"
+                }
+                if let w = peakW, w > 1e-4 {
+                    return "Sim: \(EngineeringFormat.value(w, unit: "W"))"
+                }
+                return "Standard"
+            }()
+
+            return SmartBOMRow(
+                id: "\(key.kind)-\(key.valueDisplay)-\(key.footprintID)",
+                quantity: val.comps.count,
+                designators: ids,
+                partName: val.name,
+                valueDisplay: key.valueDisplay,
+                footprintName: val.fpName,
+                notes: val.notes,
+                peakPowerW: peakW,
+                recommendedRating: rating
+            )
+        }.sorted { ($0.designators.first ?? "") < ($1.designators.first ?? "") }
+    }
+
+    static func csv(rows: [SmartBOMRow]) -> String {
+        var lines = ["Qty,Designators,Part,Value,Footprint,Rating,Build Notes"]
+        for r in rows {
+            func esc(_ s: String) -> String { "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+            lines.append([
+                "\(r.quantity)",
+                esc(r.designators.joined(separator: " ")),
+                esc(r.partName),
+                esc(r.valueDisplay),
+                esc(r.footprintName),
+                esc(r.recommendedRating),
+                esc(r.notes)
+            ].joined(separator: ","))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    static func markdown(title: String, rows: [SmartBOMRow]) -> String {
+        var out = "# Bill of Materials — \(title)\n\n"
+        out += "| Qty | Designators | Part | Value | Footprint | Rating | Notes |\n"
+        out += "| ---: | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+        for r in rows {
+            out += "| \(r.quantity) | \(r.designators.joined(separator: ", ")) | \(r.partName) | \(r.valueDisplay) | \(r.footprintName) | \(r.recommendedRating) | \(r.notes) |\n"
+        }
+        return out
+    }
+}
+
+// MARK: - Manufacturing Exporter (Gerber RS-274X + Excellon Drill + Pure-Swift ZIP + 1:1 PDF)
+
+enum ManufacturingExporter {
+    struct GerberBundle: Sendable {
+        let files: [(name: String, data: Data)]
+    }
+
+    static func generateGerbers(title: String, layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> GerberBundle {
+        let compsByID = Dictionary(uniqueKeysWithValues: (snapshot?.components ?? []).map { ($0.id, $0) })
+
+        func coord(_ mm: Double) -> Int { Int((mm * 1_000_000.0).rounded()) } // 4.6 mm format
+        func fmtXY(_ x: Double, _ y: Double) -> String {
+            // Flip Y to standard Gerber bottom-left origin
+            "X\(coord(x))Y\(coord(layout.heightMM - y))"
+        }
+
+        func header(_ layerDesc: String) -> String {
+            """
+            G04 MacELab Gerber RS-274X — \(title) (\(layerDesc))*
+            %FSLAX46Y46*%
+            %MOMM*%
+            %LPD*%
+            %ADD10C,0.200000*%
+            %ADD11C,0.350000*%
+            %ADD12C,0.650000*%
+            %ADD13C,1.200000*%
+            %ADD14C,1.800000*%
+            %ADD15R,1.800000X1.800000*%
+            %ADD16C,0.850000*%
+            %ADD17R,1.000000X1.300000*%
+
+            """
+        }
+
+        func apertureForWidth(_ w: Double) -> String {
+            if w >= 1.0 { return "D13*" }
+            if w >= 0.5 { return "D12*" }
+            if w >= 0.28 { return "D11*" }
+            return "D10*"
+        }
+
+        var fCu = header("Front Copper F.Cu")
+        var bCu = header("Back Copper B.Cu")
+        var fMask = header("Front Solder Mask F.Mask")
+        var bMask = header("Back Solder Mask B.Mask")
+        var fSilk = header("Front Silkscreen F.SilkS")
+        var edge = header("Board Outline Edge.Cuts")
+        var drillTools: [(tool: Int, diaMM: Double, holes: [PCBPointMM])] = [
+            (1, 0.40, []), // Vias
+            (2, 0.85, []), // Standard THT leads
+            (3, 1.00, []), // Headers / power pins
+            (4, 3.20, [])  // M3 Mounting holes
+        ]
+
+        // Board Outline (Edge.Cuts)
+        edge += "D10*\n"
+        edge += "\(fmtXY(0, 0))D02*\n"
+        edge += "\(fmtXY(layout.widthMM, 0))D01*\n"
+        edge += "\(fmtXY(layout.widthMM, layout.heightMM))D01*\n"
+        edge += "\(fmtXY(0, layout.heightMM))D01*\n"
+        edge += "\(fmtXY(0, 0))D01*\n"
+
+        // Mounting Holes
+        if layout.mountingHoles {
+            let inset = 4.0
+            let corners = [
+                PCBPointMM(x: inset, y: inset),
+                PCBPointMM(x: layout.widthMM - inset, y: inset),
+                PCBPointMM(x: layout.widthMM - inset, y: layout.heightMM - inset),
+                PCBPointMM(x: inset, y: layout.heightMM - inset)
+            ]
+            drillTools[3].holes.append(contentsOf: corners)
+        }
+
+        // Component Pads, Drills & Silkscreen Courtyards
+        for pl in layout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+
+            // Silkscreen body rectangle
+            let isRot = (abs(pl.rotationDeg) % 180) == 90
+            let bw = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5
+            let bh = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5
+            fSilk += "D10*\n"
+            fSilk += "\(fmtXY(pl.xMM - bw, pl.yMM - bh))D02*\n"
+            fSilk += "\(fmtXY(pl.xMM + bw, pl.yMM - bh))D01*\n"
+            fSilk += "\(fmtXY(pl.xMM + bw, pl.yMM + bh))D01*\n"
+            fSilk += "\(fmtXY(pl.xMM - bw, pl.yMM + bh))D01*\n"
+            fSilk += "\(fmtXY(pl.xMM - bw, pl.yMM - bh))D01*\n"
+
+            for pad in fp.pads {
+                let pt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
+                let ap = pad.isSMD ? "D17*" : (pad.isSquare ? "D15*" : "D14*")
+                fCu += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                fMask += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                if !pad.isSMD {
+                    bCu += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                    bMask += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                    if pad.drillMM >= 0.95 {
+                        drillTools[2].holes.append(pt)
+                    } else {
+                        drillTools[1].holes.append(pt)
+                    }
+                }
+            }
+        }
+
+        // Copper Traces
+        for tr in layout.traces where tr.points.count >= 2 {
+            let ap = apertureForWidth(tr.widthMM)
+            var block = "\(ap)\n\(fmtXY(tr.points[0].x, tr.points[0].y))D02*\n"
+            for pt in tr.points.dropFirst() {
+                block += "\(fmtXY(pt.x, pt.y))D01*\n"
+            }
+            if tr.layer == .frontCopper { fCu += block } else { bCu += block }
+        }
+
+        // Vias
+        for via in layout.vias {
+            let pt = PCBPointMM(x: via.xMM, y: via.yMM)
+            fCu += "D16*\n\(fmtXY(pt.x, pt.y))D03*\n"
+            bCu += "D16*\n\(fmtXY(pt.x, pt.y))D03*\n"
+            drillTools[0].holes.append(pt)
+        }
+
+        fCu += "M02*\n"
+        bCu += "M02*\n"
+        fMask += "M02*\n"
+        bMask += "M02*\n"
+        fSilk += "M02*\n"
+        edge += "M02*\n"
+
+        // Excellon 2 Drill File
+        var drl = "M48\n; MacELab Excellon Drill — \(title)\nMETRIC,TZ\n"
+        for t in drillTools where !t.holes.isEmpty {
+            drl += String(format: "T%dC%.3f\n", t.tool, t.diaMM)
+        }
+        drl += "%\n"
+        for t in drillTools where !t.holes.isEmpty {
+            drl += "T\(t.tool)\n"
+            for h in t.holes {
+                drl += String(format: "X%.3fY%.3f\n", h.x, layout.heightMM - h.y)
+            }
+        }
+        drl += "M30\n"
+
+        let bomRows = SmartBOMGenerator.rows(from: snapshot, pcb: layout)
+        let bomCSV = SmartBOMGenerator.csv(rows: bomRows)
+        let readme = """
+        MacELab 2-Layer PCB Manufacturing Package
+        Project: \(title)
+        Board Size: \(String(format: "%.1f", layout.widthMM)) mm x \(String(format: "%.1f", layout.heightMM)) mm
+        Solder Mask: \(layout.solderMask.rawValue)
+        Ground Pour (B.Cu): \(layout.groundPourEnabled ? "Enabled" : "Disabled")
+
+        Files Included:
+        - F_Cu.gbr       Front Copper
+        - B_Cu.gbr       Back Copper
+        - F_Mask.gbr     Front Solder Mask
+        - B_Mask.gbr     Back Solder Mask
+        - F_SilkS.gbr    Front Silkscreen
+        - Edge_Cuts.gbr  Board Outline
+        - drill.drl      Excellon Drill Holes
+        - BOM.csv        Bill of Materials
+        """
+
+        return GerberBundle(files: [
+            ("F_Cu.gbr", Data(fCu.utf8)),
+            ("B_Cu.gbr", Data(bCu.utf8)),
+            ("F_Mask.gbr", Data(fMask.utf8)),
+            ("B_Mask.gbr", Data(bMask.utf8)),
+            ("F_SilkS.gbr", Data(fSilk.utf8)),
+            ("Edge_Cuts.gbr", Data(edge.utf8)),
+            ("drill.drl", Data(drl.utf8)),
+            ("BOM.csv", Data(bomCSV.utf8)),
+            ("README.txt", Data(readme.utf8))
+        ])
+    }
+
+    /// Packages the Gerber + Drill + BOM files into a valid standard ZIP archive (pure Swift, zero external dependencies).
+    static func makeGerberZip(title: String, layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> Data {
+        let bundle = generateGerbers(title: title, layout: layout, snapshot: snapshot)
+        return PureSwiftZIP.pack(entries: bundle.files)
+    }
+
+    /// Renders a 1:1 True-Scale (72 pt = 25.4 mm) printable PDF of the 2-layer PCB layout for DIY builds or inspection.
+    static func makeTrueScalePDF(title: String, layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> Data {
+        let ptPerMM: CGFloat = 72.0 / 25.4
+        let pageW: CGFloat = max(612, CGFloat(layout.widthMM) * ptPerMM + 120)
+        let pageH: CGFloat = max(792, CGFloat(layout.heightMM) * ptPerMM + 180)
+        var mediaBox = CGRect(x: 0, y: 0, width: pageW, height: pageH)
+
+        let pdfData = NSMutableData()
+        guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            return Data()
+        }
+
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(mediaBox)
+
+        let originX = (pageW - CGFloat(layout.widthMM) * ptPerMM) * 0.5
+        let originY = (pageH - CGFloat(layout.heightMM) * ptPerMM) * 0.5
+        let boardRect = CGRect(x: originX, y: originY, width: CGFloat(layout.widthMM) * ptPerMM, height: CGFloat(layout.heightMM) * ptPerMM)
+
+        func map(_ p: PCBPointMM) -> CGPoint {
+            CGPoint(x: originX + CGFloat(p.x) * ptPerMM, y: originY + CGFloat(layout.heightMM - p.y) * ptPerMM)
+        }
+
+        // Board outline
+        ctx.setStrokeColor(CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1))
+        ctx.setLineWidth(1.2)
+        ctx.stroke(boardRect)
+
+        // Traces
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        for tr in layout.traces where tr.points.count >= 2 {
+            ctx.setStrokeColor(tr.layer == .frontCopper
+                ? CGColor(red: 0.80, green: 0.18, blue: 0.16, alpha: 0.9)
+                : CGColor(red: 0.14, green: 0.42, blue: 0.82, alpha: 0.9))
+            ctx.setLineWidth(max(0.8, CGFloat(tr.widthMM) * ptPerMM))
+            ctx.move(to: map(tr.points[0]))
+            for pt in tr.points.dropFirst() { ctx.addLine(to: map(pt)) }
+            ctx.strokePath()
+        }
+
+        // Component pads & outlines
+        let compsByID = Dictionary(uniqueKeysWithValues: (snapshot?.components ?? []).map { ($0.id, $0) })
+        for pl in layout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let isRot = (abs(pl.rotationDeg) % 180) == 90
+            let bw = CGFloat(isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * ptPerMM
+            let bh = CGFloat(isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * ptPerMM
+            let center = map(PCBPointMM(x: pl.xMM, y: pl.yMM))
+            ctx.setStrokeColor(CGColor(red: 0.25, green: 0.25, blue: 0.28, alpha: 0.8))
+            ctx.setLineWidth(0.7)
+            ctx.stroke(CGRect(x: center.x - bw * 0.5, y: center.y - bh * 0.5, width: bw, height: bh))
+
+            for pad in fp.pads {
+                let pt = map(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl))
+                let pw = CGFloat(pad.padWidthMM) * ptPerMM
+                let ph = CGFloat(pad.padHeightMM) * ptPerMM
+                let padRect = CGRect(x: pt.x - pw * 0.5, y: pt.y - ph * 0.5, width: pw, height: ph)
+                ctx.setFillColor(CGColor(red: 0.78, green: 0.62, blue: 0.20, alpha: 1))
+                if pad.isSquare || pad.isSMD { ctx.fill(padRect) } else { ctx.fillEllipse(in: padRect) }
+                if !pad.isSMD && pad.drillMM > 0 {
+                    let dr = CGFloat(pad.drillMM) * ptPerMM
+                    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                    ctx.fillEllipse(in: CGRect(x: pt.x - dr * 0.5, y: pt.y - dr * 0.5, width: dr, height: dr))
+                }
+            }
+        }
+
+        // Vias
+        for via in layout.vias {
+            let pt = map(PCBPointMM(x: via.xMM, y: via.yMM))
+            let outer = CGFloat(via.outerMM) * ptPerMM
+            let drill = CGFloat(via.drillMM) * ptPerMM
+            ctx.setFillColor(CGColor(red: 0.65, green: 0.52, blue: 0.20, alpha: 1))
+            ctx.fillEllipse(in: CGRect(x: pt.x - outer * 0.5, y: pt.y - outer * 0.5, width: outer, height: outer))
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fillEllipse(in: CGRect(x: pt.x - drill * 0.5, y: pt.y - drill * 0.5, width: drill, height: drill))
+        }
+
+        // 10 mm calibration scale bar below board
+        let scaleY = originY - 34
+        let barW = 10.0 * ptPerMM
+        ctx.setStrokeColor(CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1))
+        ctx.setLineWidth(1.5)
+        ctx.move(to: CGPoint(x: originX, y: scaleY))
+        ctx.addLine(to: CGPoint(x: originX + barW, y: scaleY))
+        ctx.strokePath()
+
+        ctx.endPDFPage()
+        ctx.closePDF()
+        return pdfData as Data
+    }
+}
+
+// MARK: - Pure-Swift Stored ZIP Writer (RFC 1952 / PKZIP 2.0)
+
+enum PureSwiftZIP {
+    static func pack(entries: [(name: String, data: Data)]) -> Data {
+        var archive = Data()
+        var centralDirectory = Data()
+
+        for entry in entries {
+            let nameData = Data(entry.name.utf8)
+            let crc = crc32(entry.data)
+            let size = UInt32(entry.data.count)
+            let localOffset = UInt32(archive.count)
+
+            // Local file header
+            appendUInt32(&archive, 0x04034b50)
+            appendUInt16(&archive, 20) // version needed
+            appendUInt16(&archive, 0)  // flags
+            appendUInt16(&archive, 0)  // method: store
+            appendUInt16(&archive, 0)  // mod time
+            appendUInt16(&archive, 0)  // mod date
+            appendUInt32(&archive, crc)
+            appendUInt32(&archive, size)
+            appendUInt32(&archive, size)
+            appendUInt16(&archive, UInt16(nameData.count))
+            appendUInt16(&archive, 0)  // extra length
+            archive.append(nameData)
+            archive.append(entry.data)
+
+            // Central directory header
+            appendUInt32(&centralDirectory, 0x02014b50)
+            appendUInt16(&centralDirectory, 20) // version made by
+            appendUInt16(&centralDirectory, 20) // version needed
+            appendUInt16(&centralDirectory, 0)
+            appendUInt16(&centralDirectory, 0)
+            appendUInt16(&centralDirectory, 0)
+            appendUInt16(&centralDirectory, 0)
+            appendUInt32(&centralDirectory, crc)
+            appendUInt32(&centralDirectory, size)
+            appendUInt32(&centralDirectory, size)
+            appendUInt16(&centralDirectory, UInt16(nameData.count))
+            appendUInt16(&centralDirectory, 0)
+            appendUInt16(&centralDirectory, 0)
+            appendUInt16(&centralDirectory, 0)
+            appendUInt16(&centralDirectory, 0)
+            appendUInt32(&centralDirectory, 0)
+            appendUInt32(&centralDirectory, localOffset)
+            centralDirectory.append(nameData)
+        }
+
+        let cdOffset = UInt32(archive.count)
+        let cdSize = UInt32(centralDirectory.count)
+        archive.append(centralDirectory)
+
+        // End of central directory record
+        appendUInt32(&archive, 0x06054b50)
+        appendUInt16(&archive, 0)
+        appendUInt16(&archive, 0)
+        appendUInt16(&archive, UInt16(entries.count))
+        appendUInt16(&archive, UInt16(entries.count))
+        appendUInt32(&archive, cdSize)
+        appendUInt32(&archive, cdOffset)
+        appendUInt16(&archive, 0)
+
+        return archive
+    }
+
+    private static func appendUInt16(_ data: inout Data, _ value: UInt16) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendUInt32(_ data: inout Data, _ value: UInt32) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : (crc >> 1)
+            }
+        }
+        return crc ^ 0xFFFFFFFF
+    }
+}

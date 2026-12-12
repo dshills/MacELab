@@ -90,10 +90,19 @@ struct MainWorkbenchView: View {
                     Rectangle().fill(palette.borderSubtle).frame(width: 1)
                 }
 
-                // Center: Schematic Canvas + Resizable Instrument Bench
+                // Center: Active Workspace Canvas (Schematic | Breadboard | 2-Layer PCB) + Resizable Instrument Bench
                 VStack(spacing: 0) {
-                    SchematicCanvasView(store: store, palette: palette)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Group {
+                        switch store.canvasMode {
+                        case .schematic:
+                            SchematicCanvasView(store: store, palette: palette)
+                        case .breadboard:
+                            BreadboardCanvasView(store: store, palette: palette)
+                        case .pcb:
+                            PCBLayoutCanvasView(store: store, palette: palette)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if store.showInstruments {
                         // Precision drag splitter handle
@@ -193,6 +202,34 @@ struct MainWorkbenchView: View {
                     Text("MacELab")
                         .font(.system(size: 14, weight: .bold, design: .rounded))
                 }
+
+                // Workspace Mode Switcher: Schematic | Breadboard | PCB
+                HStack(spacing: 2) {
+                    ForEach(WorkspaceCanvasMode.allCases) { mode in
+                        let active = store.canvasMode == mode
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                store.canvasMode = mode
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: mode.iconName)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(mode.rawValue)
+                                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
+                            .foregroundStyle(active ? palette.accent : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+                .padding(.leading, 4)
             }
 
             Spacer()
@@ -481,6 +518,10 @@ struct MainWorkbenchView: View {
             SaveProjectSheet(store: store, isCopy: isCopy)
         case .helpAndShortcuts:
             HelpAndShortcutsSheet(store: store)
+        case .pcb3DPreview:
+            PCB3DPreviewSheet(store: store)
+        case .smartBOM:
+            SmartBOMSheet(store: store)
         }
     }
 }

@@ -45,6 +45,8 @@ enum ActiveSheetModal: Identifiable, Equatable {
     case recordDialog
     case saveProject(isCopy: Bool)
     case helpAndShortcuts
+    case pcb3DPreview
+    case smartBOM
 
     var id: String {
         switch self {
@@ -61,6 +63,8 @@ enum ActiveSheetModal: Identifiable, Equatable {
         case .recordDialog: return "record"
         case .saveProject(let copy): return "save-\(copy)"
         case .helpAndShortcuts: return "help"
+        case .pcb3DPreview: return "pcb3d"
+        case .smartBOM: return "smartbom"
         }
     }
 }
@@ -165,6 +169,9 @@ final class WorkbenchStore: ObservableObject {
     @Published var showLiveTelemetryBadges: Bool {
         didSet { UserDefaults.standard.set(showLiveTelemetryBadges, forKey: "MacELab.showLiveTelemetryBadges") }
     }
+    @Published var canvasMode: WorkspaceCanvasMode = .schematic
+    @Published var breadboardLayout = BreadboardLayout()
+    @Published var pcbLayout = PCBLayout()
     @Published var activeModal: ActiveSheetModal?
     @Published var toasts: [ToastNotification] = []
     @Published var isBusy = false
@@ -404,6 +411,7 @@ final class WorkbenchStore: ObservableObject {
         if forceFit || generationChanged || sheetChanged {
             fitRequestCounter += 1
         }
+        syncPhysicalLayoutsIfNeeded()
     }
 
     // MARK: - Guarded Command Dispatch
@@ -1327,5 +1335,171 @@ final class WorkbenchStore: ObservableObject {
         audioPlayer = nil
         isPlayingAudio = false
         audioPlayheadProgress = 0
+    }
+
+    // MARK: - Physical Layout Studio (Breadboard, 2-Layer PCB, 3D & Fab Export)
+
+    private var layoutStorageKey: String {
+        if let pid = workspace.projectID, !pid.isEmpty { return "proj_\(pid)" }
+        if let exID = snapshot?.example?.info.id, !exID.isEmpty { return "ex_\(exID)" }
+        return "workspace_active"
+    }
+
+    func syncPhysicalLayoutsIfNeeded() {
+        let sig = PhysicalNetlistHelper.circuitSignature(for: snapshot)
+        guard !sig.isEmpty else { return }
+        if breadboardLayout.circuitSignature == sig && pcbLayout.circuitSignature == sig {
+            return
+        }
+        if let saved = PhysicalLayoutStorage.load(key: layoutStorageKey, dataDirectory: engineManager.dataDirectory),
+           saved.breadboard.circuitSignature == sig,
+           saved.pcb.circuitSignature == sig {
+            breadboardLayout = saved.breadboard
+            pcbLayout = saved.pcb
+            return
+        }
+        breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
+        let placed = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout.placements.isEmpty ? nil : pcbLayout)
+        pcbLayout = PCBAutoLayoutEngine.autoRoute(layout: placed, snapshot: snapshot)
+    }
+
+    func savePhysicalLayouts() {
+        let bundle = SavedPhysicalBundle(breadboard: breadboardLayout, pcb: pcbLayout)
+        PhysicalLayoutStorage.save(bundle: bundle, key: layoutStorageKey, dataDirectory: engineManager.dataDirectory)
+    }
+
+    func autoBuildBreadboard() {
+        breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
+        savePhysicalLayouts()
+        notify("Auto-built breadboard layout")
+    }
+
+    func setBreadboardSize(_ size: BreadboardSize) {
+        breadboardLayout.size = size
+        breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
+        breadboardLayout.size = size
+        savePhysicalLayouts()
+    }
+
+    func moveBreadboardPart(componentID: String, toCol: Int, isLowerHalf: Bool) {
+        guard let idx = breadboardLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
+        breadboardLayout.placements[idx] = BreadboardAutoBuilder.movePlacement(
+            breadboardLayout.placements[idx],
+            toCol: toCol,
+            isLowerHalf: isLowerHalf,
+            maxCol: breadboardLayout.size.columns
+        )
+        savePhysicalLayouts()
+    }
+
+    func addBreadboardJumper(from: BreadboardHole, to: BreadboardHole, colorHex: String) {
+        let nextNum = (breadboardLayout.jumpers.count + 1)
+        breadboardLayout.jumpers.append(BreadboardJumper(id: "J\(nextNum)-\(UUID().uuidString.prefix(4))", from: from, to: to, colorHex: colorHex, netID: nil))
+        savePhysicalLayouts()
+    }
+
+    func removeBreadboardJumper(id: String) {
+        breadboardLayout.jumpers.removeAll { $0.id == id }
+        savePhysicalLayouts()
+    }
+
+    func autoPlacePCB() {
+        pcbLayout = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout)
+        savePhysicalLayouts()
+        notify("Auto-placed \(pcbLayout.placements.count) PCB footprints")
+    }
+
+    func autoRoutePCB() {
+        if pcbLayout.placements.isEmpty {
+            pcbLayout = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout)
+        }
+        pcbLayout = PCBAutoLayoutEngine.autoRoute(layout: pcbLayout, snapshot: snapshot)
+        savePhysicalLayouts()
+        let remaining = PCBAutoLayoutEngine.computeRatsnest(layout: pcbLayout, snapshot: snapshot).count
+        notify("Auto-routed \(pcbLayout.traces.count) traces & \(pcbLayout.vias.count) vias (\(remaining) unrouted)")
+    }
+
+    func movePCBPart(componentID: String, to point: PCBPointMM) {
+        guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
+        pcbLayout.placements[idx].xMM = point.x
+        pcbLayout.placements[idx].yMM = point.y
+        savePhysicalLayouts()
+    }
+
+    func rotatePCBPart(componentID: String) {
+        guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
+        pcbLayout.placements[idx].rotationDeg = (pcbLayout.placements[idx].rotationDeg + 90) % 360
+        savePhysicalLayouts()
+    }
+
+    func setPCBFootprintStyle(componentID: String, style: FootprintStyle) {
+        guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
+        pcbLayout.placements[idx].footprintStyle = style
+        savePhysicalLayouts()
+    }
+
+    func addPCBTrace(netID: String, layer: PCBLayer, points: [PCBPointMM]) {
+        guard points.count >= 2 else { return }
+        let id = "T\(pcbLayout.traces.count + 1)-\(UUID().uuidString.prefix(3))"
+        pcbLayout.traces.append(PCBTrace(id: id, netID: netID, layer: layer, widthMM: pcbLayout.defaultTraceWidthMM, points: points))
+        savePhysicalLayouts()
+    }
+
+    func removePCBTrace(id: String) {
+        pcbLayout.traces.removeAll { $0.id == id }
+        savePhysicalLayouts()
+    }
+
+    func addPCBVia(netID: String, at point: PCBPointMM) {
+        let id = "V\(pcbLayout.vias.count + 1)-\(UUID().uuidString.prefix(3))"
+        pcbLayout.vias.append(PCBVia(id: id, netID: netID, xMM: point.x, yMM: point.y, drillMM: 0.4, outerMM: 0.85))
+        savePhysicalLayouts()
+    }
+
+    func clearPCBTraces() {
+        pcbLayout.traces.removeAll()
+        pcbLayout.vias.removeAll()
+        savePhysicalLayouts()
+        notify("Cleared all copper traces and vias")
+    }
+
+    func exportGerberZip() {
+        let panel = NSSavePanel()
+        panel.title = "Export Gerber + Excellon Drill Package"
+        panel.nameFieldStringValue = "\(documentTitle)-Gerbers.zip"
+        panel.allowedContentTypes = [.zip]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let zipData = ManufacturingExporter.makeGerberZip(title: documentTitle, layout: pcbLayout, snapshot: snapshot)
+        do {
+            try zipData.write(to: url, options: .atomic)
+            notify("Exported fab package \(url.lastPathComponent)")
+        } catch {
+            notify(error.localizedDescription, isError: true)
+        }
+    }
+
+    func shareGerberZip() {
+        let zipData = ManufacturingExporter.makeGerberZip(title: documentTitle, layout: pcbLayout, snapshot: snapshot)
+        do {
+            let staged = try NativeShareService.stageFile(data: zipData, suggestedFilename: "\(documentTitle)-Gerbers.zip")
+            _ = NativeShareService.present(fileURL: staged)
+        } catch {
+            notify(error.localizedDescription, isError: true)
+        }
+    }
+
+    func exportTrueScaleLayoutPDF() {
+        let panel = NSSavePanel()
+        panel.title = "Export 1:1 True-Scale Printable PCB Layout"
+        panel.nameFieldStringValue = "\(documentTitle)-1to1-Layout.pdf"
+        panel.allowedContentTypes = [.pdf]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let pdfData = ManufacturingExporter.makeTrueScalePDF(title: documentTitle, layout: pcbLayout, snapshot: snapshot)
+        do {
+            try pdfData.write(to: url, options: .atomic)
+            notify("Saved 1:1 printable PDF \(url.lastPathComponent)")
+        } catch {
+            notify(error.localizedDescription, isError: true)
+        }
     }
 }
