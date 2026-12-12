@@ -208,7 +208,7 @@ struct PartsSidebarView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Explore Examples")
                                 .font(.system(size: 12.5, weight: .semibold))
-                            Text("\(store.catalog?.examples.count ?? 89) circuits to learn from")
+                            Text("\(store.catalog?.examples.count ?? 90) circuits to learn from")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         }

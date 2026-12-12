@@ -82,7 +82,7 @@ struct ExamplesBrowserSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Explore Example Circuits")
                         .font(.system(size: 17, weight: .bold))
-                    Text("\(store.catalog?.examples.count ?? 89) ready-to-simulate circuits with live vector schematic previews — click any card to load it.")
+                    Text("\(store.catalog?.examples.count ?? 90) ready-to-simulate circuits with live vector schematic previews — click any card to load it.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }

@@ -163,8 +163,13 @@ enum BreadboardAutoBuilder {
                 return a.position.y < b.position.y
             }
 
-        let size: BreadboardSize = physicalComps.count > 10 ? .full830 : .half400
+        let size: BreadboardSize = {
+            if physicalComps.count > 22 { return .dual1660 }
+            if physicalComps.count > 10 { return .full830 }
+            return .half400
+        }()
         let maxCol = size.columns
+        let dense = physicalComps.count > 20
         let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
 
         var placements: [BreadboardPlacement] = []
@@ -197,18 +202,18 @@ enum BreadboardAutoBuilder {
                         isLowerHalf: false,
                         rotatedVertical: false
                     ))
-                    cursorTrench += span + 3
+                    cursorTrench += span + (dense ? 2 : 3)
                     continue
                 }
             }
             remaining.append(comp)
         }
 
-        // 2. Place remaining 2-pin and 3-pin parts alternating cleanly between upper & lower halves
+        // 2. Place remaining 2-pin and 3-pin parts alternating cleanly between upper & lower halves with zero strip collisions
         var upperCursor = 2
         var lowerCursor = 2
 
-        func findFreeSpan(start: Int, span: Int, used: Set<Int>) -> Int {
+        func findFreeSpan(start: Int, span: Int, used: Set<Int>) -> Int? {
             var c = max(2, start)
             while c + span <= maxCol - 1 {
                 let range = c...(c + span)
@@ -217,22 +222,41 @@ enum BreadboardAutoBuilder {
                 }
                 c += 1
             }
-            return max(2, min(maxCol - span, start))
+            // Retry from column 2 in case gaps exist earlier
+            c = 2
+            while c + span <= maxCol - 1 {
+                let range = c...(c + span)
+                if range.allSatisfy({ !used.contains($0) }) {
+                    return c
+                }
+                c += 1
+            }
+            return nil
         }
 
         for (idx, comp) in remaining.enumerated() {
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: .tht)
-            let span = max(1, fp.breadboardSpanCols)
-            let preferLower = (idx % 2 == 1) && (lowerCursor <= upperCursor + 4)
+            let terms = comp.terminals.isEmpty ? ["1", "2"] : comp.terminals
+            let minSpan = max(1, terms.count - 1)
+            let span = dense ? min(max(minSpan, 2), max(minSpan, fp.breadboardSpanCols)) : max(minSpan, fp.breadboardSpanCols)
+            let wantLower = (idx % 2 == 1) && (lowerCursor <= upperCursor + 4)
 
-            let zone: BreadboardHole.Zone = preferLower ? .lowerStrip : .upperStrip
-            let startCol = preferLower
-                ? findFreeSpan(start: lowerCursor, span: span, used: usedLowerCols)
-                : findFreeSpan(start: upperCursor, span: span, used: usedUpperCols)
+            let chosen: (lower: Bool, col: Int) = {
+                if wantLower {
+                    if let c = findFreeSpan(start: lowerCursor, span: span, used: usedLowerCols) { return (true, c) }
+                    if let c = findFreeSpan(start: upperCursor, span: span, used: usedUpperCols) { return (false, c) }
+                } else {
+                    if let c = findFreeSpan(start: upperCursor, span: span, used: usedUpperCols) { return (false, c) }
+                    if let c = findFreeSpan(start: lowerCursor, span: span, used: usedLowerCols) { return (true, c) }
+                }
+                return (wantLower, max(2, min(maxCol - span, wantLower ? lowerCursor : upperCursor)))
+            }()
+
+            let zone: BreadboardHole.Zone = chosen.lower ? .lowerStrip : .upperStrip
+            let startCol = chosen.col
 
             var pinHoles: [String: BreadboardHole] = [:]
-            let pinRow = preferLower ? 2 : 2
-            let terms = comp.terminals.isEmpty ? ["1", "2"] : comp.terminals
+            let pinRow = 2
             if terms.count == 2 {
                 pinHoles[terms[0]] = BreadboardHole(zone: zone, col: startCol, row: pinRow)
                 pinHoles[terms[1]] = BreadboardHole(zone: zone, col: min(maxCol, startCol + span), row: pinRow)
@@ -242,20 +266,21 @@ enum BreadboardAutoBuilder {
                 }
             }
 
+            let gap = dense ? 1 : 2
             for c in startCol...min(maxCol, startCol + span) {
-                if preferLower { usedLowerCols.insert(c) } else { usedUpperCols.insert(c) }
+                if chosen.lower { usedLowerCols.insert(c) } else { usedUpperCols.insert(c) }
             }
-            if preferLower {
-                lowerCursor = min(maxCol - 2, startCol + span + 2)
+            if chosen.lower {
+                lowerCursor = min(maxCol - 2, startCol + span + gap)
             } else {
-                upperCursor = min(maxCol - 2, startCol + span + 2)
+                upperCursor = min(maxCol - 2, startCol + span + gap)
             }
 
             placements.append(BreadboardPlacement(
                 componentID: comp.id,
                 pinHoles: pinHoles,
                 anchorCol: startCol,
-                isLowerHalf: preferLower,
+                isLowerHalf: chosen.lower,
                 rotatedVertical: false
             ))
         }

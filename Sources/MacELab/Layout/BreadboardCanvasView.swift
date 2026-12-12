@@ -800,7 +800,7 @@ struct BreadboardCanvasView: View {
             let usableH = max(240, canvasSize.height - 96)
             // Board spans (columns + 3) pitches wide and 19.5 pitches tall
             let p = min(usableW / CGFloat(columns + 3), usableH / 19.5, 26.0)
-            self.pitch = max(8.5, p)
+            self.pitch = max(5.2, p)
             let bw = (CGFloat(columns) + 2.4) * pitch
             let bh = 18.6 * pitch
             let bx = (canvasSize.width - bw) * 0.5

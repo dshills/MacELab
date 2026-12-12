@@ -431,9 +431,16 @@ enum PhysicalFootprintLibrary {
 enum BreadboardSize: String, Codable, CaseIterable, Identifiable, Sendable {
     case half400 = "400-Tie (Half)"
     case full830 = "830-Tie (Full)"
+    case dual1660 = "1660-Tie (Dual)"
 
     var id: String { rawValue }
-    var columns: Int { self == .half400 ? 30 : 63 }
+    var columns: Int {
+        switch self {
+        case .half400: return 30
+        case .full830: return 63
+        case .dual1660: return 126
+        }
+    }
 }
 
 /// Identifies a single tie-point hole on a solderless breadboard.

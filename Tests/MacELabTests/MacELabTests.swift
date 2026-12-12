@@ -984,8 +984,8 @@ final class MacELabTests: XCTestCase {
             XCTAssertFalse(smd.pads.isEmpty, "SMD footprint for \(part.kind) must have pads")
         }
 
-        // 4. Breadboard Auto-Build & Continuity Verification across LED, RC, and 555 Flasher
-        for exID in ["led", "rc", "555-flasher"] {
+        // 4. Breadboard Auto-Build & Continuity Verification across LED, RC, 555 Flasher, and Full Hi-Fi Class-AB
+        for exID in ["led", "rc", "555-flasher", "full-class-ab"] {
             _ = await store.runCommand("example.load", params: ["id": .string(exID), "discard_changes": .bool(true)])
             let bb = BreadboardAutoBuilder.autoBuild(from: store.snapshot)
             XCTAssertFalse(bb.placements.isEmpty, "Breadboard should place parts for \(exID)")
