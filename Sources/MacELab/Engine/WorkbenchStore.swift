@@ -1,0 +1,1289 @@
+import SwiftUI
+import AppKit
+import AVFoundation
+import UniformTypeIdentifiers
+
+enum CanvasTool: Equatable {
+    case select
+    case wire
+    case pan
+    case place(kind: String)
+
+    var isPlace: Bool {
+        if case .place = self { return true }
+        return false
+    }
+}
+
+enum InspectorTab: String, CaseIterable, Identifiable {
+    case inspect = "Inspect"
+    case simulate = "Simulate"
+    case document = "Document"
+    var id: String { rawValue }
+}
+
+enum InstrumentTab: String, CaseIterable, Identifiable {
+    case scope = "Scope"
+    case spectrum = "Spectrum"
+    case sweep = "Sweep"
+    case tolerances = "Tolerances"
+    case tests = "Tests"
+    var id: String { rawValue }
+}
+
+enum ActiveSheetModal: Identifiable, Equatable {
+    case examples
+    case projects
+    case compareChange(partID: String)
+    case schematicReplay(recordingID: String)
+    case troubleshoot
+    case manageSheets
+    case findInProject
+    case commandPalette(initialCommandID: String? = nil)
+    case agentConnection
+    case diagnosticReport
+    case recordDialog
+    case saveProject(isCopy: Bool)
+    case helpAndShortcuts
+
+    var id: String {
+        switch self {
+        case .examples: return "examples"
+        case .projects: return "projects"
+        case .compareChange(let id): return "compare-\(id)"
+        case .schematicReplay(let id): return "replay-\(id)"
+        case .troubleshoot: return "troubleshoot"
+        case .manageSheets: return "sheets"
+        case .findInProject: return "find"
+        case .commandPalette(let cmd): return "palette-\(cmd ?? "")"
+        case .agentConnection: return "agent"
+        case .diagnosticReport: return "report"
+        case .recordDialog: return "record"
+        case .saveProject(let copy): return "save-\(copy)"
+        case .helpAndShortcuts: return "help"
+        }
+    }
+}
+
+struct ToastNotification: Identifiable, Equatable {
+    let id = UUID()
+    let message: String
+    let isError: Bool
+}
+
+struct LearningStep: Identifiable, Equatable {
+    let id = UUID()
+    let heading: String
+    let body: String
+}
+
+struct LearningActivity: Identifiable, Equatable {
+    let id: String
+    let exampleID: String
+    let title: String
+    let subtitle: String
+    let icon: String
+    let steps: [LearningStep]
+
+    static let all: [LearningActivity] = [
+        LearningActivity(
+            id: "led",
+            exampleID: "led",
+            title: "Make a Light Change",
+            subtitle: "Voltage, current, and resistance with an LED",
+            icon: "lightbulb.led.fill",
+            steps: [
+                LearningStep(heading: "Meet the circuit", body: "This ready-made circuit has a supply, a resistor, and an LED (a small light). Voltage, measured in volts (V), pushes charge around the circuit. Current, measured in amperes (A), is the flow of charge."),
+                LearningStep(heading: "Find the current", body: "Select the LED on the drawing. Read its current in the Inspector. A value in mA means milliamperes: 1 mA is one thousandth of an ampere. You do not need to calculate it."),
+                LearningStep(heading: "Change one thing", body: "Select R1, the resistor. In Resistance, replace 1 kΩ with 2 kΩ and press Return or Apply. Resistance limits current; kΩ means thousands of ohms."),
+                LearningStep(heading: "Compare and keep your work", body: "Select the LED again — its current is now lower! Choose Save Project (⌘S) to keep this circuit in your library.")
+            ]
+        ),
+        LearningActivity(
+            id: "rc",
+            exampleID: "rc",
+            title: "Watch a Capacitor Charge",
+            subtitle: "Energy storage and smooth RC curves on the Scope",
+            icon: "waveform.path.ecg",
+            steps: [
+                LearningStep(heading: "Meet the circuit", body: "R means resistor and C means capacitor. A capacitor stores electrical charge. This example lets you watch its voltage change smoothly over time in the Scope below."),
+                LearningStep(heading: "Watch the trace", body: "Click Restart Simulation, then Resume if paused. The voltage rises smoothly rather than jumping immediately. Spacebar pauses and resumes live time."),
+                LearningStep(heading: "Slow the change", body: "Select C1 and change Capacitance from 1 µF to 2 µF, then Apply. µF means microfarads. Restart to compare — the larger capacitor takes longer to charge."),
+                LearningStep(heading: "Keep an experiment", body: "Click Record in the Scope bar to capture a full run. Once completed, scrub through exact samples or open Replay on Schematic to visualize the charge flow!")
+            ]
+        ),
+        LearningActivity(
+            id: "bridge",
+            exampleID: "discrete-hbridge",
+            title: "See Current Reverse",
+            subtitle: "Four-MOSFET H-bridge driving a load in two directions",
+            icon: "arrow.left.arrow.right.circle.fill",
+            steps: [
+                LearningStep(heading: "Meet the circuit", body: "An H-bridge uses four MOSFET switches to reverse the voltage across a load (RL) using just one power supply. You don't need to memorize every transistor to explore the result."),
+                LearningStep(heading: "Watch the load", body: "Select RL. Its voltage and current are signed: a minus sign simply means current flows in the opposite direction to the reference arrow."),
+                LearningStep(heading: "Capture both directions", body: "Click Record in the Scope, set Duration to 40 ms and Sample interval to 1 ms, then Start Recording. This captures both directions cleanly."),
+                LearningStep(heading: "Compare the result", body: "Use the Scope playback scrubber to compare load voltage before and after 20 ms — watch the sign flip as the H-bridge reverses! Save your project to keep the recording.")
+            ]
+        )
+    ]
+}
+
+@MainActor
+final class WorkbenchStore: ObservableObject {
+    let engineManager: EngineProcessManager
+    let persistCookie: Bool
+    private let ownsEngineLifecycle: Bool
+    private(set) var client: ELabClient?
+
+    // Connection & core backend state
+    @Published var isConnected = false
+    @Published var startupError: String?
+    @Published var catalog: CatalogResponse?
+    @Published var snapshot: WorkbenchSnapshot?
+    @Published var scene: SceneModel?
+    @Published var workspace: WorkspaceInfo = WorkspaceInfo()
+    @Published var agent: AgentStatus = AgentStatus()
+    @Published var projectsList: [ProjectEntry] = []
+    @Published var historyList: [ProjectEntry] = []
+
+    // UI state
+    @Published var appearance: AppAppearance {
+        didSet { UserDefaults.standard.set(appearance.rawValue, forKey: "MacELab.appearance") }
+    }
+    @Published var activeTool: CanvasTool = .select
+    @Published var placementRotation: Int = 0
+    @Published var selectedIDs: Set<String> = []
+    @Published var wireStartPin: String?
+    @Published var inspectorTab: InspectorTab = .inspect
+    @Published var instrumentTab: InstrumentTab = .scope
+    @Published var showSidebar = true
+    @Published var showInspector = true
+    @Published var showInstruments = true
+    @Published var instrumentHeight: CGFloat = 270
+    @Published var largeSchematicLabels = false
+    @Published var highContrastSchematic = false
+    @Published var activeModal: ActiveSheetModal?
+    @Published var toasts: [ToastNotification] = []
+    @Published var isBusy = false
+
+    // Learning guide state
+    @Published var activeLesson: LearningActivity?
+    @Published var activeLessonStep: Int = 0
+
+    // Viewport signaling
+    @Published var fitRequestCounter: Int = 0
+    @Published var zoomRequestDelta: Double = 0
+    @Published var focusTargetPoint: ELabPoint?
+
+    // Cross-panel hover linking (Canvas <-> Scope)
+    @Published var hoveredScopeProbeID: String?
+    @Published var hoveredCanvasObjectID: String?
+
+    // Native audio playback & rendered waveform visualization
+    @Published var isPlayingAudio = false
+    @Published var audioWaveformPeaks: [Float] = []
+    @Published var audioPlayheadProgress: Double = 0
+    private var audioPlayer: AVAudioPlayer?
+    private var audioElectricalRevision: UInt64?
+    private var loadedAudioID: String?
+    private var cachedAudioWAV: Data?
+    private var audioPlayheadTask: Task<Void, Never>?
+
+    // Unsaved-changes confirmation state
+    @Published var pendingDiscardPrompt: (title: String, message: String, action: () async -> Void)?
+
+    // Internal sync tracking
+    private var instanceID: String?
+    private var sceneToken: String?
+    private var lastGeneration: UInt64?
+    private var pollTask: Task<Void, Never>?
+    private var commandQueueTail: Task<Void, Never>?
+    private var busyCount: Int = 0
+
+    init(
+        engineManager: EngineProcessManager? = nil,
+        persistCookie: Bool = true,
+        ownsEngineLifecycle: Bool = true
+    ) {
+        self.engineManager = engineManager ?? EngineProcessManager()
+        self.persistCookie = persistCookie
+        self.ownsEngineLifecycle = ownsEngineLifecycle
+        let saved = UserDefaults.standard.string(forKey: "MacELab.appearance") ?? AppAppearance.apollo.rawValue
+        self.appearance = AppAppearance(rawValue: saved) ?? .apollo
+    }
+
+    // MARK: - Lifecycle
+
+    func bootstrap() async {
+        startupError = nil
+        do {
+            let url = try await engineManager.start()
+            let apiClient = ELabClient(
+                baseURL: url,
+                dataDirectory: engineManager.dataDirectory,
+                persistCookie: persistCookie
+            )
+            self.client = apiClient
+            let cat = try await apiClient.fetchCatalog()
+            self.catalog = cat
+            if let initial = try await apiClient.fetchState() {
+                applyEnvelope(initial, forceFit: true)
+            }
+            self.isConnected = true
+            startPollingLoop()
+            await refreshProjects()
+        } catch {
+            self.startupError = error.localizedDescription
+            self.isConnected = false
+        }
+    }
+
+    /// Detaches this window's polling & audio playback cleanly without stopping a shared engine.
+    func detachWindow() {
+        pollTask?.cancel()
+        pollTask = nil
+        stopAudioPlayback()
+    }
+
+    func shutdown() {
+        detachWindow()
+        if ownsEngineLifecycle {
+            engineManager.shutdownGracefully()
+        }
+    }
+
+    private func startPollingLoop() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let delayNs = self.pollingIntervalNanoseconds()
+                try? await Task.sleep(nanoseconds: delayNs)
+                if Task.isCancelled { break }
+                if !self.isBusy {
+                    await self.pollOnce()
+                }
+            }
+        }
+    }
+
+    private func pollingIntervalNanoseconds() -> UInt64 {
+        guard let snap = snapshot else { return 300_000_000 }
+        let hasActiveOp = (snap.operations ?? []).contains { $0.status == "running" || $0.status == "queued" }
+        let hasActiveSweep = (snap.dcSweep?.operations ?? []).contains { $0.status == "running" || $0.status == "queued" }
+        let hasActiveAudio = snap.audio?.status == "running" || snap.audio?.status == "queued"
+        let hasActiveTolerance = snap.tolerance?.status == "running" || snap.tolerance?.status == "queued"
+        let playingRecording = snap.recording?.playing == true
+        let liveRunning = !snap.paused && snap.status == "running"
+        let liveFFTActive = snap.spectrum?.live?.settings.enabled == true && snap.spectrum?.live?.settings.hold != true
+        if liveRunning || playingRecording || hasActiveOp || hasActiveSweep || hasActiveAudio || hasActiveTolerance || liveFFTActive {
+            return 65_000_000 // ~15 Hz smooth live updates
+        }
+        return 450_000_000
+    }
+
+    func pollOnce(force: Bool = false) async {
+        guard let client else { return }
+        do {
+            let afterRev = force ? nil : snapshot?.revision
+            let env = try await client.fetchState(
+                after: afterRev,
+                sceneToken: force ? nil : sceneToken,
+                instanceID: force ? nil : instanceID,
+                checkpoint: workspace.autosavedAt,
+                storageError: workspace.error,
+                agentEnabled: agent.enabled
+            )
+            if let env {
+                applyEnvelope(env, forceFit: false)
+            }
+        } catch {
+            // Silent on transient poll hiccups unless engine died
+            if !engineManager.isRunning {
+                isConnected = false
+                startupError = engineManager.lastError ?? error.localizedDescription
+            }
+        }
+    }
+
+    private func applyEnvelope(_ env: StateEnvelope, forceFit: Bool) {
+        var nextState = env.state
+        if let ws = env.workspace {
+            if ws.recovered {
+                nextState.document.dirty = true
+            }
+        }
+
+        // Reject stale out-of-order poll responses so an in-flight poll can NEVER roll back
+        // a newer command_revision or presentation revision!
+        let sameInstance = (instanceID == nil || env.instanceID == nil || env.instanceID == instanceID)
+        if sameInstance, let current = self.snapshot {
+            if nextState.revision < current.revision {
+                return
+            }
+            if nextState.document.generation == current.document.generation && nextState.commandRevision < current.commandRevision {
+                return
+            }
+        }
+
+        if let ws = env.workspace {
+            self.workspace = ws
+        }
+        if let ag = env.agent {
+            self.agent = ag
+        }
+        if let inst = env.instanceID {
+            self.instanceID = inst
+        }
+        if let tok = env.sceneToken {
+            self.sceneToken = tok
+        }
+
+        // Invalidate audio if electrical state changed
+        if let audioRev = audioElectricalRevision, let nextRev = nextState.electricalRevision, audioRev != nextRev {
+            stopAudioPlayback()
+            audioWaveformPeaks = []
+            loadedAudioID = nil
+            cachedAudioWAV = nil
+        }
+
+        // Automatically fetch waveform preview peaks once an audio render finishes (never autoplays!)
+        if let audio = nextState.audio, audio.status == "completed", audio.sourceCurrent == true, let id = audio.id, id != loadedAudioID {
+            loadedAudioID = id
+            Task { [weak self] in
+                await self?.loadRenderedAudioWaveform(id: id)
+            }
+        } else if nextState.audio == nil || nextState.audio?.sourceCurrent == false {
+            if !audioWaveformPeaks.isEmpty {
+                audioWaveformPeaks = []
+                loadedAudioID = nil
+                cachedAudioWAV = nil
+            }
+        }
+
+        let generationChanged = lastGeneration != nil && lastGeneration != nextState.document.generation
+        let sheetChanged = snapshot?.activeSheet != nextState.activeSheet
+        lastGeneration = nextState.document.generation
+
+        if let fullScene = env.scene {
+            self.scene = fullScene
+        } else if let live = env.sceneLive, var currentScene = self.scene {
+            currentScene.markers = live.markers
+            if let liveParts = live.parts, !liveParts.isEmpty {
+                let byID = Dictionary(uniqueKeysWithValues: liveParts.map { ($0.id, $0) })
+                for idx in currentScene.parts.indices {
+                    if let updated = byID[currentScene.parts[idx].id] {
+                        currentScene.parts[idx].paths = updated.paths
+                        currentScene.parts[idx].lit = updated.lit
+                    }
+                }
+            }
+            self.scene = currentScene
+        }
+
+        self.snapshot = nextState
+
+        // Sync selection when backend changes selected ID
+        if let backendSel = nextState.selected, !backendSel.isEmpty {
+            if selectedIDs.count <= 1 && selectedIDs.first != backendSel {
+                selectedIDs = [backendSel]
+            }
+        } else if generationChanged {
+            selectedIDs.removeAll()
+        }
+
+        // Close learning guide if user loaded a different example
+        if let lesson = activeLesson, nextState.example?.info.id != lesson.exampleID {
+            activeLesson = nil
+        }
+
+        if forceFit || generationChanged || sheetChanged {
+            fitRequestCounter += 1
+        }
+    }
+
+    // MARK: - Guarded Command Dispatch
+
+    var currentGuards: (revision: UInt64, generation: UInt64)? {
+        guard let snap = snapshot else { return nil }
+        return (snap.commandRevision, snap.document.generation)
+    }
+
+    @discardableResult
+    func runCommand(_ name: String, params: [String: JSONValue] = [:], toastMessage: String? = nil, silentError: Bool = false) async -> CommandEnvelope? {
+        // Strictly serialize commands so rapid clicks (e.g. palette -> bolt) always observe
+        // the updated command_revision from the prior command before dispatching.
+        let previous = commandQueueTail
+        let ticket = Task<CommandEnvelope?, Never> { @MainActor in
+            if let previous {
+                await previous.value
+            }
+            return await self.executeCommandSerialized(name, params: params, toastMessage: toastMessage, silentError: silentError)
+        }
+        commandQueueTail = Task<Void, Never> { @MainActor in
+            _ = await ticket.value
+        }
+        return await ticket.value
+    }
+
+    private func executeCommandSerialized(_ name: String, params: [String: JSONValue], toastMessage: String?, silentError: Bool) async -> CommandEnvelope? {
+        guard let client else {
+            notify("Workbench is still connecting.", isError: true)
+            return nil
+        }
+        let capability = catalog?.commands.first(where: { $0.id == name })
+        let isMutation = capability?.mutation ?? true
+
+        busyCount += 1
+        isBusy = true
+        defer {
+            busyCount = max(0, busyCount - 1)
+            isBusy = busyCount > 0
+        }
+
+        let observedGen = snapshot?.document.generation
+
+        for attempt in 0..<2 {
+            do {
+                let env = try await client.sendCommand(
+                    name,
+                    params: params,
+                    isMutation: isMutation,
+                    expectedRevision: snapshot?.commandRevision,
+                    expectedGeneration: snapshot?.document.generation
+                )
+                if let scene = env.scene,
+                   let resultVal = env.result,
+                   let data = try? JSONEncoder().encode(resultVal),
+                   let nextSnap = try? JSONDecoder().decode(WorkbenchSnapshot.self, from: data) {
+                    let synth = StateEnvelope(
+                        state: nextSnap,
+                        workspace: env.workspace ?? workspace,
+                        agent: env.agent ?? agent,
+                        instanceID: env.instanceID ?? instanceID,
+                        sceneToken: env.sceneToken ?? sceneToken,
+                        scene: scene,
+                        sceneLive: nil
+                    )
+                    applyEnvelope(synth, forceFit: false)
+                } else {
+                    await pollOnce(force: true)
+                }
+                if let msg = toastMessage {
+                    notify(msg, isError: false)
+                }
+                return env
+            } catch let ELabClientError.commandError(code, _, _) where code == "conflict" && attempt == 0 {
+                // Refresh once and retry cleanly ONLY if the document generation is unchanged.
+                await pollOnce(force: true)
+                if let expectedGen = observedGen, snapshot?.document.generation == expectedGen {
+                    continue
+                }
+                if !silentError {
+                    notify("The circuit changed before this action could run. Please try again.", isError: true)
+                }
+                return nil
+            } catch {
+                if !silentError {
+                    notify(error.localizedDescription, isError: true)
+                }
+                return nil
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Computed Helpers
+
+    var activeScope: ScopeState? {
+        if let rec = snapshot?.recording, rec.viewing {
+            return rec.scope
+        }
+        return snapshot?.scope
+    }
+
+    var isViewingRecording: Bool {
+        snapshot?.recording?.viewing == true
+    }
+
+    var documentTitle: String {
+        if !workspace.name.isEmpty {
+            return workspace.name
+        }
+        if let exampleTitle = snapshot?.example?.info.title, !exampleTitle.isEmpty {
+            return exampleTitle
+        }
+        return "Untitled Circuit"
+    }
+
+    var isDirty: Bool {
+        (snapshot?.document.dirty ?? false) || workspace.recovered
+    }
+
+    var selectedComponent: ComponentModel? {
+        guard let id = snapshot?.selected, !id.isEmpty else { return nil }
+        return snapshot?.components.first(where: { $0.id == id })
+    }
+
+    var selectedScenePart: ScenePart? {
+        guard let id = snapshot?.selected, !id.isEmpty else { return nil }
+        return scene?.parts.first(where: { $0.id == id })
+    }
+
+    var selectedWire: WireModel? {
+        guard let id = snapshot?.selected, !id.isEmpty else { return nil }
+        return snapshot?.wires.first(where: { $0.id == id })
+    }
+
+    var sheetBreadcrumbs: [SheetModel] {
+        guard let sheets = snapshot?.sheets, !sheets.isEmpty else {
+            return [SheetModel(id: "", name: "Main", parent: nil, template: nil)]
+        }
+        let activeID = snapshot?.activeSheet ?? ""
+        var chain: [SheetModel] = []
+        var cursor = activeID
+        var visited: Set<String> = []
+        while !cursor.isEmpty, !visited.contains(cursor), let sheet = sheets.first(where: { $0.id == cursor }) {
+            visited.insert(cursor)
+            chain.append(sheet)
+            cursor = sheet.parent ?? ""
+        }
+        chain.append(SheetModel(id: "", name: "Main", parent: nil, template: nil))
+        return chain.reversed()
+    }
+
+    /// Returns the component ID associated with a Scope probe ID (e.g. "v:C1" or "v:R1.1" -> "C1" / "R1").
+    func componentID(forProbeID probeID: String?) -> String? {
+        guard let probeID, !probeID.isEmpty else { return nil }
+        let body: String
+        if probeID.hasPrefix("v:") || probeID.hasPrefix("i:") {
+            body = String(probeID.dropFirst(2))
+        } else {
+            body = probeID
+        }
+        return body.split(separator: ".").first.map(String.init)
+    }
+
+    /// Returns the trace accent color if a component or wire is currently hovered from the Scope.
+    func hoveredScopeTraceIndex(forComponentID compID: String) -> Int? {
+        guard let hoveredProbe = hoveredScopeProbeID,
+              componentID(forProbeID: hoveredProbe) == compID,
+              let traces = activeScope?.traces else { return nil }
+        return traces.firstIndex(where: { $0.probe.id == hoveredProbe })
+    }
+
+    /// Returns whether a Scope trace corresponds to the currently hovered canvas object.
+    func isTraceHighlightedByCanvasHover(_ probeID: String) -> Bool {
+        guard let hoveredObj = hoveredCanvasObjectID, !hoveredObj.isEmpty else { return false }
+        if componentID(forProbeID: probeID) == hoveredObj { return true }
+        if let wire = snapshot?.wires.first(where: { $0.id == hoveredObj }) {
+            let fromID = String(wire.from.split(separator: ".").first ?? "")
+            let toID = String(wire.to.split(separator: ".").first ?? "")
+            let probeComp = componentID(forProbeID: probeID)
+            return probeComp == fromID || probeComp == toID
+        }
+        return false
+    }
+
+    /// Quick live reading summary (voltage / current) for a component from latest scope traces or wire display.
+    func liveSummary(forPartID partID: String) -> (voltage: String?, current: String?) {
+        var vStr: String?
+        var iStr: String?
+        if let traces = snapshot?.scope?.traces {
+            for trace in traces {
+                guard let last = trace.points.last?.value else { continue }
+                if trace.probe.id == "v:\(partID)" {
+                    vStr = EngineeringFormat.value(last, unit: "V")
+                } else if trace.probe.id == "i:\(partID)" {
+                    iStr = EngineeringFormat.value(last, unit: "A")
+                }
+            }
+        }
+        if vStr == nil || iStr == nil, let displayWires = snapshot?.display?.wires {
+            for w in displayWires {
+                let touches = (w.from?.hasPrefix("\(partID).") == true) || (w.to?.hasPrefix("\(partID).") == true)
+                if touches {
+                    if vStr == nil, let v = w.voltage {
+                        vStr = EngineeringFormat.value(v, unit: "V")
+                    }
+                    if iStr == nil, let curr = w.current {
+                        iStr = EngineeringFormat.value(curr, unit: "A")
+                    }
+                }
+            }
+        }
+        return (vStr, iStr)
+    }
+
+    // MARK: - Convenience Actions
+
+    func notify(_ message: String, isError: Bool = false) {
+        let item = ToastNotification(message: message, isError: isError)
+        toasts.append(item)
+        let id = item.id
+        let duration: UInt64 = isError ? 6_500_000_000 : 3_200_000_000
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: duration)
+            await MainActor.run {
+                self?.toasts.removeAll { $0.id == id }
+            }
+        }
+    }
+
+    func togglePlayPause() {
+        guard let snap = snapshot else { return }
+        if isViewingRecording, let rec = snap.recording {
+            Task {
+                if rec.playing {
+                    await runCommand("recording.pause")
+                } else {
+                    await runCommand("recording.play", params: ["seconds_per_wall_second": .number(rec.speed)])
+                }
+            }
+            return
+        }
+        Task {
+            await runCommand(snap.paused ? "simulation.resume" : "simulation.pause")
+        }
+    }
+
+    func stepSimulation() {
+        Task {
+            if snapshot?.paused == false {
+                await runCommand("simulation.pause")
+            }
+            await runCommand("simulation.step")
+        }
+    }
+
+    func restartSimulation() {
+        Task { await runCommand("simulation.restart") }
+    }
+
+    func toggleVoltageColor() {
+        enqueueDisplayUpdate { prefs in
+            var next = prefs
+            next.voltageColor.toggle()
+            return next
+        }
+    }
+
+    func toggleCurrentFlow() {
+        enqueueDisplayUpdate { prefs in
+            var next = prefs
+            let enable = !(prefs.currentCues && prefs.currentMotion)
+            next.currentCues = enable
+            next.currentMotion = enable
+            return next
+        }
+    }
+
+    func updateDisplayPreferences(voltageColor: Bool? = nil, currentCues: Bool? = nil, currentMotion: Bool? = nil) {
+        enqueueDisplayUpdate { prefs in
+            var next = prefs
+            if let vc = voltageColor { next.voltageColor = vc }
+            if let cc = currentCues {
+                next.currentCues = cc
+                if !cc { next.currentMotion = false }
+            }
+            if let cm = currentMotion {
+                next.currentMotion = next.currentCues ? cm : false
+            }
+            return next
+        }
+    }
+
+    private func enqueueDisplayUpdate(_ transform: @escaping (DisplayPreferences) -> DisplayPreferences) {
+        let previous = commandQueueTail
+        let ticket = Task<CommandEnvelope?, Never> { @MainActor in
+            if let previous { await previous.value }
+            let base = self.snapshot?.display?.preferences ?? DisplayPreferences(
+                voltageColor: false, voltageRange: 5, currentCues: false, currentMotion: false, reducedMotion: false, direction: "conventional"
+            )
+            let next = transform(base)
+            return await self.executeCommandSerialized("display.preferences.set", params: [
+                "voltage_color": .bool(next.voltageColor),
+                "voltage_range_v": .number(next.voltageRange),
+                "current_cues": .bool(next.currentCues),
+                "current_motion": .bool(next.currentMotion),
+                "reduced_motion": .bool(next.reducedMotion),
+                "direction": .string(next.direction)
+            ], toastMessage: nil, silentError: false)
+        }
+        commandQueueTail = Task<Void, Never> { @MainActor in
+            _ = await ticket.value
+        }
+    }
+
+    func fitSampling() {
+        Task { await runCommand("simulation.sampling.fit", toastMessage: "Sampling fitted to circuit waveforms") }
+    }
+
+    func undo() {
+        Task { await runCommand("edit.undo") }
+    }
+
+    func redo() {
+        Task { await runCommand("edit.redo") }
+    }
+
+    func selectObject(_ id: String) {
+        if id.isEmpty {
+            selectedIDs.removeAll()
+        } else {
+            selectedIDs = [id]
+        }
+        Task {
+            await runCommand("component.select", params: ["id": .string(id)], silentError: true)
+        }
+    }
+
+    func rotateSelected() {
+        if case .place = activeTool {
+            placementRotation = (placementRotation + 90) % 360
+            return
+        }
+        guard let id = snapshot?.selected, !id.isEmpty else { return }
+        Task {
+            await runCommand("component.rotate", params: ["id": .string(id)])
+        }
+    }
+
+    func duplicateSelected() {
+        let targets = selectedIDs.isEmpty ? (snapshot?.selected.map { [$0] } ?? []) : Array(selectedIDs)
+        guard !targets.isEmpty else { return }
+        Task {
+            if targets.count == 1, let id = targets.first {
+                await runCommand("component.duplicate", params: ["id": .string(id)])
+            } else {
+                for id in targets {
+                    await runCommand("component.duplicate", params: ["id": .string(id)])
+                }
+            }
+        }
+    }
+
+    func deleteSelected() {
+        let targets = selectedIDs.isEmpty ? (snapshot?.selected.map { [$0] } ?? []) : Array(selectedIDs)
+        guard !targets.isEmpty else { return }
+        Task {
+            for id in targets {
+                await runCommand("object.delete", params: ["id": .string(id)])
+            }
+            selectedIDs.removeAll()
+        }
+    }
+
+    func nudgeSelected(dx: Double, dy: Double) {
+        guard let part = selectedScenePart else { return }
+        let nextX = (part.position.x + dx).rounded()
+        let nextY = (part.position.y + dy).rounded()
+        Task {
+            await runCommand("component.move", params: [
+                "id": .string(part.id),
+                "position": .object(["x": .number(nextX), "y": .number(nextY)])
+            ])
+        }
+    }
+
+    func moveParts(_ moves: [(id: String, to: ELabPoint)]) {
+        guard !moves.isEmpty else { return }
+        Task {
+            for move in moves {
+                await runCommand("component.move", params: [
+                    "id": .string(move.id),
+                    "position": .object(["x": .number(move.to.x), "y": .number(move.to.y)])
+                ])
+            }
+        }
+    }
+
+    func placePart(kind: String, at point: ELabPoint) {
+        let snappedX = (point.x / 10.0).rounded() * 10.0
+        let snappedY = (point.y / 10.0).rounded() * 10.0
+        let params: [String: JSONValue] = [
+            "kind": .string(kind),
+            "position": .object(["x": .number(snappedX), "y": .number(snappedY)])
+        ]
+        let turns = (placementRotation / 90) % 4
+        Task {
+            let placed = await runCommand("component.place", params: params)
+            if placed != nil && turns > 0, let newID = snapshot?.selected, !newID.isEmpty {
+                for _ in 0..<turns {
+                    await runCommand("component.rotate", params: ["id": .string(newID)], silentError: true)
+                }
+            }
+        }
+    }
+
+    func connectWire(from: String, to: String) {
+        guard from != to else { return }
+        Task {
+            await runCommand("wire.connect", params: [
+                "from": .string(from),
+                "to": .string(to)
+            ])
+            wireStartPin = nil
+        }
+    }
+
+    func toggleProbe(_ probeID: String) {
+        if isViewingRecording {
+            var selected = snapshot?.recording?.scope.selected ?? []
+            if let idx = selected.firstIndex(of: probeID) {
+                selected.remove(at: idx)
+            } else {
+                selected.append(probeID)
+            }
+            Task {
+                await runCommand("recording.probes.set", params: ["ids": .array(selected.map { .string($0) })])
+            }
+        } else {
+            var selected = snapshot?.scope?.selected ?? []
+            if let idx = selected.firstIndex(of: probeID) {
+                selected.remove(at: idx)
+            } else {
+                selected.append(probeID)
+            }
+            Task {
+                await runCommand("scope.probes.set", params: ["ids": .array(selected.map { .string($0) })])
+            }
+        }
+    }
+
+    func jumpToTarget(_ reference: String) {
+        guard let snap = snapshot else { return }
+        let objID = String(reference.split(separator: ".").first ?? Substring(reference))
+        var targetID = objID
+        var targetSheet = ""
+
+        if let comp = snap.components.first(where: { $0.id == objID }) {
+            targetSheet = comp.sheet ?? ""
+            if let owner = snap.components.first(where: { $0.block?.members?.contains(comp.id) == true && $0.block?.expanded != true }) {
+                targetID = owner.id
+            }
+        } else if let wire = snap.wires.first(where: { $0.id == objID }) {
+            let fromID = String(wire.from.split(separator: ".").first ?? "")
+            if let comp = snap.components.first(where: { $0.id == fromID }) {
+                targetSheet = comp.sheet ?? ""
+            }
+        }
+
+        Task {
+            if targetSheet != (snap.activeSheet ?? "") {
+                await runCommand("sheet.open", params: ["id": .string(targetSheet)])
+            }
+            selectObject(targetID)
+            if let part = scene?.parts.first(where: { $0.id == targetID }) {
+                if let pin = part.pins.first(where: { $0.ref == reference }) {
+                    focusTargetPoint = ELabPoint(x: pin.x, y: pin.y)
+                } else {
+                    focusTargetPoint = part.position
+                }
+            }
+        }
+    }
+
+    func runInlineTroubleshootTrial() async throws -> TroubleshootResponse {
+        guard let client, let guards = currentGuards else {
+            throw ELabClientError.serverError(status: 0, message: "Workbench is still connecting.")
+        }
+        let terminals = (snapshot?.components ?? []).flatMap { comp in
+            comp.terminals.map { "\(comp.id).\($0)" }
+        }
+        let red = terminals.first ?? ""
+        let black = terminals.count > 1 ? terminals[1] : red
+        return try await client.troubleshoot(
+            red: red,
+            black: black,
+            trial: true,
+            revision: guards.revision,
+            generation: guards.generation
+        )
+    }
+
+    // MARK: - New Circuit / Examples / Projects / Files
+
+    func guardedReplace(title: String, message: String, perform: @escaping () async -> Void) {
+        if isDirty {
+            pendingDiscardPrompt = (title, message, perform)
+        } else {
+            Task { await perform() }
+        }
+    }
+
+    func newBlankCircuit() {
+        guardedReplace(
+            title: "Start a new blank circuit?",
+            message: "Your current circuit has unsaved changes. A recovery copy is kept automatically, or you can save first."
+        ) { [weak self] in
+            await self?.runCommand("project.clear", params: ["discard_changes": .bool(true)], toastMessage: "New blank circuit ready")
+        }
+    }
+
+    func loadExample(_ exampleID: String, title: String? = nil) {
+        guardedReplace(
+            title: "Open example circuit?",
+            message: "Your current circuit has unsaved changes. A recovery copy will be archived before loading this example."
+        ) { [weak self] in
+            await self?.runCommand("example.load", params: ["id": .string(exampleID), "discard_changes": .bool(true)], toastMessage: title.map { "Loaded \($0)" })
+        }
+    }
+
+    func startLearningActivity(_ activity: LearningActivity) {
+        activeModal = nil
+        guardedReplace(
+            title: "Start guided activity?",
+            message: "Opening “\(activity.title)” will load its example circuit. Your current circuit will be archived in Recovery History."
+        ) { [weak self] in
+            guard let self else { return }
+            let result = await self.runCommand("example.load", params: ["id": .string(activity.exampleID), "discard_changes": .bool(true)])
+            if result != nil {
+                self.activeLesson = activity
+                self.activeLessonStep = 0
+            }
+        }
+    }
+
+    func refreshProjects() async {
+        guard let client else { return }
+        do {
+            let reply = try await client.listProjects()
+            self.projectsList = reply.projects
+            self.historyList = reply.history
+        } catch {
+            // Non-fatal
+        }
+    }
+
+    func saveCurrentProject() {
+        if let id = workspace.projectID, !id.isEmpty, !workspace.name.isEmpty {
+            Task { await performProjectSave(name: workspace.name, existingID: id) }
+        } else {
+            activeModal = .saveProject(isCopy: false)
+        }
+    }
+
+    func performProjectSave(name: String, existingID: String?) async {
+        guard let client, let guards = currentGuards else { return }
+        do {
+            let env = try await client.projectAction(
+                action: "save",
+                id: existingID,
+                name: name,
+                revision: guards.revision,
+                generation: guards.generation
+            )
+            applyEnvelope(env, forceFit: false)
+            await refreshProjects()
+            notify("Saved “\(name)”")
+        } catch {
+            notify(error.localizedDescription, isError: true)
+        }
+    }
+
+    func openSavedProject(_ entry: ProjectEntry, isRecovery: Bool = false) {
+        guardedReplace(
+            title: isRecovery ? "Recover circuit copy?" : "Open “\(entry.name)”?",
+            message: "Your current circuit has unsaved changes. It will be archived in Recovery History before opening."
+        ) { [weak self] in
+            guard let self, let client = self.client, let guards = self.currentGuards else { return }
+            do {
+                let env = try await client.projectAction(
+                    action: isRecovery ? "recover" : "open",
+                    id: entry.id,
+                    discard: true,
+                    checkpoint: entry.checkpoint ?? false,
+                    sha256: entry.sha256,
+                    revision: guards.revision,
+                    generation: guards.generation
+                )
+                self.applyEnvelope(env, forceFit: true)
+                await self.refreshProjects()
+                self.activeModal = nil
+                self.notify(isRecovery ? "Recovered copy of “\(entry.name)”" : "Opened “\(entry.name)”")
+            } catch {
+                self.notify(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func setProjectTrashed(_ entry: ProjectEntry, trashed: Bool) async {
+        guard let client, let guards = currentGuards else { return }
+        do {
+            let env = try await client.projectAction(
+                action: trashed ? "trash" : "untrash",
+                id: entry.id,
+                revision: guards.revision,
+                generation: guards.generation
+            )
+            applyEnvelope(env, forceFit: false)
+            await refreshProjects()
+            notify(trashed ? "Moved “\(entry.name)” to Trash" : "Restored “\(entry.name)”")
+        } catch {
+            notify(error.localizedDescription, isError: true)
+        }
+    }
+
+    // MARK: - Native macOS File Panels & Printing
+
+    func openElabFilePanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Open ELab Project"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.json]
+        if let elabType = UTType(filenameExtension: "elab") {
+            types.insert(elabType, at: 0)
+        }
+        panel.allowedContentTypes = types
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        openElabFile(at: url)
+    }
+
+    func openElabFile(at url: URL) {
+        guardedReplace(
+            title: "Open \(url.lastPathComponent)?",
+            message: "Your current circuit has unsaved changes. A recovery copy will be archived before importing."
+        ) { [weak self] in
+            guard let self, let client = self.client, let guards = self.currentGuards else { return }
+            do {
+                let data = try Data(contentsOf: url)
+                _ = try await client.uploadProject(
+                    data: data,
+                    name: url.lastPathComponent,
+                    discard: true,
+                    revision: guards.revision,
+                    generation: guards.generation
+                )
+                await self.pollOnce(force: true)
+                self.fitRequestCounter += 1
+                self.notify("Opened \(url.lastPathComponent)")
+            } catch {
+                self.notify(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func exportArtifact(kind: String, defaultFilename: String, fileExtension: String, id: String? = nil) {
+        let panel = NSSavePanel()
+        panel.title = "Export \(fileExtension.uppercased())"
+        panel.nameFieldStringValue = defaultFilename
+        if let utType = UTType(filenameExtension: fileExtension) {
+            panel.allowedContentTypes = [utType]
+        }
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            guard let client, let guards = currentGuards else { return }
+            do {
+                let data = try await client.downloadArtifact(kind: kind, id: id, revision: guards.revision, generation: guards.generation)
+                try data.write(to: url, options: .atomic)
+                await pollOnce(force: true)
+                notify("Exported \(url.lastPathComponent)")
+            } catch {
+                notify(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func shareArtifact(kind: String, defaultFilename: String, id: String? = nil) {
+        Task {
+            guard let client, let guards = currentGuards else { return }
+            do {
+                let data = try await client.downloadArtifact(kind: kind, id: id, revision: guards.revision, generation: guards.generation)
+                let stagedURL = try NativeShareService.stageFile(data: data, suggestedFilename: defaultFilename)
+                if !NativeShareService.present(fileURL: stagedURL) {
+                    notify("Staged \(stagedURL.lastPathComponent) for sharing")
+                }
+            } catch {
+                notify(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func importResultFilePanel(kind: String) {
+        let panel = NSOpenPanel()
+        panel.title = kind == "sweep" ? "Import Exported Sweep JSON" : "Import Exported Recording JSON"
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            guard let client, let guards = currentGuards else { return }
+            do {
+                let data = try Data(contentsOf: url)
+                _ = try await client.importResult(kind: kind, data: data, revision: guards.revision, generation: guards.generation)
+                await pollOnce(force: true)
+                notify("Imported \(url.lastPathComponent)")
+            } catch {
+                notify(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func printSchematic() {
+        Task {
+            guard let client, let guards = currentGuards else { return }
+            do {
+                let pdfData = try await client.downloadArtifact(kind: "pdf", revision: guards.revision, generation: guards.generation)
+                let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("MacELab-Print-\(UUID().uuidString.prefix(6)).pdf")
+                try pdfData.write(to: tmpURL)
+                if let pdfDoc = NSPDFImageRep(data: pdfData) {
+                    let imageView = NSImageView(frame: NSRect(origin: .zero, size: pdfDoc.size))
+                    let image = NSImage(size: pdfDoc.size)
+                    image.addRepresentation(pdfDoc)
+                    imageView.image = image
+                    let printInfo = NSPrintInfo.shared
+                    printInfo.orientation = pdfDoc.size.width > pdfDoc.size.height ? .landscape : .portrait
+                    printInfo.horizontalPagination = .fit
+                    printInfo.verticalPagination = .fit
+                    let op = NSPrintOperation(view: imageView, printInfo: printInfo)
+                    op.showsPrintPanel = true
+                    op.showsProgressPanel = true
+                    op.run()
+                } else {
+                    NSWorkspace.shared.open(tmpURL)
+                }
+            } catch {
+                notify(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    // MARK: - Native Audio Preview
+
+    var sounderComponents: [ComponentModel] {
+        let sounderKinds: Set<String> = ["speaker", "piezo", "active-buzzer"]
+        return (snapshot?.components ?? []).filter { sounderKinds.contains($0.kind) }
+    }
+
+    func renderAudioPreview(componentID: String? = nil, durationS: Double = 0.08, gain: Double = 0.15) {
+        let targetID: String? = {
+            if let componentID, !componentID.isEmpty { return componentID }
+            if let sel = selectedComponent, ["speaker", "piezo", "active-buzzer"].contains(sel.kind) { return sel.id }
+            return sounderComponents.first?.id
+        }()
+        guard let targetID else {
+            notify("Add or select a speaker, piezo, or buzzer before rendering audio.", isError: true)
+            return
+        }
+        Task {
+            await runCommand("audio.render", params: [
+                "id": .string(targetID),
+                "start_s": .number(0),
+                "duration_s": .number(durationS),
+                "gain": .number(gain)
+            ], toastMessage: "Rendering audio from \(targetID)…")
+        }
+    }
+
+    private func loadRenderedAudioWaveform(id: String) async {
+        guard let client, let guards = currentGuards else { return }
+        do {
+            let wavData = try await client.downloadArtifact(kind: "audio-wav", id: id, revision: guards.revision, generation: guards.generation)
+            await pollOnce(force: true)
+            self.cachedAudioWAV = wavData
+            self.audioWaveformPeaks = Self.extractWAVPeaks(from: wavData, buckets: 72)
+        } catch {
+            // Non-fatal: playback will still try downloading directly
+        }
+    }
+
+    nonisolated static func extractWAVPeaks(from data: Data, buckets: Int) -> [Float] {
+        guard data.count > 44, data.prefix(4) == Data("RIFF".utf8) else { return [] }
+        // Locate "data" chunk cleanly in RIFF WAV
+        var offset = 12
+        var dataStart = 44
+        var dataSize = data.count - 44
+        while offset + 8 <= data.count {
+            let chunkID = data.subdata(in: offset..<(offset + 4))
+            let size = data.subdata(in: (offset + 4)..<(offset + 8)).withUnsafeBytes {
+                Int(UInt32(littleEndian: $0.load(as: UInt32.self)))
+            }
+            if chunkID == Data("data".utf8) {
+                dataStart = offset + 8
+                dataSize = min(size, max(0, data.count - dataStart))
+                break
+            }
+            offset += 8 + size + (size % 2)
+        }
+        let sampleCount = dataSize / 2
+        guard sampleCount > 0, buckets > 0 else { return [] }
+        var peaks = Array(repeating: Float(0), count: buckets)
+        data.withUnsafeBytes { raw in
+            let base = raw.baseAddress!.advanced(by: dataStart).assumingMemoryBound(to: Int16.self)
+            for b in 0..<buckets {
+                let start = b * sampleCount / buckets
+                let end = max(start + 1, (b + 1) * sampleCount / buckets)
+                var maxAbs: Int32 = 0
+                for i in start..<min(end, sampleCount) {
+                    let v = abs(Int32(Int16(littleEndian: base[i])))
+                    if v > maxAbs { maxAbs = v }
+                }
+                peaks[b] = min(1.0, Float(maxAbs) / 32767.0)
+            }
+        }
+        let peakMax = peaks.max() ?? 1.0
+        if peakMax > 0.01 {
+            return peaks.map { $0 / peakMax }
+        }
+        return peaks
+    }
+
+    func playAudioPreview() {
+        Task { [weak self] in
+            guard let self, let client = self.client, let guards = self.currentGuards else { return }
+            guard let audio = self.snapshot?.audio, audio.status == "completed", audio.sourceCurrent == true, let audioID = audio.id else {
+                self.notify("Render a current audio preview first.", isError: true)
+                return
+            }
+            do {
+                let wavData: Data
+                if self.loadedAudioID == audioID, let cached = self.cachedAudioWAV {
+                    wavData = cached
+                } else {
+                    wavData = try await client.downloadArtifact(kind: "audio-wav", id: audioID, revision: guards.revision, generation: guards.generation)
+                    self.cachedAudioWAV = wavData
+                    self.loadedAudioID = audioID
+                    self.audioWaveformPeaks = Self.extractWAVPeaks(from: wavData, buckets: 72)
+                }
+                let player = try AVAudioPlayer(data: wavData)
+                player.prepareToPlay()
+                self.audioPlayer = player
+                self.audioElectricalRevision = self.snapshot?.electricalRevision
+                self.audioPlayheadProgress = 0
+                player.play()
+                self.isPlayingAudio = true
+
+                self.audioPlayheadTask?.cancel()
+                self.audioPlayheadTask = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 25_000_000)
+                        await MainActor.run {
+                            guard let self, let p = self.audioPlayer else { return }
+                            if p.isPlaying, p.duration > 0 {
+                                self.audioPlayheadProgress = min(1, max(0, p.currentTime / p.duration))
+                            } else {
+                                self.isPlayingAudio = false
+                                self.audioPlayheadProgress = 0
+                                self.audioPlayheadTask?.cancel()
+                            }
+                        }
+                    }
+                }
+            } catch {
+                self.notify("Audio playback failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func stopAudioPlayback() {
+        audioPlayheadTask?.cancel()
+        audioPlayheadTask = nil
+        audioPlayer?.stop()
+        audioPlayer = nil
+        isPlayingAudio = false
+        audioPlayheadProgress = 0
+    }
+}

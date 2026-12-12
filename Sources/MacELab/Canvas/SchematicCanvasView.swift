@@ -1,0 +1,2057 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+/// High-craft native macOS interactive schematic canvas with Retina vector rendering,
+/// 60Hz animated current flow, drag-and-drop part placement, hover-to-link live probe pills,
+/// tactile pushbuttons & inline potentiometer HUD, trackpad pan/zoom, grid-snapped movement,
+/// pin-to-pin wiring, glowing LEDs, live 7-segment displays, and draggable pinned readings.
+struct SchematicCanvasView: View {
+    @ObservedObject var store: WorkbenchStore
+    let palette: StudioPalette
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+
+    @State private var viewCenter = CGPoint(x: 0, y: 0)
+    @State private var zoom: CGFloat = 1.0
+    @State private var canvasSize: CGSize = CGSize(width: 900, height: 540)
+
+    // Hover & drag interaction state
+    @State private var hoverScreenPoint: CGPoint?
+    @State private var hoverWorldPoint: CGPoint?
+    @State private var hoveredPartID: String?
+    @State private var hoveredPinRef: String?
+    @State private var hoveredWireID: String?
+
+    @State private var draggingPartIDs: [String] = []
+    @State private var dragStartWorld: CGPoint = .zero
+    @State private var dragOriginalPositions: [String: ELabPoint] = [:]
+    @State private var dragOffsetWorld: CGSize = .zero
+
+    @State private var draggingPinID: String?
+    @State private var dragPinOriginalPos: ELabPoint?
+
+    // Tactile momentary button press-and-hold state
+    @State private var heldButtonID: String?
+
+    // Sidebar drag-and-drop live ghost state
+    @State private var dropGhostKind: String?
+    @State private var dropGhostWorld: CGPoint?
+
+    // Inline potentiometer live wiper draft
+    @State private var inlineWiperDraft: Double = 0.5
+    @State private var inlineWiperPartID: String = ""
+
+    // Inline diagnostic canvas banner state
+    @State private var dismissedDiagnosticSignature: String = ""
+    @State private var diagnosticBannerIndex: Int = 0
+    @State private var inlineTrialSignature: String = ""
+    @State private var inlineTrialResponse: TroubleshootResponse?
+    @State private var inlineTrialLoading: Bool = false
+    @State private var inlineTrialError: String?
+
+    @State private var panStartCenter: CGPoint?
+    @State private var marqueeStartScreen: CGPoint?
+    @State private var marqueeCurrentScreen: CGPoint?
+
+    @State private var contextTargetPart: ScenePart?
+    @State private var contextTargetWire: SceneWire?
+
+    private var shouldAnimateCurrent: Bool {
+        guard let snap = store.snapshot, !snap.paused, let prefs = snap.display?.preferences else { return false }
+        return prefs.currentCues && prefs.currentMotion && !prefs.reducedMotion && !systemReduceMotion
+    }
+
+    private var diagnosticItems: [DiagnosticHelp] {
+        store.snapshot?.diagnosticPresentation?.items ?? []
+    }
+
+    private var diagnosticSignature: String {
+        diagnosticItems.map(\.id).joined(separator: "|")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            canvasToolbar
+            if (store.snapshot?.sheets?.isEmpty == false) || (store.snapshot?.example != nil) {
+                secondaryBar
+            }
+
+            GeometryReader { geo in
+                ZStack {
+                    palette.canvasBackground
+
+                    // Main Retina vector Canvas (60Hz TimelineView active only when live current motion is enabled)
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !shouldAnimateCurrent)) { timeline in
+                        let animTime = timeline.date.timeIntervalSinceReferenceDate
+                        Canvas { context, size in
+                            drawGrid(in: &context, size: size)
+                            drawWires(in: &context, size: size)
+                            drawCurrentMarkers(in: &context, size: size, animationTime: shouldAnimateCurrent ? animTime : nil)
+                            drawSheetPorts(in: &context, size: size)
+                            drawParts(in: &context, size: size)
+                            drawPinnedReadings(in: &context, size: size)
+                            drawWirePreview(in: &context, size: size)
+                            drawPlacementGhost(in: &context, size: size)
+                            drawDropGhost(in: &context, size: size)
+                            drawMarquee(in: &context)
+                        }
+                    }
+                    .drawingGroup(opaque: false)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let loc):
+                            hoverScreenPoint = loc
+                            let world = screenToWorld(loc, size: geo.size)
+                            hoverWorldPoint = world
+                            updateHoverTargets(world: world)
+                        case .ended:
+                            hoverScreenPoint = nil
+                            hoverWorldPoint = nil
+                            hoveredPartID = nil
+                            hoveredPinRef = nil
+                            hoveredWireID = nil
+                            store.hoveredCanvasObjectID = nil
+                        }
+                    }
+                    .onDrop(
+                        of: [.plainText],
+                        delegate: PartCanvasDropDelegate(
+                            canvasSize: geo.size,
+                            screenToWorld: { screenToWorld($0, size: geo.size) },
+                            onUpdate: { kind, worldPt in
+                                dropGhostKind = kind
+                                dropGhostWorld = worldPt
+                            },
+                            onExit: {
+                                dropGhostKind = nil
+                                dropGhostWorld = nil
+                            },
+                            onPerform: { kind, worldPt in
+                                dropGhostKind = nil
+                                dropGhostWorld = nil
+                                store.placePart(kind: kind, at: ELabPoint(x: worldPt.x, y: worldPt.y))
+                            }
+                        )
+                    )
+                    .gesture(primaryDragGesture(size: geo.size))
+                    .simultaneousGesture(magnificationGesture)
+                    .onTapGesture(count: 2) {
+                        handleDoubleClick()
+                    }
+                    .background(
+                        ScrollWheelZoomPanCatcher(
+                            onScroll: { dx, dy, isMagnify, location in
+                                if isMagnify {
+                                    applyZoom(factor: 1.0 + dy * 0.015, anchorScreen: location, size: geo.size)
+                                } else {
+                                    viewCenter.x -= dx / zoom
+                                    viewCenter.y -= dy / zoom
+                                }
+                            },
+                            onRightClick: { location in
+                                let world = screenToWorld(location, size: geo.size)
+                                contextTargetPart = hitTestPart(world: world)
+                                contextTargetWire = contextTargetPart == nil ? hitTestWire(world: world) : nil
+                                if let p = contextTargetPart {
+                                    store.selectObject(p.id)
+                                } else if let w = contextTargetWire {
+                                    store.selectObject(w.id)
+                                }
+                            }
+                        )
+                    )
+                    .contextMenu {
+                        canvasContextMenu
+                    }
+                    .onChange(of: geo.size) { _, newSize in
+                        let wasUninit = canvasSize.width < 10
+                        canvasSize = newSize
+                        if wasUninit { fitToCircuit(size: newSize) }
+                    }
+                    .onAppear {
+                        canvasSize = geo.size
+                        fitToCircuit(size: geo.size)
+                    }
+
+                    // Floating live probe glass pill next to hovered wire or component
+                    if draggingPartIDs.isEmpty && marqueeStartScreen == nil && dropGhostKind == nil {
+                        floatingLiveProbePill(size: geo.size)
+                    }
+
+                    // Tactile inline Potentiometer HUD slider when a potentiometer is selected
+                    inlinePotentiometerHUD(size: geo.size)
+
+                    // Top-left live status pill & 1-click inline diagnostic banner
+                    VStack {
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                statusPill
+                                inlineDiagnosticBanner
+                            }
+                            Spacer()
+                            if let lesson = store.activeLesson {
+                                LearningGuideOverlay(store: store, lesson: lesson, palette: palette)
+                                    .frame(maxWidth: 340)
+                            }
+                        }
+                        .padding(12)
+                        Spacer()
+
+                        // Bottom HUD: hint left, zoom controls right
+                        HStack(alignment: .bottom) {
+                            hintPill
+                            Spacer()
+                            zoomHUD(size: geo.size)
+                        }
+                        .padding(12)
+                    }
+                }
+            }
+            .clipped()
+        }
+        .onChange(of: store.fitRequestCounter) { _, _ in
+            fitToCircuit(size: canvasSize)
+        }
+        .onChange(of: store.zoomRequestDelta) { _, delta in
+            guard delta != 0 else { return }
+            applyZoom(factor: delta > 0 ? 1.2 : 1.0 / 1.2, anchorScreen: CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2), size: canvasSize)
+            store.zoomRequestDelta = 0
+        }
+        .onChange(of: store.focusTargetPoint) { _, pt in
+            guard let pt else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                viewCenter = CGPoint(x: pt.x, y: pt.y)
+                zoom = max(zoom, 1.15)
+            }
+            store.focusTargetPoint = nil
+        }
+        .onChange(of: diagnosticSignature) { _, newSig in
+            diagnosticBannerIndex = 0
+            if inlineTrialSignature != newSig {
+                inlineTrialResponse = nil
+                inlineTrialError = nil
+            }
+        }
+    }
+
+    // MARK: - Top Toolbars
+
+    private var canvasToolbar: some View {
+        HStack(spacing: 10) {
+            // Mode segmented pills
+            HStack(spacing: 2) {
+                toolButton(label: "Select", icon: "cursorarrow", active: store.activeTool == .select, shortcut: "V") {
+                    store.activeTool = .select
+                    store.wireStartPin = nil
+                }
+                toolButton(label: "Wire", icon: "point.topleft.down.to.point.bottomright.curvepath", active: store.activeTool == .wire, shortcut: "W") {
+                    store.activeTool = .wire
+                    store.wireStartPin = nil
+                }
+                toolButton(label: "Pan", icon: "hand.raised", active: store.activeTool == .pan, shortcut: "H") {
+                    store.activeTool = .pan
+                    store.wireStartPin = nil
+                }
+            }
+            .padding(3)
+            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+
+            Divider().frame(height: 18)
+
+            // Undo / Redo
+            HStack(spacing: 2) {
+                iconButton("arrow.uturn.backward", help: store.snapshot?.undoName.map { "Undo \($0) (⌘Z)" } ?? "Undo (⌘Z)", disabled: store.snapshot?.canUndo != true) {
+                    store.undo()
+                }
+                iconButton("arrow.uturn.forward", help: store.snapshot?.redoName.map { "Redo \($0) (⇧⌘Z)" } ?? "Redo (⇧⌘Z)", disabled: store.snapshot?.canRedo != true) {
+                    store.redo()
+                }
+            }
+
+            Divider().frame(height: 18)
+
+            // Quick Live Visual Cues (Voltage Colors + Animated Current Flow)
+            if let prefs = store.snapshot?.display?.preferences {
+                HStack(spacing: 3) {
+                    Button {
+                        store.toggleVoltageColor()
+                    } label: {
+                        Image(systemName: "paintpalette.fill")
+                            .font(.system(size: 11.5))
+                            .frame(width: 26, height: 22)
+                            .background(prefs.voltageColor ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 5))
+                            .foregroundStyle(prefs.voltageColor ? palette.accent : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(prefs.voltageColor ? "Hide wire voltage colors" : "Color wires by live voltage")
+
+                    Button {
+                        store.toggleCurrentFlow()
+                    } label: {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 11.5))
+                            .frame(width: 26, height: 22)
+                            .background(prefs.currentCues ? palette.currentCue.opacity(0.22) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                            .foregroundStyle(prefs.currentCues ? palette.currentCue : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(prefs.currentCues ? "Hide animated current flow" : "Show animated current flow along wires")
+                }
+                .padding(2)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
+            }
+
+            if case .place(let kind) = store.activeTool {
+                let name = store.catalog?.parts.first(where: { $0.kind == kind })?.name ?? kind
+                HStack(spacing: 6) {
+                    Image(systemName: "plus.circle.fill")
+                        .foregroundStyle(palette.accent)
+                    Text("Placing \(name)")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("(\(store.placementRotation)°)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Button("Rotate") { store.rotateSelected() }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 11, weight: .medium))
+                    Button {
+                        store.activeTool = .select
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(palette.accentSoft, in: Capsule())
+            }
+
+            Spacer()
+
+            // Simulation transport cluster
+            HStack(spacing: 6) {
+                Button {
+                    fitToCircuit(size: canvasSize)
+                } label: {
+                    Label("Fit", systemImage: "viewfinder")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Fit circuit to view (F)")
+
+                Button {
+                    store.restartSimulation()
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Restart simulation from t = 0")
+
+                Button {
+                    store.stepSimulation()
+                } label: {
+                    Label("Step", systemImage: "forward.frame")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Advance one simulation sample")
+
+                let isPaused = store.snapshot?.paused ?? true
+                Button {
+                    store.togglePlayPause()
+                } label: {
+                    Label(isPaused ? "Resume" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(minWidth: 74)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(isPaused ? palette.accent : palette.warning)
+                .controlSize(.small)
+                .help("Pause or resume simulation (Space)")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(palette.sidebarBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(palette.borderSubtle).frame(height: 1)
+        }
+    }
+
+    private var secondaryBar: some View {
+        HStack(spacing: 10) {
+            // Sheet breadcrumb switcher
+            HStack(spacing: 4) {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(store.sheetBreadcrumbs.enumerated()), id: \.element.id) { idx, sheet in
+                    if idx > 0 {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    Button(sheet.name) {
+                        Task { await store.runCommand("sheet.open", params: ["id": .string(sheet.id)]) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: idx == store.sheetBreadcrumbs.count - 1 ? .semibold : .regular))
+                    .foregroundStyle(idx == store.sheetBreadcrumbs.count - 1 ? .primary : .secondary)
+                }
+            }
+
+            if let question = store.snapshot?.example?.info.question, !question.isEmpty {
+                Divider().frame(height: 12)
+                Text(question)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Button {
+                store.activeModal = .manageSheets
+            } label: {
+                Label("Sheets", systemImage: "rectangle.stack.badge.plus")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+
+            Button {
+                store.activeModal = .findInProject
+            } label: {
+                Label("Find", systemImage: "magnifyingglass")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(palette.canvasBackground.opacity(0.92))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(palette.borderSubtle).frame(height: 1)
+        }
+    }
+
+    private var statusPill: some View {
+        HStack(spacing: 8) {
+            let status = store.snapshot?.status ?? "paused"
+            let diagCount = store.snapshot?.diagnosticPresentation?.items.count ?? 0
+            let dotColor: Color = {
+                if status == "error" || diagCount > 0 { return palette.warning }
+                if store.snapshot?.paused == false { return palette.positive }
+                return palette.accent
+            }()
+
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+                .shadow(color: dotColor.opacity(0.7), radius: 3)
+
+            Text(store.snapshot?.paused == true ? "PAUSED" : status.uppercased())
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .tracking(0.8)
+
+            if let t = store.snapshot?.display?.time ?? store.snapshot?.mixed?.timeS ?? store.snapshot?.transient?.timeS {
+                Text("t = \(EngineeringFormat.time(t))")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            if diagCount > 0 {
+                Button {
+                    store.activeModal = .troubleshoot
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(palette.warning)
+                        Text("\(diagCount) check\(diagCount == 1 ? "" : "s")")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+    }
+
+    private var hintPill: some View {
+        let text: String = {
+            if case .place(let kind) = store.activeTool {
+                let name = store.catalog?.parts.first(where: { $0.kind == kind })?.name ?? kind
+                return "Click canvas to place \(name) · Press R to rotate · Esc to cancel"
+            }
+            if store.activeTool == .wire {
+                if let start = store.wireStartPin {
+                    return "Wiring from \(start) — click destination pin · Esc to cancel"
+                }
+                return "Click any component terminal pin to begin a wire"
+            }
+            if store.activeTool == .pan {
+                return "Drag to pan schematic · Pinch or scroll to zoom"
+            }
+            return "Click to inspect · Drag to move · Click switches to toggle · Right-click for options"
+        }()
+
+        return Text(text)
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+    }
+
+    private func zoomHUD(size: CGSize) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                applyZoom(factor: 1.0 / 1.2, anchorScreen: CGPoint(x: size.width / 2, y: size.height / 2), size: size)
+            } label: {
+                Image(systemName: "minus")
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                fitToCircuit(size: size)
+            } label: {
+                Text("\(Int((zoom * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .frame(minWidth: 42)
+            }
+            .buttonStyle(.plain)
+            .help("Click to fit circuit")
+
+            Button {
+                applyZoom(factor: 1.2, anchorScreen: CGPoint(x: size.width / 2, y: size.height / 2), size: size)
+            } label: {
+                Image(systemName: "plus")
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+    }
+
+    private func toolButton(label: String, icon: String, active: Bool, shortcut: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .medium))
+                Text(label)
+                    .font(.system(size: 12, weight: active ? .semibold : .regular))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .foregroundStyle(active ? palette.accent : .primary)
+        }
+        .buttonStyle(.plain)
+        .help("\(label) (\(shortcut))")
+    }
+
+    // MARK: - Live Hover Probe Pill & Inline Potentiometer HUD
+
+    @ViewBuilder
+    private func floatingLiveProbePill(size: CGSize) -> some View {
+        if let pt = hoverScreenPoint {
+            if let wireID = hoveredWireID,
+               let wireDisp = store.snapshot?.display?.wires?.first(where: { $0.id == wireID }),
+               (wireDisp.voltage != nil || wireDisp.current != nil) {
+                let clampedX = min(max(pt.x + 14, 90), max(90, size.width - 110))
+                let clampedY = max(pt.y - 26, 28)
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(wireDisp.color.flatMap(Color.init(hex:)) ?? palette.accent)
+                        .frame(width: 7, height: 7)
+                    Text(wireID)
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    if let v = wireDisp.voltage {
+                        Text(EngineeringFormat.value(v, unit: "V"))
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.accent)
+                    }
+                    if let curr = wireDisp.current {
+                        Text(EngineeringFormat.value(curr, unit: "A"))
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.currentCue)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(palette.borderStrong, lineWidth: 1))
+                .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+                .position(x: clampedX, y: clampedY)
+                .allowsHitTesting(false)
+            } else if let partID = hoveredPartID,
+                      let part = store.scene?.parts.first(where: { $0.id == partID }),
+                      part.kind != "junction" && part.kind != "ground" {
+                let summary = store.liveSummary(forPartID: partID)
+                if summary.voltage != nil || summary.current != nil {
+                    let clampedX = min(max(pt.x + 16, 100), max(100, size.width - 120))
+                    let clampedY = max(pt.y - 26, 28)
+                    HStack(spacing: 8) {
+                        Text(part.id)
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                        if let v = summary.voltage {
+                            Text(v)
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(palette.accent)
+                        }
+                        if let curr = summary.current {
+                            Text(curr)
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(palette.currentCue)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(palette.borderStrong, lineWidth: 1))
+                    .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+                    .position(x: clampedX, y: clampedY)
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inlinePotentiometerHUD(size: CGSize) -> some View {
+        if let pot = store.selectedScenePart, pot.kind == "potentiometer", draggingPartIDs.isEmpty {
+            let anchorWorld = CGPoint(x: pot.position.x, y: (pot.bounds.count == 4 ? pot.bounds[3] : pot.position.y + 32) + 34)
+            let sp = worldToScreen(anchorWorld, size: size)
+            let clampedX = min(max(sp.x, 110), max(110, size.width - 110))
+            let clampedY = min(max(sp.y, 60), max(60, size.height - 54))
+
+            HStack(spacing: 8) {
+                Image(systemName: "dial.medium.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.accent)
+                Slider(value: $inlineWiperDraft, in: 0...1) { editing in
+                    if !editing {
+                        Task {
+                            await store.runCommand("potentiometer.wiper.set", params: [
+                                "id": .string(pot.id),
+                                "position": .number(inlineWiperDraft)
+                            ])
+                        }
+                    }
+                }
+                .frame(width: 110)
+                .controlSize(.mini)
+                Text("\(Int((inlineWiperDraft * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 34, alignment: .trailing)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().stroke(palette.accent.opacity(0.55), lineWidth: 1))
+            .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
+            .position(x: clampedX, y: clampedY)
+            .onAppear {
+                inlineWiperPartID = pot.id
+                inlineWiperDraft = pot.wiperPosition ?? 0.5
+            }
+            .onChange(of: pot.id) { _, newID in
+                inlineWiperPartID = newID
+                inlineWiperDraft = pot.wiperPosition ?? 0.5
+            }
+            .onChange(of: pot.wiperPosition) { _, newPos in
+                if inlineWiperPartID == pot.id, let newPos {
+                    inlineWiperDraft = newPos
+                }
+            }
+        }
+    }
+
+    // MARK: - 1-Click Inline Diagnostic Banner
+
+    @ViewBuilder
+    private var inlineDiagnosticBanner: some View {
+        let items = diagnosticItems
+        let sig = diagnosticSignature
+        if !items.isEmpty && dismissedDiagnosticSignature != sig {
+            let safeIdx = min(max(0, diagnosticBannerIndex), items.count - 1)
+            let item = items[safeIdx]
+            let isError = item.severity.lowercased() == "error"
+            let accentTone: Color = isError ? palette.danger : (item.severity.lowercased() == "warning" ? palette.warning : palette.accent)
+            let targetRef = item.objects?.first ?? item.terminals?.first ?? item.wires?.first
+            let canFitSampling = item.code == "source-sampling"
+                || item.code == "lc-sampling"
+                || store.snapshot?.sourceSampling?.contains(where: { $0.canFit == true }) == true
+                || store.snapshot?.lcSampling?.canFit == true
+
+            HStack(spacing: 0) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(accentTone)
+                    .frame(width: 3.5)
+                    .padding(.vertical, 8)
+                    .padding(.leading, 8)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    // Header row
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: isError ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(accentTone)
+                            .padding(.top, 1)
+
+                        Text(item.summary)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Spacer(minLength: 6)
+
+                        if items.count > 1 {
+                            HStack(spacing: 2) {
+                                Button {
+                                    diagnosticBannerIndex = (safeIdx - 1 + items.count) % items.count
+                                } label: {
+                                    Image(systemName: "chevron.left")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .frame(width: 16, height: 16)
+                                }
+                                .buttonStyle(.plain)
+
+                                Text("\(safeIdx + 1)/\(items.count)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+
+                                Button {
+                                    diagnosticBannerIndex = (safeIdx + 1) % items.count
+                                } label: {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .frame(width: 16, height: 16)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(palette.surfaceSubtle, in: Capsule())
+                        }
+
+                        Button {
+                            dismissedDiagnosticSignature = sig
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Dismiss until circuit checks change")
+                    }
+
+                    if !item.action.isEmpty {
+                        Text(item.action)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    // Inline Trial-on-Copy Preview Card (when invoked)
+                    if inlineTrialSignature == sig {
+                        if let trial = inlineTrialResponse?.trial {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Label("Try on Copy: \(trial.title)", systemImage: "checkmark.seal.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.positive)
+                                Text(trial.reading)
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                Text("Tested safely on a copy — your open drawing was not modified.")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(palette.positive.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.positive.opacity(0.35), lineWidth: 1))
+                        } else if let resp = inlineTrialResponse {
+                            let hintText = resp.hints.first?.text ?? resp.trialError ?? resp.reason
+                            if let hintText, !hintText.isEmpty {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "lightbulb.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(palette.warning)
+                                        .padding(.top, 1)
+                                    Text(hintText)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(palette.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+                            }
+                        } else if let err = inlineTrialError {
+                            Text(err)
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.danger)
+                        }
+                    }
+
+                    // 1-Click Action Row
+                    HStack(spacing: 6) {
+                        if let ref = targetRef, !ref.isEmpty {
+                            Button {
+                                store.jumpToTarget(ref)
+                            } label: {
+                                Label("Highlight", systemImage: "scope")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("Focus and select \(ref)")
+                        }
+
+                        if canFitSampling {
+                            Button {
+                                store.fitSampling()
+                            } label: {
+                                Label("Fit Sampling", systemImage: "waveform.path.ecg")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(palette.accent)
+                            .controlSize(.small)
+                        }
+
+                        Button {
+                            runBannerTrial(signature: sig)
+                        } label: {
+                            if inlineTrialLoading {
+                                HStack(spacing: 4) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("Testing…")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                            } else {
+                                Label("Try Fix on Copy", systemImage: "wand.and.stars")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(inlineTrialLoading)
+                        .help("Safely test the suggested fix on a temporary copy without changing your drawing")
+
+                        Button {
+                            store.activeModal = .troubleshoot
+                        } label: {
+                            Label("Voltmeter", systemImage: "gauge.with.dots.needle.33percent")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Open virtual startup voltmeter & troubleshooter")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+            }
+            .frame(maxWidth: 460, alignment: .leading)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 11))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11)
+                    .stroke(accentTone.opacity(0.45), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.20), radius: 12, y: 4)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    private func runBannerTrial(signature: String) {
+        inlineTrialLoading = true
+        inlineTrialError = nil
+        inlineTrialSignature = signature
+        Task {
+            defer { inlineTrialLoading = false }
+            do {
+                let resp = try await store.runInlineTroubleshootTrial()
+                inlineTrialResponse = resp
+            } catch {
+                inlineTrialError = error.localizedDescription
+            }
+        }
+    }
+
+    private func iconButton(_ systemName: String, help: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12.5))
+                .frame(width: 26, height: 24)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.38 : 1)
+        .help(help)
+    }
+
+    // MARK: - Context Menu
+
+    @ViewBuilder
+    private var canvasContextMenu: some View {
+        if let part = contextTargetPart ?? store.selectedScenePart {
+            Text("\(part.id) — \(part.name)")
+            Divider()
+            Button("Rotate 90° (R)") { store.rotateSelected() }
+            Button("Duplicate (⌘D)") { store.duplicateSelected() }
+            if part.unit != nil && !(part.unit?.isEmpty ?? true) && part.block == nil {
+                Button("Compare a Change…") {
+                    store.activeModal = .compareChange(partID: part.id)
+                }
+            }
+            if part.kind == "switch" {
+                let closed = part.switchClosed ?? false
+                Button(closed ? "Open Switch" : "Close Switch") {
+                    Task { await store.runCommand("switch.set", params: ["id": .string(part.id), "closed": .bool(!closed)]) }
+                }
+            }
+            if part.kind == "pushbutton" || part.kind == "bouncing-pushbutton" {
+                Button("Click Button") {
+                    Task { await store.runCommand("button.click", params: ["id": .string(part.id)]) }
+                }
+            }
+            Divider()
+            if let probes = store.snapshot?.scope?.available?.filter({ $0.id.contains(part.id) }), !probes.isEmpty {
+                Menu("Plot on Scope") {
+                    ForEach(probes.prefix(6)) { probe in
+                        let isOn = store.activeScope?.selected?.contains(probe.id) == true
+                        Button(isOn ? "✓ \(probe.label)" : probe.label) {
+                            store.toggleProbe(probe.id)
+                        }
+                    }
+                }
+                Menu("Pin Reading on Schematic") {
+                    ForEach(probes.prefix(4)) { probe in
+                        Button(probe.label) {
+                            Task {
+                                await store.runCommand("measurement.pin.add", params: [
+                                    "id": .string(probe.id),
+                                    "position": .object([
+                                        "x": .number((part.position.x + 70).rounded()),
+                                        "y": .number((part.position.y - 30).rounded())
+                                    ])
+                                ])
+                            }
+                        }
+                    }
+                }
+            }
+            Button("Move to Another Sheet…") {
+                store.activeModal = .manageSheets
+            }
+            Divider()
+            Button("Delete", role: .destructive) { store.deleteSelected() }
+        } else if let wire = contextTargetWire {
+            Text("Wire \(wire.id)")
+            Divider()
+            Button("Insert Junction") {
+                let mid = wire.points[wire.points.count / 2]
+                Task {
+                    await store.runCommand("wire.junction.insert", params: [
+                        "wire_ids": .array([.string(wire.id)]),
+                        "position": .object(["x": .number((mid.x / 10).rounded() * 10), "y": .number((mid.y / 10).rounded() * 10)])
+                    ])
+                }
+            }
+            Button("Delete Wire", role: .destructive) {
+                Task { await store.runCommand("object.delete", params: ["id": .string(wire.id)]) }
+            }
+        } else {
+            Button("Fit Circuit to View") { fitToCircuit(size: canvasSize) }
+            Button("Add Component… (⌘K)") { store.activeModal = .commandPalette() }
+            Button("Explore 89 Examples…") { store.activeModal = .examples }
+            Divider()
+            Button("Why Isn’t This Working?") { store.activeModal = .troubleshoot }
+            Button("Manage Sheets…") { store.activeModal = .manageSheets }
+        }
+    }
+
+    // MARK: - Coordinate Conversion & Fit
+
+    private func worldToScreen(_ pt: CGPoint, size: CGSize) -> CGPoint {
+        CGPoint(
+            x: (pt.x - viewCenter.x) * zoom + size.width / 2,
+            y: (pt.y - viewCenter.y) * zoom + size.height / 2
+        )
+    }
+
+    private func screenToWorld(_ pt: CGPoint, size: CGSize) -> CGPoint {
+        CGPoint(
+            x: (pt.x - size.width / 2) / zoom + viewCenter.x,
+            y: (pt.y - size.height / 2) / zoom + viewCenter.y
+        )
+    }
+
+    private func fitToCircuit(size: CGSize) {
+        guard size.width > 40, size.height > 40 else { return }
+        guard let bounds = store.scene?.bounds, bounds.count == 4,
+              bounds[0].isFinite, bounds[1].isFinite, bounds[2].isFinite, bounds[3].isFinite else {
+            viewCenter = .zero
+            zoom = 1.0
+            return
+        }
+        let minX = bounds[0], minY = bounds[1], maxX = bounds[2], maxY = bounds[3]
+        let bw = max(240, maxX - minX)
+        let bh = max(180, maxY - minY)
+        let padFactor: CGFloat = 0.84
+        let fitZoom = min((size.width * padFactor) / bw, (size.height * padFactor) / bh)
+        zoom = min(max(fitZoom, 0.25), 2.2)
+        viewCenter = CGPoint(x: (minX + maxX) / 2, y: (minY + maxY) / 2)
+    }
+
+    private func applyZoom(factor: CGFloat, anchorScreen: CGPoint, size: CGSize) {
+        let worldBefore = screenToWorld(anchorScreen, size: size)
+        let newZoom = min(max(zoom * factor, 0.2), 4.0)
+        zoom = newZoom
+        let worldAfter = screenToWorld(anchorScreen, size: size)
+        viewCenter.x += (worldBefore.x - worldAfter.x)
+        viewCenter.y += (worldBefore.y - worldAfter.y)
+    }
+
+    // MARK: - Hit Testing & Gestures
+
+    private func updateHoverTargets(world: CGPoint) {
+        hoveredPinRef = hitTestPin(world: world)?.ref
+        if let pin = hoveredPinRef {
+            hoveredPartID = nil
+            hoveredWireID = nil
+            store.hoveredCanvasObjectID = String(pin.split(separator: ".").first ?? Substring(pin))
+            return
+        }
+        if let part = hitTestPart(world: world) {
+            hoveredPartID = part.id
+            hoveredWireID = nil
+            store.hoveredCanvasObjectID = part.id
+        } else if let wire = hitTestWire(world: world) {
+            hoveredPartID = nil
+            hoveredWireID = wire.id
+            store.hoveredCanvasObjectID = wire.id
+        } else {
+            hoveredPartID = nil
+            hoveredWireID = nil
+            store.hoveredCanvasObjectID = nil
+        }
+    }
+
+    private func hitTestPin(world: CGPoint) -> ScenePin? {
+        guard let parts = store.scene?.parts else { return nil }
+        let threshold = max(12.0, 14.0 / Double(zoom))
+        var best: (pin: ScenePin, dist: Double)?
+        for part in parts {
+            for pin in part.pins {
+                let d = hypot(world.x - pin.x, world.y - pin.y)
+                if d <= threshold && (best == nil || d < best!.dist) {
+                    best = (pin, d)
+                }
+            }
+        }
+        return best?.pin
+    }
+
+    private func hitTestPart(world: CGPoint) -> ScenePart? {
+        guard let parts = store.scene?.parts else { return nil }
+        for part in parts.reversed() {
+            guard part.bounds.count == 4 else { continue }
+            let pad = 10.0
+            if world.x >= part.bounds[0] - pad && world.x <= part.bounds[2] + pad &&
+                world.y >= part.bounds[1] - pad && world.y <= part.bounds[3] + pad {
+                return part
+            }
+        }
+        return nil
+    }
+
+    private func hitTestWire(world: CGPoint) -> SceneWire? {
+        guard let wires = store.scene?.wires else { return nil }
+        let threshold = max(8.0, 10.0 / Double(zoom))
+        for wire in wires {
+            guard wire.points.count >= 2 else { continue }
+            for i in 0..<(wire.points.count - 1) {
+                let a = wire.points[i], b = wire.points[i + 1]
+                if distanceToSegment(p: world, a: CGPoint(x: a.x, y: a.y), b: CGPoint(x: b.x, y: b.y)) <= threshold {
+                    return wire
+                }
+            }
+        }
+        return nil
+    }
+
+    private func hitTestPort(world: CGPoint) -> ScenePort? {
+        guard let ports = store.scene?.ports else { return nil }
+        for port in ports {
+            let width = Double(max(64, 20 + port.name.count * 8))
+            let left = port.side >= 0 ? port.x : port.x - width
+            if world.x >= left && world.x <= left + width && abs(world.y - port.y) <= 14 {
+                return port
+            }
+        }
+        return nil
+    }
+
+    private func hitTestPinnedReading(world: CGPoint) -> PinnedReading? {
+        guard let pins = store.snapshot?.pinnedReadings else { return nil }
+        for pin in pins {
+            let p = pin.definition.position
+            if world.x >= p.x - 6 && world.x <= p.x + 150 && world.y >= p.y - 18 && world.y <= p.y + 22 {
+                return pin
+            }
+        }
+        return nil
+    }
+
+    private func distanceToSegment(p: CGPoint, a: CGPoint, b: CGPoint) -> Double {
+        let vx = b.x - a.x, vy = b.y - a.y
+        let len2 = vx * vx + vy * vy
+        if len2 < 1e-6 { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * vx + (p.y - a.y) * vy) / len2))
+        return hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy))
+    }
+
+    private var magnificationGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                // Relative gentle scaling
+                let delta = value > 1 ? 1.02 : 0.98
+                applyZoom(factor: delta, anchorScreen: CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2), size: canvasSize)
+            }
+    }
+
+    private func primaryDragGesture(size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { value in
+                let startWorld = screenToWorld(value.startLocation, size: size)
+                let currentWorld = screenToWorld(value.location, size: size)
+                let movedPx = hypot(value.translation.width, value.translation.height)
+
+                if store.activeTool == .pan {
+                    if panStartCenter == nil { panStartCenter = viewCenter }
+                    if let base = panStartCenter {
+                        viewCenter = CGPoint(
+                            x: base.x - value.translation.width / zoom,
+                            y: base.y - value.translation.height / zoom
+                        )
+                    }
+                    return
+                }
+
+                if store.activeTool == .wire {
+                    if store.wireStartPin == nil, let pin = hitTestPin(world: startWorld) {
+                        store.wireStartPin = pin.ref
+                    }
+                    hoverWorldPoint = currentWorld
+                    return
+                }
+
+                if case .place = store.activeTool {
+                    hoverWorldPoint = currentWorld
+                    return
+                }
+
+                // Tactile momentary pushbutton press-and-hold when already selected!
+                if movedPx <= 3 && heldButtonID == nil && draggingPartIDs.isEmpty {
+                    if let part = hitTestPart(world: startWorld),
+                       (part.kind == "pushbutton" || part.kind == "bouncing-pushbutton"),
+                       store.snapshot?.selected == part.id {
+                        heldButtonID = part.id
+                        Task { await store.runCommand("button.set", params: ["id": .string(part.id), "pressed": .bool(true)], silentError: true) }
+                        return
+                    }
+                }
+                if heldButtonID != nil { return }
+
+                // Select tool drag handling
+                if movedPx > 3 {
+                    if draggingPinID == nil && draggingPartIDs.isEmpty && marqueeStartScreen == nil {
+                        if let pinned = hitTestPinnedReading(world: startWorld) {
+                            draggingPinID = pinned.id
+                            dragPinOriginalPos = pinned.definition.position
+                            dragStartWorld = startWorld
+                        } else if let pin = hitTestPin(world: startWorld) {
+                            // Dragging directly from a pin starts an intuitive wire!
+                            store.wireStartPin = pin.ref
+                        } else if let part = hitTestPart(world: startWorld) {
+                            let ids = store.selectedIDs.contains(part.id) ? Array(store.selectedIDs) : [part.id]
+                            if !store.selectedIDs.contains(part.id) {
+                                store.selectObject(part.id)
+                            }
+                            draggingPartIDs = ids
+                            dragStartWorld = startWorld
+                            dragOriginalPositions = [:]
+                            for id in ids {
+                                if let p = store.scene?.parts.first(where: { $0.id == id }) {
+                                    dragOriginalPositions[id] = p.position
+                                }
+                            }
+                        } else {
+                            marqueeStartScreen = value.startLocation
+                        }
+                    }
+
+                    if !draggingPartIDs.isEmpty || draggingPinID != nil {
+                        let rawDx = currentWorld.x - dragStartWorld.x
+                        let rawDy = currentWorld.y - dragStartWorld.y
+                        dragOffsetWorld = CGSize(
+                            width: (rawDx / 10.0).rounded() * 10.0,
+                            height: (rawDy / 10.0).rounded() * 10.0
+                        )
+                    } else if marqueeStartScreen != nil {
+                        marqueeCurrentScreen = value.location
+                    }
+                }
+            }
+            .onEnded { value in
+                let endWorld = screenToWorld(value.location, size: size)
+                let movedPx = hypot(value.translation.width, value.translation.height)
+
+                defer {
+                    panStartCenter = nil
+                    draggingPartIDs = []
+                    dragOriginalPositions = [:]
+                    dragOffsetWorld = .zero
+                    draggingPinID = nil
+                    dragPinOriginalPos = nil
+                    marqueeStartScreen = nil
+                    marqueeCurrentScreen = nil
+                }
+
+                if store.activeTool == .pan { return }
+
+                // Release tactile momentary pushbutton on mouse-up
+                if let btnID = heldButtonID {
+                    heldButtonID = nil
+                    Task { await store.runCommand("button.set", params: ["id": .string(btnID), "pressed": .bool(false)], silentError: true) }
+                    return
+                }
+
+                // Place component on click
+                if case .place(let kind) = store.activeTool {
+                    store.placePart(kind: kind, at: ELabPoint(x: endWorld.x, y: endWorld.y))
+                    if !NSEvent.modifierFlags.contains(.shift) {
+                        store.activeTool = .select
+                    }
+                    return
+                }
+
+                // Wire completion (both click-click and drag-from-pin)
+                if let startPin = store.wireStartPin {
+                    if let endPin = hitTestPin(world: endWorld), endPin.ref != startPin {
+                        store.connectWire(from: startPin, to: endPin.ref)
+                        return
+                    }
+                    if movedPx > 6 && store.activeTool != .wire {
+                        store.wireStartPin = nil
+                        return
+                    }
+                    if movedPx <= 6 && store.activeTool == .wire {
+                        if let pin = hitTestPin(world: endWorld), pin.ref != startPin {
+                            store.connectWire(from: startPin, to: pin.ref)
+                        }
+                        return
+                    }
+                    return
+                }
+
+                // Finish dragging pinned reading
+                if let pinID = draggingPinID, let orig = dragPinOriginalPos, (dragOffsetWorld.width != 0 || dragOffsetWorld.height != 0) {
+                    let nextX = orig.x + dragOffsetWorld.width
+                    let nextY = orig.y + dragOffsetWorld.height
+                    Task {
+                        await store.runCommand("measurement.pin.move", params: [
+                            "id": .string(pinID),
+                            "position": .object(["x": .number(nextX), "y": .number(nextY)])
+                        ])
+                    }
+                    return
+                }
+
+                // Finish dragging parts
+                if !draggingPartIDs.isEmpty && (dragOffsetWorld.width != 0 || dragOffsetWorld.height != 0) {
+                    var moves: [(id: String, to: ELabPoint)] = []
+                    for id in draggingPartIDs {
+                        if let orig = dragOriginalPositions[id] {
+                            moves.append((id, ELabPoint(x: orig.x + dragOffsetWorld.width, y: orig.y + dragOffsetWorld.height)))
+                        }
+                    }
+                    store.moveParts(moves)
+                    return
+                }
+
+                // Finish marquee box selection
+                if let mStart = marqueeStartScreen, let mEnd = marqueeCurrentScreen {
+                    let rectScreen = CGRect(
+                        x: min(mStart.x, mEnd.x),
+                        y: min(mStart.y, mEnd.y),
+                        width: abs(mEnd.x - mStart.x),
+                        height: abs(mEnd.y - mStart.y)
+                    )
+                    if let parts = store.scene?.parts {
+                        var hit: Set<String> = []
+                        for part in parts {
+                            let pt = worldToScreen(CGPoint(x: part.position.x, y: part.position.y), size: size)
+                            if rectScreen.contains(pt) {
+                                hit.insert(part.id)
+                            }
+                        }
+                        store.selectedIDs = hit
+                        if let first = hit.first {
+                            Task { await store.runCommand("component.select", params: ["id": .string(first)], silentError: true) }
+                        }
+                    }
+                    return
+                }
+
+                // Single click selection / direct control interaction
+                if movedPx <= 4 {
+                    if store.activeTool == .wire {
+                        if let pin = hitTestPin(world: endWorld) {
+                            store.wireStartPin = pin.ref
+                        }
+                        return
+                    }
+
+                    if let port = hitTestPort(world: endWorld) {
+                        Task { await store.runCommand("sheet.open", params: ["id": .string(port.target)]) }
+                        return
+                    }
+
+                    if let part = hitTestPart(world: endWorld) {
+                        let shift = NSEvent.modifierFlags.contains(.shift)
+                        if shift {
+                            if store.selectedIDs.contains(part.id) {
+                                store.selectedIDs.remove(part.id)
+                            } else {
+                                store.selectedIDs.insert(part.id)
+                            }
+                        } else {
+                            // Direct tactile toggle when clicking an already-selected switch or button!
+                            if store.snapshot?.selected == part.id {
+                                if part.kind == "switch" {
+                                    let closed = part.switchClosed ?? false
+                                    Task { await store.runCommand("switch.set", params: ["id": .string(part.id), "closed": .bool(!closed)]) }
+                                    return
+                                } else if part.kind == "pushbutton" || part.kind == "bouncing-pushbutton" {
+                                    Task { await store.runCommand("button.click", params: ["id": .string(part.id)]) }
+                                    return
+                                }
+                            }
+                            store.selectObject(part.id)
+                        }
+                    } else if let wire = hitTestWire(world: endWorld) {
+                        store.selectObject(wire.id)
+                    } else {
+                        store.selectObject("")
+                        store.wireStartPin = nil
+                    }
+                }
+            }
+    }
+
+    private func handleDoubleClick() {
+        guard let world = hoverWorldPoint else { return }
+        if let part = hitTestPart(world: world) {
+            if part.kind == "switch" {
+                let closed = part.switchClosed ?? false
+                Task { await store.runCommand("switch.set", params: ["id": .string(part.id), "closed": .bool(!closed)]) }
+            } else if part.kind == "pushbutton" || part.kind == "bouncing-pushbutton" {
+                Task { await store.runCommand("button.click", params: ["id": .string(part.id)]) }
+            } else if part.unit != nil && !(part.unit?.isEmpty ?? true) && part.block == nil {
+                store.activeModal = .compareChange(partID: part.id)
+            }
+        } else {
+            fitToCircuit(size: canvasSize)
+        }
+    }
+
+    // MARK: - Vector Drawing Pipeline
+
+    private func drawGrid(in context: inout GraphicsContext, size: CGSize) {
+        let minorStepWorld: CGFloat = zoom < 0.45 ? 40 : 20
+        let majorStepWorld: CGFloat = 100
+
+        let topLeft = screenToWorld(.zero, size: size)
+        let bottomRight = screenToWorld(CGPoint(x: size.width, y: size.height), size: size)
+
+        // Subtle major architectural lines
+        let startMajorX = floor(topLeft.x / majorStepWorld) * majorStepWorld
+        let startMajorY = floor(topLeft.y / majorStepWorld) * majorStepWorld
+        var majorPath = Path()
+        var mx = startMajorX
+        while mx <= bottomRight.x {
+            let sx = worldToScreen(CGPoint(x: mx, y: 0), size: size).x
+            majorPath.move(to: CGPoint(x: sx, y: 0))
+            majorPath.addLine(to: CGPoint(x: sx, y: size.height))
+            mx += majorStepWorld
+        }
+        var my = startMajorY
+        while my <= bottomRight.y {
+            let sy = worldToScreen(CGPoint(x: 0, y: my), size: size).y
+            majorPath.move(to: CGPoint(x: 0, y: sy))
+            majorPath.addLine(to: CGPoint(x: size.width, y: sy))
+            my += majorStepWorld
+        }
+        context.stroke(majorPath, with: .color(palette.canvasGridMajor), lineWidth: 1)
+
+        // Precision dot grid
+        let startX = floor(topLeft.x / minorStepWorld) * minorStepWorld
+        let startY = floor(topLeft.y / minorStepWorld) * minorStepWorld
+        var dotPath = Path()
+        let r: CGFloat = zoom > 1.2 ? 1.15 : 0.9
+        var wx = startX
+        while wx <= bottomRight.x {
+            var wy = startY
+            while wy <= bottomRight.y {
+                let s = worldToScreen(CGPoint(x: wx, y: wy), size: size)
+                dotPath.addEllipse(in: CGRect(x: s.x - r, y: s.y - r, width: r * 2, height: r * 2))
+                wy += minorStepWorld
+            }
+            wx += minorStepWorld
+        }
+        context.fill(dotPath, with: .color(palette.canvasGridDot))
+    }
+
+    private func drawWires(in context: inout GraphicsContext, size: CGSize) {
+        guard let wires = store.scene?.wires else { return }
+        let displayWires = Dictionary(uniqueKeysWithValues: (store.snapshot?.display?.wires ?? []).map { ($0.id, $0) })
+        let useVoltageColor = store.snapshot?.display?.preferences.voltageColor == true
+        let diagWires = Set((store.snapshot?.diagnosticPresentation?.items ?? []).flatMap { $0.wires ?? [] })
+
+        for wire in wires {
+            guard wire.points.count >= 2 else { continue }
+            var path = Path()
+            for (idx, pt) in wire.points.enumerated() {
+                let sp = worldToScreen(CGPoint(x: pt.x, y: pt.y), size: size)
+                if idx == 0 { path.move(to: sp) } else { path.addLine(to: sp) }
+            }
+
+            let isSelected = store.snapshot?.selected == wire.id || store.selectedIDs.contains(wire.id)
+            let isHovered = hoveredWireID == wire.id
+            let isDiag = diagWires.contains(wire.id)
+
+            var strokeColor = palette.schematicWire
+            if useVoltageColor, let hex = displayWires[wire.id]?.color, let parsed = Color(hex: hex) {
+                strokeColor = parsed
+            }
+            if isDiag { strokeColor = palette.warning }
+            if isSelected { strokeColor = palette.selectionGlow }
+
+            if isSelected || isHovered {
+                context.stroke(
+                    path,
+                    with: .color(strokeColor.opacity(0.28)),
+                    style: StrokeStyle(lineWidth: (isSelected ? 7.5 : 5.5), lineCap: .round, lineJoin: .round)
+                )
+            }
+
+            let lineWidth: CGFloat = (store.highContrastSchematic ? 2.6 : 2.0) * min(max(zoom, 0.75), 1.4)
+            context.stroke(
+                path,
+                with: .color(strokeColor),
+                style: StrokeStyle(
+                    lineWidth: isSelected ? lineWidth + 0.8 : lineWidth,
+                    lineCap: .round,
+                    lineJoin: .round,
+                    dash: wire.connected ? [] : [5, 4]
+                )
+            )
+        }
+    }
+
+    private func drawCurrentMarkers(in context: inout GraphicsContext, size: CGSize, animationTime: TimeInterval?) {
+        guard let prefs = store.snapshot?.display?.preferences, prefs.currentCues else { return }
+
+        // Smooth 60Hz interpolated current chevrons along each conducting wire when running & motion enabled
+        if let animTime = animationTime,
+           let wires = store.scene?.wires,
+           let displayWires = store.snapshot?.display?.wires {
+            let byID = Dictionary(uniqueKeysWithValues: displayWires.map { ($0.id, $0) })
+            let electronFlip: Double = (prefs.direction == "electron") ? -1.0 : 1.0
+
+            for wire in wires where wire.connected && wire.points.count >= 2 {
+                guard let disp = byID[wire.id], let rawCurrent = disp.current, abs(rawCurrent) > 1e-7 else { continue }
+                let signedI = rawCurrent * electronFlip
+                let absI = abs(signedI)
+
+                // Compute cumulative polyline segment lengths in world units
+                var segLengths: [Double] = []
+                var totalLen = 0.0
+                for i in 0..<(wire.points.count - 1) {
+                    let a = wire.points[i], b = wire.points[i + 1]
+                    let l = hypot(b.x - a.x, b.y - a.y)
+                    segLengths.append(l)
+                    totalLen += l
+                }
+                guard totalLen > 12 else { continue }
+
+                // Logarithmic speed curve so µA drifts softly, mA glides crisply, A zips briskly
+                let speedWorldPerSec = min(170.0, max(18.0, log10(1.0 + absI / 1e-4) * 58.0))
+                let spacingWorld = 64.0
+                let rawOffset = (animTime * speedWorldPerSec).truncatingRemainder(dividingBy: spacingWorld)
+                let phase = signedI >= 0 ? rawOffset : (spacingWorld - rawOffset)
+
+                var dist = phase
+                while dist < totalLen {
+                    if let sample = samplePolyline(points: wire.points, segLengths: segLengths, atDistance: dist) {
+                        let angle = signedI >= 0 ? sample.angle : (sample.angle + .pi)
+                        drawChevron(in: &context, worldPt: sample.point, angle: angle, size: size, glow: true)
+                    }
+                    dist += spacingWorld
+                }
+            }
+            return
+        }
+
+        // Static directional chevrons (paused, reduced motion, or currentMotion == false)
+        guard let markers = store.scene?.markers, !markers.isEmpty else { return }
+        for marker in markers {
+            let angle: Double
+            if let a = marker.angle {
+                angle = a
+            } else if let dx = marker.dx, let dy = marker.dy {
+                angle = atan2(dy, dx)
+            } else {
+                angle = 0
+            }
+            let pt = marker.point
+            drawChevron(in: &context, worldPt: CGPoint(x: pt.x, y: pt.y), angle: angle, size: size, glow: false)
+        }
+    }
+
+    private func samplePolyline(points: [ELabPoint], segLengths: [Double], atDistance d: Double) -> (point: CGPoint, angle: Double)? {
+        var remaining = d
+        for i in 0..<segLengths.count {
+            let l = segLengths[i]
+            if remaining <= l && l > 1e-6 {
+                let t = remaining / l
+                let a = points[i], b = points[i + 1]
+                let pt = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+                return (pt, atan2(b.y - a.y, b.x - a.x))
+            }
+            remaining -= l
+        }
+        return nil
+    }
+
+    private func drawChevron(in context: inout GraphicsContext, worldPt: CGPoint, angle: Double, size: CGSize, glow: Bool) {
+        let center = worldToScreen(worldPt, size: size)
+        let sz = 5.6 * min(max(zoom, 0.75), 1.35)
+        var arrow = Path()
+        arrow.move(to: CGPoint(x: sz, y: 0))
+        arrow.addLine(to: CGPoint(x: -sz * 0.75, y: -sz * 0.65))
+        arrow.addLine(to: CGPoint(x: -sz * 0.35, y: 0))
+        arrow.addLine(to: CGPoint(x: -sz * 0.75, y: sz * 0.65))
+        arrow.closeSubpath()
+
+        let t = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: angle)
+        if glow {
+            let haloR = sz * 1.45
+            context.fill(
+                Path(ellipseIn: CGRect(x: center.x - haloR, y: center.y - haloR, width: haloR * 2, height: haloR * 2)),
+                with: .color(palette.currentCue.opacity(0.22))
+            )
+        }
+        context.fill(arrow.applying(t), with: .color(palette.currentCue))
+    }
+
+    private func drawSheetPorts(in context: inout GraphicsContext, size: CGSize) {
+        guard let ports = store.scene?.ports, !ports.isEmpty else { return }
+        for port in ports {
+            let p = worldToScreen(CGPoint(x: port.x, y: port.y), size: size)
+            let text = Text("↗ \(port.name)")
+                .font(.system(size: 11 * min(max(zoom, 0.8), 1.2), weight: .semibold, design: .rounded))
+                .foregroundStyle(palette.accent)
+            let resolved = context.resolve(text)
+            let textSize = resolved.measure(in: CGSize(width: 220, height: 30))
+            let pillW = textSize.width + 16
+            let pillH = textSize.height + 8
+            let x = port.side >= 0 ? p.x : p.x - pillW
+            let rect = CGRect(x: x, y: p.y - pillH / 2, width: pillW, height: pillH)
+            let rounded = Path(roundedRect: rect, cornerRadius: 6)
+            context.fill(rounded, with: .color(palette.surfaceElevated))
+            context.stroke(rounded, with: .color(palette.accent.opacity(0.65)), lineWidth: 1.2)
+            context.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
+        }
+    }
+
+    private func drawParts(in context: inout GraphicsContext, size: CGSize) {
+        guard let parts = store.scene?.parts else { return }
+        let ledsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.mixed?.leds ?? []).map { ($0.id, $0) })
+        let diagObjects = Set((store.snapshot?.diagnosticPresentation?.items ?? []).flatMap { $0.objects ?? [] })
+        let diagTerminals = Set((store.snapshot?.diagnosticPresentation?.items ?? []).flatMap { $0.terminals ?? [] })
+
+        for part in parts {
+            let isDragging = draggingPartIDs.contains(part.id)
+            let dx = isDragging ? dragOffsetWorld.width : 0
+            let dy = isDragging ? dragOffsetWorld.height : 0
+
+            let centerWorld = CGPoint(x: part.position.x + dx, y: part.position.y + dy)
+            let centerScreen = worldToScreen(centerWorld, size: size)
+            let isSelected = store.selectedIDs.contains(part.id) || store.snapshot?.selected == part.id
+            let isHovered = hoveredPartID == part.id
+            let isDiag = diagObjects.contains(part.id)
+            let scopeHoverTraceIdx = store.hoveredScopeTraceIndex(forComponentID: part.id)
+            let isHeldButton = heldButtonID == part.id
+
+            // Cross-panel Scope trace hover glow halo!
+            if let traceIdx = scopeHoverTraceIdx, part.bounds.count == 4 {
+                let traceColor = palette.traceColors[traceIdx % palette.traceColors.count]
+                let tl = worldToScreen(CGPoint(x: part.bounds[0] + dx - 14, y: part.bounds[1] + dy - 14), size: size)
+                let br = worldToScreen(CGPoint(x: part.bounds[2] + dx + 14, y: part.bounds[3] + dy + 14), size: size)
+                let rect = CGRect(x: tl.x, y: tl.y, width: max(24, br.x - tl.x), height: max(24, br.y - tl.y))
+                let aura = Path(roundedRect: rect, cornerRadius: 12)
+                context.fill(aura, with: .color(traceColor.opacity(0.18)))
+                context.stroke(aura, with: .color(traceColor), lineWidth: 2.2)
+            }
+
+            // Tactile held pushbutton press ring
+            if isHeldButton {
+                let r = 24 * zoom
+                let ring = Path(ellipseIn: CGRect(x: centerScreen.x - r, y: centerScreen.y - r, width: r * 2, height: r * 2))
+                context.fill(ring, with: .color(palette.pinHover.opacity(0.22)))
+                context.stroke(ring, with: .color(palette.pinHover), lineWidth: 2)
+            }
+
+            // Selection bounding frame
+            if (isSelected || isHovered || isDiag) && part.bounds.count == 4 {
+                let tl = worldToScreen(CGPoint(x: part.bounds[0] + dx - 8, y: part.bounds[1] + dy - 8), size: size)
+                let br = worldToScreen(CGPoint(x: part.bounds[2] + dx + 8, y: part.bounds[3] + dy + 8), size: size)
+                let rect = CGRect(x: tl.x, y: tl.y, width: max(16, br.x - tl.x), height: max(16, br.y - tl.y))
+                let box = Path(roundedRect: rect, cornerRadius: 8)
+                let frameColor = isDiag ? palette.warning : (isSelected ? palette.selectionGlow : palette.accent)
+                if isSelected {
+                    context.fill(box, with: .color(frameColor.opacity(0.08)))
+                }
+                context.stroke(
+                    box,
+                    with: .color(frameColor.opacity(isSelected ? 0.85 : 0.45)),
+                    style: StrokeStyle(lineWidth: isSelected ? 1.5 : 1.0, dash: isSelected ? [5, 4] : [3, 3])
+                )
+            }
+
+            // Live LED glow halo! (supports both mixed-network LEDs and simple series DC LED circuits)
+            if part.kind == "led" {
+                var brightness = ledsByID[part.id]?.effectiveBrightness ?? 0
+                if brightness <= 0.01,
+                   let dcRes = store.snapshot?.result,
+                   dcRes.stale != true,
+                   dcRes.ledID == part.id,
+                   let curr = dcRes.currentA, curr > 0 {
+                    brightness = max(0, min(1, curr / 0.015))
+                }
+                if brightness > 0.02 {
+                    let glowRadius = (18 + 26 * brightness) * zoom
+                    let glowRect = CGRect(
+                        x: centerScreen.x - glowRadius,
+                        y: centerScreen.y - glowRadius,
+                        width: glowRadius * 2,
+                        height: glowRadius * 2
+                    )
+                    let gradient = Gradient(colors: [
+                        Color(red: 1.0, green: 0.28, blue: 0.22).opacity(0.55 * brightness),
+                        Color(red: 1.0, green: 0.35, blue: 0.18).opacity(0.18 * brightness),
+                        Color.clear
+                    ])
+                    context.fill(
+                        Path(ellipseIn: glowRect),
+                        with: .radialGradient(gradient, center: centerScreen, startRadius: 2, endRadius: glowRadius)
+                    )
+                }
+            }
+
+            // Transform for part local vector paths
+            let partTransform = CGAffineTransform(translationX: centerScreen.x, y: centerScreen.y)
+                .scaledBy(x: zoom, y: zoom)
+                .rotated(by: Double(part.rotation) * .pi / 180.0)
+
+            let strokeColor: Color = isSelected ? palette.selectionGlow : (isDiag ? palette.warning : palette.schematicStroke)
+            let lineWidth: CGFloat = (store.highContrastSchematic ? 2.4 : 1.85) * min(max(zoom, 0.7), 1.45)
+
+            for d in part.paths {
+                let p = SVGPathParser.parse(d).applying(partTransform)
+                context.stroke(
+                    p,
+                    with: .color(strokeColor),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
+                )
+            }
+
+            // 7-Segment Display lit segments
+            if let segments = part.segments, !segments.isEmpty {
+                let lit = part.lit ?? []
+                for (idx, segD) in segments.enumerated() {
+                    let isLit = idx < lit.count && lit[idx]
+                    let segPath = SVGPathParser.parse(segD).applying(partTransform)
+                    if isLit {
+                        context.stroke(segPath, with: .color(Color.red.opacity(0.35)), style: StrokeStyle(lineWidth: 6 * zoom, lineCap: .round))
+                    }
+                    context.stroke(
+                        segPath,
+                        with: .color(isLit ? Color(red: 1.0, green: 0.28, blue: 0.24) : palette.schematicStroke.opacity(0.2)),
+                        style: StrokeStyle(lineWidth: 2.6 * zoom, lineCap: .round)
+                    )
+                }
+            }
+
+            // Internal symbol labels (+, -, G, D, S, etc.)
+            if let internalLabels = part.labels {
+                let fontSize = (store.largeSchematicLabels ? 11.5 : 9.5) * zoom
+                if fontSize >= 6 {
+                    for lbl in internalLabels {
+                        let local = CGPoint(x: lbl.x, y: lbl.y).applying(partTransform)
+                        let text = Text(lbl.text)
+                            .font(.system(size: fontSize, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.schematicValue)
+                        context.draw(text, at: local, anchor: .center)
+                    }
+                }
+            }
+
+            // Component ID & engineering value readout
+            let labelFont = (store.largeSchematicLabels ? 14.0 : 12.0) * min(max(zoom, 0.65), 1.35)
+            let valueFont = (store.largeSchematicLabels ? 12.5 : 10.5) * min(max(zoom, 0.65), 1.35)
+            if part.kind != "junction" && labelFont >= 7 {
+                let labelAnchorY = (part.bounds.count == 4 ? part.bounds[1] : part.position.y - 24) + dy - 10
+                let labelPos = worldToScreen(CGPoint(x: centerWorld.x, y: labelAnchorY), size: size)
+                let titleText = part.kind == "net-label" ? (part.label ?? part.id) : part.id
+                context.draw(
+                    Text(titleText)
+                        .font(.system(size: labelFont, weight: .semibold, design: .rounded))
+                        .foregroundStyle(isSelected ? palette.selectionGlow : palette.schematicLabel),
+                    at: labelPos,
+                    anchor: .bottom
+                )
+
+                if let val = part.valueText, !val.isEmpty, part.kind != "net-label" {
+                    let valAnchorY = (part.bounds.count == 4 ? part.bounds[3] : part.position.y + 24) + dy + 8
+                    let valPos = worldToScreen(CGPoint(x: centerWorld.x, y: valAnchorY), size: size)
+                    context.draw(
+                        Text(val)
+                            .font(.system(size: valueFont, weight: .medium, design: .monospaced))
+                            .foregroundStyle(palette.schematicValue),
+                        at: valPos,
+                        anchor: .top
+                    )
+                }
+            }
+
+            // Terminal pins
+            for pin in part.pins {
+                let pinPos = worldToScreen(CGPoint(x: pin.x + dx, y: pin.y + dy), size: size)
+                let isPinHovered = hoveredPinRef == pin.ref
+                let isWireStart = store.wireStartPin == pin.ref
+                let isDiagPin = diagTerminals.contains(pin.ref)
+                let showStrong = store.activeTool == .wire || isPinHovered || isWireStart || isDiagPin || isSelected
+
+                let r: CGFloat = (isPinHovered || isWireStart ? 5.2 : (showStrong ? 3.5 : 2.2)) * min(max(zoom, 0.75), 1.25)
+                let dot = Path(ellipseIn: CGRect(x: pinPos.x - r, y: pinPos.y - r, width: r * 2, height: r * 2))
+                let fill: Color = isWireStart || isPinHovered ? palette.pinHover : (isDiagPin ? palette.warning : palette.pinFill)
+
+                if isPinHovered || isWireStart || isDiagPin {
+                    let haloR = r + 4.5
+                    context.fill(
+                        Path(ellipseIn: CGRect(x: pinPos.x - haloR, y: pinPos.y - haloR, width: haloR * 2, height: haloR * 2)),
+                        with: .color(fill.opacity(0.25))
+                    )
+                }
+                context.fill(dot, with: .color(fill.opacity(showStrong ? 1.0 : 0.65)))
+
+                if isPinHovered {
+                    let tag = Text(pin.ref)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.instrumentText)
+                    let resolved = context.resolve(tag)
+                    let sz = resolved.measure(in: CGSize(width: 180, height: 24))
+                    let bg = CGRect(x: pinPos.x + 9, y: pinPos.y - sz.height / 2 - 4, width: sz.width + 12, height: sz.height + 8)
+                    context.fill(Path(roundedRect: bg, cornerRadius: 5), with: .color(palette.instrumentBackground.opacity(0.94)))
+                    context.stroke(Path(roundedRect: bg, cornerRadius: 5), with: .color(palette.pinHover.opacity(0.7)), lineWidth: 1)
+                    context.draw(resolved, at: CGPoint(x: bg.midX, y: bg.midY), anchor: .center)
+                }
+            }
+        }
+    }
+
+    private func drawPinnedReadings(in context: inout GraphicsContext, size: CGSize) {
+        guard let pins = store.snapshot?.pinnedReadings, !pins.isEmpty else { return }
+        for pin in pins {
+            let isDragging = draggingPinID == pin.id
+            let worldPt = CGPoint(
+                x: pin.definition.position.x + (isDragging ? dragOffsetWorld.width : 0),
+                y: pin.definition.position.y + (isDragging ? dragOffsetWorld.height : 0)
+            )
+            let sp = worldToScreen(worldPt, size: size)
+            let valueStr = pin.display ?? EngineeringFormat.value(pin.value, unit: pin.probe.unit)
+            let labelText = Text("\(pin.probe.label): ")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.schematicValue)
+            + Text(valueStr)
+                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(palette.accent)
+
+            let resolved = context.resolve(labelText)
+            let sz = resolved.measure(in: CGSize(width: 240, height: 30))
+            let rect = CGRect(x: sp.x, y: sp.y - sz.height / 2 - 5, width: sz.width + 16, height: sz.height + 10)
+            let pill = Path(roundedRect: rect, cornerRadius: 7)
+            context.fill(pill, with: .color(palette.surfaceElevated.opacity(0.95)))
+            context.stroke(pill, with: .color(palette.accent.opacity(0.55)), lineWidth: 1)
+            context.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
+        }
+    }
+
+    private func drawWirePreview(in context: inout GraphicsContext, size: CGSize) {
+        guard let startRef = store.wireStartPin,
+              let endWorld = hoverWorldPoint,
+              let startPin = store.scene?.parts.flatMap(\.pins).first(where: { $0.ref == startRef }) else { return }
+
+        let a = worldToScreen(CGPoint(x: startPin.x, y: startPin.y), size: size)
+        let targetWorld: CGPoint
+        if let snap = hitTestPin(world: endWorld) {
+            targetWorld = CGPoint(x: snap.x, y: snap.y)
+        } else {
+            targetWorld = endWorld
+        }
+        let b = worldToScreen(targetWorld, size: size)
+
+        var preview = Path()
+        preview.move(to: a)
+        preview.addLine(to: CGPoint(x: b.x, y: a.y))
+        preview.addLine(to: b)
+        context.stroke(
+            preview,
+            with: .color(palette.pinHover),
+            style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round, dash: [6, 4])
+        )
+    }
+
+    private func drawPlacementGhost(in context: inout GraphicsContext, size: CGSize) {
+        guard case .place(let kind) = store.activeTool,
+              let world = hoverWorldPoint,
+              let paths = store.catalog?.symbols[kind] else { return }
+        let snapped = CGPoint(x: (world.x / 10).rounded() * 10, y: (world.y / 10).rounded() * 10)
+        let sp = worldToScreen(snapped, size: size)
+        let transform = CGAffineTransform(translationX: sp.x, y: sp.y)
+            .scaledBy(x: zoom, y: zoom)
+            .rotated(by: Double(store.placementRotation) * .pi / 180.0)
+        for d in paths {
+            let p = SVGPathParser.parse(d).applying(transform)
+            context.stroke(p, with: .color(palette.accent.opacity(0.75)), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+        }
+    }
+
+    private func drawDropGhost(in context: inout GraphicsContext, size: CGSize) {
+        guard let kind = dropGhostKind,
+              let world = dropGhostWorld,
+              let paths = store.catalog?.symbols[kind] else { return }
+        let snapped = CGPoint(x: (world.x / 10).rounded() * 10, y: (world.y / 10).rounded() * 10)
+        let sp = worldToScreen(snapped, size: size)
+        let r = 34 * zoom
+        let halo = Path(ellipseIn: CGRect(x: sp.x - r, y: sp.y - r, width: r * 2, height: r * 2))
+        context.fill(halo, with: .color(palette.accent.opacity(0.14)))
+        context.stroke(halo, with: .color(palette.accent.opacity(0.5)), style: StrokeStyle(lineWidth: 1.2, dash: [4, 4]))
+
+        let transform = CGAffineTransform(translationX: sp.x, y: sp.y)
+            .scaledBy(x: zoom, y: zoom)
+            .rotated(by: Double(store.placementRotation) * .pi / 180.0)
+        for d in paths {
+            let p = SVGPathParser.parse(d).applying(transform)
+            context.stroke(p, with: .color(palette.accent), style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+        }
+    }
+
+    private func drawMarquee(in context: inout GraphicsContext) {
+        guard let a = marqueeStartScreen, let b = marqueeCurrentScreen else { return }
+        let rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+        let box = Path(roundedRect: rect, cornerRadius: 3)
+        context.fill(box, with: .color(palette.accent.opacity(0.12)))
+        context.stroke(box, with: .color(palette.accent.opacity(0.75)), lineWidth: 1)
+    }
+}
+
+/// Real-time DropDelegate for dragging components from the Parts Sidebar directly onto the schematic canvas.
+private struct PartCanvasDropDelegate: DropDelegate {
+    let canvasSize: CGSize
+    let screenToWorld: (CGPoint) -> CGPoint
+    let onUpdate: (String, CGPoint) -> Void
+    let onExit: () -> Void
+    let onPerform: (String, CGPoint) -> Void
+
+    private static var lastKnownKind: String = "resistor"
+
+    func dropEntered(info: DropInfo) {
+        extractKind(from: info) { kind in
+            Self.lastKnownKind = kind
+            onUpdate(kind, screenToWorld(info.location))
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        onUpdate(Self.lastKnownKind, screenToWorld(info.location))
+        return DropProposal(operation: .copy)
+    }
+
+    func dropExited(info: DropInfo) {
+        onExit()
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let loc = info.location
+        let worldPt = screenToWorld(loc)
+        extractKind(from: info) { kind in
+            Self.lastKnownKind = kind
+            onPerform(kind, worldPt)
+        }
+        return true
+    }
+
+    private func extractKind(from info: DropInfo, completion: @escaping (String) -> Void) {
+        guard let provider = info.itemProviders(for: [.plainText]).first else { return }
+        provider.loadObject(ofClass: NSString.self) { item, _ in
+            guard let raw = item as? String, raw.hasPrefix("macelab-part:") else { return }
+            let kind = String(raw.dropFirst("macelab-part:".count))
+            DispatchQueue.main.async {
+                completion(kind)
+            }
+        }
+    }
+}
+
+/// AppKit bridge for smooth trackpad scroll-pan, Cmd/Option-wheel zoom, and right-click target capture.
+private struct ScrollWheelZoomPanCatcher: NSViewRepresentable {
+    let onScroll: (CGFloat, CGFloat, Bool, CGPoint) -> Void
+    let onRightClick: (CGPoint) -> Void
+
+    func makeNSView(context: Context) -> CatcherView {
+        let view = CatcherView()
+        view.onScroll = onScroll
+        view.onRightClick = onRightClick
+        return view
+    }
+
+    func updateNSView(_ nsView: CatcherView, context: Context) {
+        nsView.onScroll = onScroll
+        nsView.onRightClick = onRightClick
+    }
+
+    final class CatcherView: NSView {
+        var onScroll: ((CGFloat, CGFloat, Bool, CGPoint) -> Void)?
+        var onRightClick: ((CGPoint) -> Void)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil && monitor == nil {
+                monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .rightMouseDown]) { [weak self] event in
+                    guard let self, let win = self.window, event.window === win else { return event }
+                    let local = self.convert(event.locationInWindow, from: nil)
+                    guard self.bounds.contains(local) else { return event }
+                    let swiftUIPoint = CGPoint(x: local.x, y: self.bounds.height - local.y)
+
+                    if event.type == .rightMouseDown {
+                        self.onRightClick?(swiftUIPoint)
+                        return event
+                    }
+                    if event.type == .scrollWheel {
+                        let isZoom = event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option) || !event.hasPreciseScrollingDeltas
+                        let dx = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.scrollingDeltaX * 10
+                        let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
+                        self.onScroll?(dx, dy, isZoom, swiftUIPoint)
+                        return nil
+                    }
+                    return event
+                }
+            } else if window == nil, let m = monitor {
+                NSEvent.removeMonitor(m)
+                monitor = nil
+            }
+        }
+
+        deinit {
+            if let m = monitor { NSEvent.removeMonitor(m) }
+        }
+    }
+}
+
+/// Floating non-modal Guided Learning card rendered over the schematic canvas.
+struct LearningGuideOverlay: View {
+    @ObservedObject var store: WorkbenchStore
+    let lesson: LearningActivity
+    let palette: StudioPalette
+
+    var body: some View {
+        let step = lesson.steps[min(store.activeLessonStep, lesson.steps.count - 1)]
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(lesson.title, systemImage: lesson.icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                Spacer()
+                Text("Step \(store.activeLessonStep + 1) of \(lesson.steps.count)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Button {
+                    store.activeLesson = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text(step.heading)
+                .font(.system(size: 13, weight: .semibold))
+
+            Text(step.body)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Button("Previous") {
+                    if store.activeLessonStep > 0 { store.activeLessonStep -= 1 }
+                }
+                .disabled(store.activeLessonStep == 0)
+                .controlSize(.small)
+
+                Spacer()
+
+                Button(store.activeLessonStep == lesson.steps.count - 1 ? "Finish Activity" : "Next Step") {
+                    if store.activeLessonStep < lesson.steps.count - 1 {
+                        store.activeLessonStep += 1
+                    } else {
+                        store.activeLesson = nil
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.accent.opacity(0.45), lineWidth: 1))
+        .shadow(color: .black.opacity(0.24), radius: 14, y: 6)
+    }
+}

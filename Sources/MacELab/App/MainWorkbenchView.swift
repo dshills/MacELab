@@ -1,0 +1,588 @@
+import SwiftUI
+import AppKit
+
+struct MainWorkbenchView: View {
+    @ObservedObject var store: WorkbenchStore
+    @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.openWindow) private var openWindow
+
+    @State private var sidebarWidth: CGFloat = 248
+    @State private var inspectorWidth: CGFloat = 310
+    @State private var dragBaseInstrumentHeight: CGFloat?
+
+    private var palette: StudioPalette {
+        StudioPalette.resolve(store.appearance, systemScheme: systemScheme)
+    }
+
+    var body: some View {
+        ZStack {
+            if store.isConnected {
+                workbenchBody
+            } else {
+                startupOverlay
+            }
+
+            // Toast notification stack (bottom-center floating glass pills)
+            VStack {
+                Spacer()
+                VStack(spacing: 6) {
+                    ForEach(store.toasts) { toast in
+                        HStack(spacing: 8) {
+                            Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(toast.isError ? palette.danger : palette.positive)
+                            Text(toast.message)
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(toast.isError ? palette.danger.opacity(0.5) : palette.borderStrong, lineWidth: 1))
+                        .shadow(color: .black.opacity(0.22), radius: 12, y: 4)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .padding(.bottom, 34)
+                .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.toasts)
+            }
+            .allowsHitTesting(false)
+        }
+        .preferredColorScheme(store.appearance.preferredColorScheme)
+        .background(palette.windowBackground)
+        .background(KeyboardShortcutCatcher(store: store))
+        .sheet(item: $store.activeModal) { modal in
+            modalContent(for: modal)
+                .preferredColorScheme(store.appearance.preferredColorScheme)
+        }
+        .alert(
+            store.pendingDiscardPrompt?.title ?? "Unsaved Changes",
+            isPresented: Binding(
+                get: { store.pendingDiscardPrompt != nil },
+                set: { if !$0 { store.pendingDiscardPrompt = nil } }
+            )
+        ) {
+            Button("Save Project First") {
+                store.pendingDiscardPrompt = nil
+                store.saveCurrentProject()
+            }
+            Button("Continue (Archive Copy)", role: .destructive) {
+                let action = store.pendingDiscardPrompt?.action
+                store.pendingDiscardPrompt = nil
+                if let action { Task { await action() } }
+            }
+            Button("Cancel", role: .cancel) {
+                store.pendingDiscardPrompt = nil
+            }
+        } message: {
+            Text(store.pendingDiscardPrompt?.message ?? "")
+        }
+    }
+
+    // MARK: - Main Studio Layout
+
+    private var workbenchBody: some View {
+        VStack(spacing: 0) {
+            topHeaderBar
+
+            HStack(spacing: 0) {
+                if store.showSidebar {
+                    PartsSidebarView(store: store, palette: palette)
+                        .frame(width: sidebarWidth)
+                    Rectangle().fill(palette.borderSubtle).frame(width: 1)
+                }
+
+                // Center: Schematic Canvas + Resizable Instrument Bench
+                VStack(spacing: 0) {
+                    SchematicCanvasView(store: store, palette: palette)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if store.showInstruments {
+                        // Precision drag splitter handle
+                        ZStack {
+                            palette.instrumentBackground
+                            Capsule()
+                                .fill(Color.white.opacity(0.24))
+                                .frame(width: 36, height: 3.5)
+                        }
+                        .frame(height: 9)
+                        .overlay(alignment: .top) {
+                            Rectangle().fill(palette.borderStrong).frame(height: 1)
+                        }
+                        .onHover { hovering in
+                            if hovering { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 1)
+                                .onChanged { value in
+                                    if dragBaseInstrumentHeight == nil {
+                                        dragBaseInstrumentHeight = store.instrumentHeight
+                                    }
+                                    if let base = dragBaseInstrumentHeight {
+                                        store.instrumentHeight = min(max(base - value.translation.height, 165), 480)
+                                    }
+                                }
+                                .onEnded { _ in
+                                    dragBaseInstrumentHeight = nil
+                                }
+                        )
+
+                        InstrumentsDockView(store: store, palette: palette)
+                            .frame(height: store.instrumentHeight)
+                    } else {
+                        // Compact collapsed instrument bar
+                        HStack {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) { store.showInstruments = true }
+                            } label: {
+                                Label("Show Instruments (Scope · Spectrum · Sweep · Tests)", systemImage: "chevron.up")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(palette.accent)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(palette.sidebarBackground)
+                        .overlay(alignment: .top) { Rectangle().fill(palette.borderSubtle).frame(height: 1) }
+                    }
+                }
+
+                if store.showInspector {
+                    Rectangle().fill(palette.borderSubtle).frame(width: 1)
+                    InspectorView(store: store, palette: palette)
+                        .frame(width: inspectorWidth)
+                }
+            }
+
+            bottomStatusBar
+        }
+    }
+
+    // MARK: - Apple Pro Studio Header Bar
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 12) {
+            // Left: Brand + Sidebar toggle
+            HStack(spacing: 10) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { store.showSidebar.toggle() }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13.5))
+                        .frame(width: 28, height: 26)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(store.showSidebar ? palette.accent : .secondary)
+                .help("Toggle Components Sidebar")
+
+                HStack(spacing: 7) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(
+                                LinearGradient(
+                                    colors: [palette.accent, palette.accent.opacity(0.72)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 26, height: 26)
+                        Image(systemName: "bolt.horizontal.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(palette.isDark ? Color.black.opacity(0.85) : Color.white)
+                    }
+                    Text("MacELab")
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                }
+            }
+
+            Spacer()
+
+            // Center: Document Title & Autosave status
+            VStack(spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(store.documentTitle)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
+                    if store.isDirty {
+                        Circle()
+                            .fill(palette.accent)
+                            .frame(width: 6.5, height: 6.5)
+                            .help("Unsaved changes (autosaved locally)")
+                    }
+                }
+                Text(store.workspace.error ?? (store.isDirty ? "Autosaved locally · changes to save" : "Saved in MacELab library"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(store.workspace.error != nil ? palette.danger : .secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: 340)
+
+            Spacer()
+
+            // Right: Workspace actions
+            HStack(spacing: 6) {
+                headerButton("Projects", icon: "folder") {
+                    store.activeModal = .projects
+                }
+
+                headerButton("Agent", icon: "cpu", dotColor: store.agent.enabled ? palette.positive : nil) {
+                    store.activeModal = .agentConnection
+                }
+
+                Button {
+                    store.activeModal = .commandPalette()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11.5))
+                        Text("Commands")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("⌘K")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+
+                // Native macOS Share & New Window menu
+                Menu {
+                    Button {
+                        store.shareArtifact(kind: "png", defaultFilename: "\(store.documentTitle).png")
+                    } label: {
+                        Label("Share Schematic PNG…", systemImage: "photo")
+                    }
+                    Button {
+                        store.shareArtifact(kind: "pdf", defaultFilename: "\(store.documentTitle).pdf")
+                    } label: {
+                        Label("Share Schematic PDF…", systemImage: "doc.richtext")
+                    }
+                    Button {
+                        store.shareArtifact(kind: "project", defaultFilename: "\(store.documentTitle).elab")
+                    } label: {
+                        Label("Share .elab Project…", systemImage: "doc.badge.gearshape")
+                    }
+                    Divider()
+                    Button {
+                        openWindow(id: "workbench")
+                    } label: {
+                        Label("New Independent Window", systemImage: "macwindow.badge.plus")
+                    }
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 13))
+                        .frame(width: 28, height: 26)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Share Schematic or Open New Window")
+
+                // Theme quick cycle menu
+                Menu {
+                    ForEach(AppAppearance.allCases) { theme in
+                        Button {
+                            store.appearance = theme
+                        } label: {
+                            Label(theme.label, systemImage: store.appearance == theme ? "checkmark" : theme.iconName)
+                        }
+                    }
+                } label: {
+                    Image(systemName: store.appearance.iconName)
+                        .font(.system(size: 13))
+                        .frame(width: 28, height: 26)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Appearance (System · Light · Dark · Apollo)")
+
+                Button("Open") {
+                    store.openElabFilePanel()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    store.saveCurrentProject()
+                } label: {
+                    Label("Save", systemImage: "square.and.arrow.down")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+                .controlSize(.small)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { store.showInspector.toggle() }
+                } label: {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 13.5))
+                        .frame(width: 28, height: 26)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(store.showInspector ? palette.accent : .secondary)
+                .help("Toggle Inspector")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(palette.sidebarBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(palette.borderSubtle).frame(height: 1)
+        }
+    }
+
+    private func headerButton(_ title: String, icon: String, dotColor: Color? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let dotColor {
+                    Circle().fill(dotColor).frame(width: 6, height: 6)
+                } else {
+                    Image(systemName: icon).font(.system(size: 11.5))
+                }
+                Text(title).font(.system(size: 12, weight: .medium))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Bottom Status Bar
+
+    private var bottomStatusBar: some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(store.isConnected ? palette.positive : palette.danger)
+                    .frame(width: 6.5, height: 6.5)
+                Text("Local ELab Engine")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            Text("\(store.snapshot?.components.count ?? 0) parts · \(store.snapshot?.wires.count ?? 0) wires")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+
+            if let sheets = store.snapshot?.sheets, !sheets.isEmpty {
+                Text("\(sheets.count + 1) sheets")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if let analysis = store.snapshot?.analysis {
+                Text(analysis)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            if let t = store.snapshot?.display?.time ?? store.snapshot?.mixed?.timeS ?? store.snapshot?.transient?.timeS {
+                Text("t = \(EngineeringFormat.time(t))")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Button {
+                store.activeModal = .diagnosticReport
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Engine Info & Diagnostic Report")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+        .background(palette.sidebarBackground)
+        .overlay(alignment: .top) {
+            Rectangle().fill(palette.borderSubtle).frame(height: 1)
+        }
+    }
+
+    // MARK: - Startup / Error State
+
+    private var startupOverlay: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 18)
+                    .fill(palette.accent.opacity(0.16))
+                    .frame(width: 68, height: 68)
+                Image(systemName: "bolt.horizontal.fill")
+                    .font(.system(size: 32, weight: .bold))
+                    .foregroundStyle(palette.accent)
+            }
+
+            Text("MacELab")
+                .font(.system(size: 24, weight: .bold, design: .rounded))
+
+            if let err = store.startupError {
+                Text(err)
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.danger)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 440)
+
+                Button("Retry Engine Startup") {
+                    Task { await store.bootstrap() }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+            } else {
+                ProgressView()
+                Text(store.engineManager.statusMessage)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.windowBackground)
+    }
+
+    // MARK: - Sheet Modal Router
+
+    @ViewBuilder
+    private func modalContent(for modal: ActiveSheetModal) -> some View {
+        switch modal {
+        case .examples:
+            ExamplesBrowserSheet(store: store)
+        case .projects:
+            ProjectsLibrarySheet(store: store)
+        case .compareChange(let partID):
+            CompareChangeSheet(store: store, partID: partID)
+        case .schematicReplay(let recID):
+            SchematicReplaySheet(store: store, recordingID: recID)
+        case .troubleshoot:
+            TroubleshootSheet(store: store)
+        case .manageSheets:
+            ManageSheetsSheet(store: store)
+        case .findInProject:
+            FindInProjectSheet(store: store)
+        case .commandPalette(let initial):
+            CommandPaletteSheet(store: store, initialCommandID: initial)
+        case .agentConnection:
+            AgentConnectionSheet(store: store)
+        case .diagnosticReport:
+            DiagnosticReportSheet(store: store)
+        case .recordDialog:
+            RecordDialogSheet(store: store)
+        case .saveProject(let isCopy):
+            SaveProjectSheet(store: store, isCopy: isCopy)
+        case .helpAndShortcuts:
+            HelpAndShortcutsSheet(store: store)
+        }
+    }
+}
+
+/// Captures single-key workbench shortcuts (V, W, H, F, R, Space, Backspace, Esc, Arrows)
+/// ONLY when no text input field is currently focused.
+private struct KeyboardShortcutCatcher: NSViewRepresentable {
+    @ObservedObject var store: WorkbenchStore
+
+    func makeNSView(context: Context) -> KeyView {
+        let v = KeyView()
+        v.store = store
+        return v
+    }
+
+    func updateNSView(_ nsView: KeyView, context: Context) {
+        nsView.store = store
+    }
+
+    final class KeyView: NSView {
+        weak var store: WorkbenchStore?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil && monitor == nil {
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    guard let self, let store = self.store, let win = self.window, event.window === win else { return event }
+                    // Never hijack text editing
+                    if win.firstResponder is NSTextView || win.firstResponder is NSTextField {
+                        return event
+                    }
+                    // Ignore when modal sheet is open
+                    if store.activeModal != nil { return event }
+
+                    let mods = event.modifierFlags.intersection([.command, .option, .control])
+                    if !mods.isEmpty { return event }
+
+                    switch event.keyCode {
+                    case 53: // Escape
+                        store.activeTool = .select
+                        store.wireStartPin = nil
+                        return nil
+                    case 51, 117: // Delete / Forward Delete
+                        if !store.selectedIDs.isEmpty || (store.snapshot?.selected?.isEmpty == false) {
+                            store.deleteSelected()
+                            return nil
+                        }
+                    case 49: // Space
+                        store.togglePlayPause()
+                        return nil
+                    case 123: // Left arrow
+                        let step = event.modifierFlags.contains(.shift) ? 100.0 : 10.0
+                        store.nudgeSelected(dx: -step, dy: 0)
+                        return nil
+                    case 124: // Right arrow
+                        let step = event.modifierFlags.contains(.shift) ? 100.0 : 10.0
+                        store.nudgeSelected(dx: step, dy: 0)
+                        return nil
+                    case 125: // Down arrow
+                        let step = event.modifierFlags.contains(.shift) ? 100.0 : 10.0
+                        store.nudgeSelected(dx: 0, dy: step)
+                        return nil
+                    case 126: // Up arrow
+                        let step = event.modifierFlags.contains(.shift) ? 100.0 : 10.0
+                        store.nudgeSelected(dx: 0, dy: -step)
+                        return nil
+                    default:
+                        break
+                    }
+
+                    guard let chars = event.charactersIgnoringModifiers?.lowercased() else { return event }
+                    switch chars {
+                    case "v":
+                        store.activeTool = .select
+                        store.wireStartPin = nil
+                        return nil
+                    case "w":
+                        store.activeTool = .wire
+                        return nil
+                    case "h":
+                        store.activeTool = .pan
+                        return nil
+                    case "f":
+                        store.fitRequestCounter += 1
+                        return nil
+                    case "r":
+                        store.rotateSelected()
+                        return nil
+                    case "?":
+                        store.activeModal = .helpAndShortcuts
+                        return nil
+                    default:
+                        return event
+                    }
+                }
+            } else if window == nil, let m = monitor {
+                NSEvent.removeMonitor(m)
+                monitor = nil
+            }
+        }
+
+        deinit {
+            if let m = monitor { NSEvent.removeMonitor(m) }
+        }
+    }
+}

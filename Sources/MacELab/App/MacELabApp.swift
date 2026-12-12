@@ -1,0 +1,278 @@
+import SwiftUI
+import AppKit
+
+/// Tracks which open window owns the persisted primary workspace cookie slot,
+/// while additional windows receive fresh independent backend workspace sessions.
+@MainActor
+final class WindowSessionRegistry {
+    static let shared = WindowSessionRegistry()
+
+    private var primaryOwnerID: UUID?
+    private var activeStores: [UUID: WorkbenchStore] = [:]
+    weak var lastFocusedStore: WorkbenchStore?
+
+    func claimSlot(for windowID: UUID) -> Bool {
+        if primaryOwnerID == nil {
+            primaryOwnerID = windowID
+            return true
+        }
+        return false
+    }
+
+    func register(store: WorkbenchStore, for windowID: UUID) {
+        activeStores[windowID] = store
+        lastFocusedStore = store
+    }
+
+    func release(windowID: UUID) {
+        activeStores.removeValue(forKey: windowID)
+        if primaryOwnerID == windowID {
+            primaryOwnerID = nil
+        }
+        if lastFocusedStore == nil || !activeStores.values.contains(where: { $0 === lastFocusedStore }) {
+            lastFocusedStore = activeStores.values.first
+        }
+    }
+
+    func detachAllWindows() {
+        for store in activeStores.values {
+            store.detachWindow()
+        }
+        activeStores.removeAll()
+        primaryOwnerID = nil
+    }
+}
+
+private struct ActiveWorkbenchStoreKey: FocusedValueKey {
+    typealias Value = WorkbenchStore
+}
+
+extension FocusedValues {
+    var activeWorkbenchStore: WorkbenchStore? {
+        get { self[ActiveWorkbenchStoreKey.self] }
+        set { self[ActiveWorkbenchStoreKey.self] = newValue }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        WindowSessionRegistry.shared.detachAllWindows()
+        EngineProcessManager.shared.shutdownGracefully()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if let first = urls.first {
+            WindowSessionRegistry.shared.lastFocusedStore?.openElabFile(at: first)
+        }
+    }
+}
+
+/// Hosts an independent WorkbenchStore per macOS window, sharing a single local ELab Go engine.
+private struct WorkbenchWindowHostView: View {
+    private let windowID: UUID
+    @StateObject private var store: WorkbenchStore
+    @Environment(\.controlActiveState) private var controlActiveState
+
+    init() {
+        let id = UUID()
+        let isPrimary = WindowSessionRegistry.shared.claimSlot(for: id)
+        self.windowID = id
+        self._store = StateObject(
+            wrappedValue: WorkbenchStore(
+                engineManager: EngineProcessManager.shared,
+                persistCookie: isPrimary,
+                ownsEngineLifecycle: false
+            )
+        )
+    }
+
+    var body: some View {
+        MainWorkbenchView(store: store)
+            .frame(minWidth: 1080, minHeight: 680)
+            .navigationTitle(store.isDirty ? "\(store.documentTitle) — Edited" : store.documentTitle)
+            .focusedSceneValue(\.activeWorkbenchStore, store)
+            .onAppear {
+                WindowSessionRegistry.shared.register(store: store, for: windowID)
+                if !store.isConnected && store.startupError == nil {
+                    Task { await store.bootstrap() }
+                }
+            }
+            .onChange(of: controlActiveState) { _, active in
+                if active == .key {
+                    WindowSessionRegistry.shared.lastFocusedStore = store
+                }
+            }
+            .onDisappear {
+                store.detachWindow()
+                WindowSessionRegistry.shared.release(windowID: windowID)
+            }
+    }
+}
+
+private struct MacELabCommands: Commands {
+    @FocusedValue(\.activeWorkbenchStore) private var focusedStore: WorkbenchStore?
+    @Environment(\.openWindow) private var openWindow
+
+    private var store: WorkbenchStore? {
+        focusedStore ?? WindowSessionRegistry.shared.lastFocusedStore
+    }
+
+    var body: some Commands {
+        // File Menu
+        CommandGroup(replacing: .newItem) {
+            Button("New Blank Circuit") { store?.newBlankCircuit() }
+                .keyboardShortcut("n", modifiers: .command)
+            Button("New Window") { openWindow(id: "workbench") }
+                .keyboardShortcut("n", modifiers: [.command, .option])
+            Button("Explore Examples…") { store?.activeModal = .examples }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+            Divider()
+            Button("Open .elab File…") { store?.openElabFilePanel() }
+                .keyboardShortcut("o", modifiers: .command)
+            Button("Projects & Recovery…") { store?.activeModal = .projects }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+            Divider()
+            Button("Save Project") { store?.saveCurrentProject() }
+                .keyboardShortcut("s", modifiers: .command)
+            Button("Save a Copy…") { store?.activeModal = .saveProject(isCopy: true) }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+            Divider()
+            Menu("Share") {
+                Button("Share Schematic PNG…") {
+                    guard let store else { return }
+                    store.shareArtifact(kind: "png", defaultFilename: "\(store.documentTitle).png")
+                }
+                Button("Share Schematic PDF…") {
+                    guard let store else { return }
+                    store.shareArtifact(kind: "pdf", defaultFilename: "\(store.documentTitle).pdf")
+                }
+                Button("Share .elab Project…") {
+                    guard let store else { return }
+                    store.shareArtifact(kind: "project", defaultFilename: "\(store.documentTitle).elab")
+                }
+            }
+            Menu("Export") {
+                Button("Download .elab Copy…") {
+                    guard let store else { return }
+                    store.exportArtifact(kind: "project", defaultFilename: "\(store.documentTitle).elab", fileExtension: "elab")
+                }
+                Button("Schematic SVG…") {
+                    guard let store else { return }
+                    store.exportArtifact(kind: "svg", defaultFilename: "\(store.documentTitle).svg", fileExtension: "svg")
+                }
+                Button("Schematic PDF…") {
+                    guard let store else { return }
+                    store.exportArtifact(kind: "pdf", defaultFilename: "\(store.documentTitle).pdf", fileExtension: "pdf")
+                }
+                Button("Schematic PNG…") {
+                    guard let store else { return }
+                    store.exportArtifact(kind: "png", defaultFilename: "\(store.documentTitle).png", fileExtension: "png")
+                }
+                Button("Scope CSV…") {
+                    guard let store else { return }
+                    store.exportArtifact(kind: "csv", defaultFilename: "\(store.documentTitle)-scope.csv", fileExtension: "csv")
+                }
+            }
+            Button("Print Schematic…") { store?.printSchematic() }
+                .keyboardShortcut("p", modifiers: .command)
+        }
+
+        // Edit Menu
+        CommandGroup(replacing: .undoRedo) {
+            Button("Undo") { store?.undo() }
+                .keyboardShortcut("z", modifiers: .command)
+                .disabled(store?.snapshot?.canUndo != true)
+            Button("Redo") { store?.redo() }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(store?.snapshot?.canRedo != true)
+        }
+
+        CommandGroup(after: .pasteboard) {
+            Divider()
+            Button("Duplicate") { store?.duplicateSelected() }
+                .keyboardShortcut("d", modifiers: .command)
+            Button("Rotate 90°") { store?.rotateSelected() }
+                .keyboardShortcut("r", modifiers: .command)
+            Button("Delete Selected") { store?.deleteSelected() }
+            Divider()
+            Button("Find in Project…") { store?.activeModal = .findInProject }
+                .keyboardShortcut("f", modifiers: .command)
+            Button("Command Palette…") { store?.activeModal = .commandPalette() }
+                .keyboardShortcut("k", modifiers: .command)
+        }
+
+        // Simulate Menu
+        CommandMenu("Simulate") {
+            Button(store?.snapshot?.paused == true ? "Resume Simulation" : "Pause Simulation") {
+                store?.togglePlayPause()
+            }
+            Button("Step One Sample") { store?.stepSimulation() }
+                .keyboardShortcut(".", modifiers: .command)
+            Button("Restart Simulation") { store?.restartSimulation() }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+            Button("Fit Sampling to Circuit") { store?.fitSampling() }
+            Divider()
+            Button("Record Capture…") { store?.activeModal = .recordDialog }
+                .keyboardShortcut("r", modifiers: [.command, .option])
+            Button("Why Isn’t This Working? & Voltmeter…") { store?.activeModal = .troubleshoot }
+            Button("Manage Sheets…") { store?.activeModal = .manageSheets }
+        }
+
+        // Studio Menu
+        CommandMenu("Studio") {
+            Button("Fit Circuit to View") { store?.fitRequestCounter += 1 }
+                .keyboardShortcut("0", modifiers: .command)
+            Button("Zoom In") { store?.zoomRequestDelta = 1 }
+                .keyboardShortcut("+", modifiers: .command)
+            Button("Zoom Out") { store?.zoomRequestDelta = -1 }
+                .keyboardShortcut("-", modifiers: .command)
+            Divider()
+            Button("Toggle Components Sidebar") { store?.showSidebar.toggle() }
+                .keyboardShortcut("1", modifiers: [.command, .option])
+            Button("Toggle Inspector") { store?.showInspector.toggle() }
+                .keyboardShortcut("2", modifiers: [.command, .option])
+            Button("Toggle Instrument Bay") { store?.showInstruments.toggle() }
+                .keyboardShortcut("3", modifiers: [.command, .option])
+            Divider()
+            Menu("Appearance") {
+                ForEach(AppAppearance.allCases) { theme in
+                    Button(theme.label) { store?.appearance = theme }
+                }
+            }
+        }
+
+        // Help Menu
+        CommandGroup(replacing: .help) {
+            Button("Learn Circuits & Shortcuts…") { store?.activeModal = .helpAndShortcuts }
+            Button("Why Isn’t This Working?…") { store?.activeModal = .troubleshoot }
+            Divider()
+            Button("Engine Diagnostics & About…") { store?.activeModal = .diagnosticReport }
+        }
+    }
+}
+
+@main
+struct MacELabApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    var body: some Scene {
+        WindowGroup("MacELab", id: "workbench", makeContent: {
+            WorkbenchWindowHostView()
+        })
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1440, height: 900)
+        .commands {
+            MacELabCommands()
+        }
+    }
+}
