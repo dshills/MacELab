@@ -860,4 +860,84 @@ final class MacELabTests: XCTestCase {
         let readBack = try Data(contentsOf: stagedURL)
         XCTAssertEqual(readBack, pngData)
     }
+
+    /// Canvas Pro Tools (#1) & Open Recent (#4): Alignment guides, inline slider math, telemetry badges, and recent circuits store.
+    @MainActor
+    func testCanvasProToolsAlignmentSliderTelemetryAndRecents() async throws {
+        // 1. Magnetic alignment guides (center + pin alignment)
+        let partA = ScenePart(
+            id: "R1", kind: "resistor", name: "Resistor", terminals: ["1", "2"],
+            position: ELabPoint(x: 0, y: 0), value: 1000, unit: "Ω", model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil, illuminanceLux: nil,
+            block: nil, paths: [],
+            pins: [ScenePin(ref: "R1.1", name: "1", x: -55, y: 0), ScenePin(ref: "R1.2", name: "2", x: 55, y: 0)],
+            bounds: [-55, -16, 55, 16], valueText: "1 kΩ"
+        )
+        let partB = ScenePart(
+            id: "R2", kind: "resistor", name: "Resistor", terminals: ["1", "2"],
+            position: ELabPoint(x: 200, y: 120), value: 1000, unit: "Ω", model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil, illuminanceLux: nil,
+            block: nil, paths: [],
+            pins: [ScenePin(ref: "R2.1", name: "1", x: 145, y: 120), ScenePin(ref: "R2.2", name: "2", x: 255, y: 120)],
+            bounds: [145, 104, 255, 136], valueText: "1 kΩ"
+        )
+        // Drag R2 near y = 4 (within threshold 8 of R1's y = 0) -> should snap cleanly to dy = -120 and emit horizontal guide
+        let snapResult = CanvasAlignmentEngine.snap(
+            draggedIDs: ["R2"],
+            rawDelta: CGSize(width: 2, height: -116),
+            originalPositions: ["R2": partB.position],
+            allParts: [partA, partB]
+        )
+        XCTAssertEqual(snapResult.delta.height, -120, accuracy: 0.001)
+        XCTAssertTrue(snapResult.guides.contains(where: { $0.axis == .horizontal && abs($0.coord) < 0.001 }))
+
+        // 2. Inline logarithmic slider math
+        XCTAssertEqual(InlineValueSliderMath.value(forNormalized: 0, base: 1000), 1000, accuracy: 1e-6)
+        XCTAssertEqual(InlineValueSliderMath.value(forNormalized: -1, base: 1000), 100, accuracy: 1e-6)
+        XCTAssertEqual(InlineValueSliderMath.value(forNormalized: 1, base: 1000), 10_000, accuracy: 1e-6)
+        XCTAssertEqual(InlineValueSliderMath.normalized(forValue: 10_000, base: 1000), 1.0, accuracy: 1e-6)
+        XCTAssertTrue(InlineValueSliderMath.commandString(value: 2200, unit: "Ω").contains("2.2"))
+
+        // 3. RecentCircuitsStore persistence, deduplication & clear
+        let suiteName = "MacELabTests.Recents.\(UUID().uuidString)"
+        let testDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+        let recents = RecentCircuitsStore(defaults: testDefaults, key: "recent-test")
+        recents.recordLibraryProject(id: "p1", name: "Audio Amp")
+        recents.recordLibraryProject(id: "p2", name: "Buck Converter")
+        recents.recordLibraryProject(id: "p1", name: "Audio Amp") // deduplicates & promotes to top
+        XCTAssertEqual(recents.items.count, 2)
+        XCTAssertEqual(recents.items.first?.projectID, "p1")
+        let reloaded = RecentCircuitsStore(defaults: testDefaults, key: "recent-test")
+        XCTAssertEqual(reloaded.items.count, 2)
+        recents.clear()
+        XCTAssertTrue(recents.items.isEmpty)
+
+        // 4. Live Telemetry Badges against live LED and RC circuits
+        let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else { return }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-telemetry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        _ = await store.runCommand("example.load", params: ["id": .string("led"), "discard_changes": .bool(true)])
+        let ledPart = try XCTUnwrap(store.scene?.parts.first(where: { $0.kind == "led" }))
+        let ledBadge = PartTelemetryBadge.resolve(for: ledPart, snapshot: store.snapshot)
+        XCTAssertNotNil(ledBadge, "LED should resolve a live telemetry badge")
+        XCTAssertTrue(ledBadge?.text.contains("A") == true)
+
+        _ = await store.runCommand("example.load", params: ["id": .string("rc"), "discard_changes": .bool(true)])
+        let capPart = try XCTUnwrap(store.scene?.parts.first(where: { $0.kind == "capacitor" }))
+        let capBadge = PartTelemetryBadge.resolve(for: capPart, snapshot: store.snapshot)
+        XCTAssertNotNil(capBadge, "Capacitor should resolve a live voltage/charge badge")
+        XCTAssertTrue(capBadge?.text.contains("V") == true)
+    }
 }

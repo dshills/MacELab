@@ -162,6 +162,9 @@ final class WorkbenchStore: ObservableObject {
     @Published var instrumentHeight: CGFloat = 270
     @Published var largeSchematicLabels = false
     @Published var highContrastSchematic = false
+    @Published var showLiveTelemetryBadges: Bool {
+        didSet { UserDefaults.standard.set(showLiveTelemetryBadges, forKey: "MacELab.showLiveTelemetryBadges") }
+    }
     @Published var activeModal: ActiveSheetModal?
     @Published var toasts: [ToastNotification] = []
     @Published var isBusy = false
@@ -210,6 +213,7 @@ final class WorkbenchStore: ObservableObject {
         self.ownsEngineLifecycle = ownsEngineLifecycle
         let saved = UserDefaults.standard.string(forKey: "MacELab.appearance") ?? AppAppearance.apollo.rawValue
         self.appearance = AppAppearance(rawValue: saved) ?? .apollo
+        self.showLiveTelemetryBadges = UserDefaults.standard.bool(forKey: "MacELab.showLiveTelemetryBadges")
     }
 
     // MARK: - Lifecycle
@@ -976,6 +980,9 @@ final class WorkbenchStore: ObservableObject {
             )
             applyEnvelope(env, forceFit: false)
             await refreshProjects()
+            if let savedID = env.workspace?.projectID ?? existingID {
+                RecentCircuitsStore.shared.recordLibraryProject(id: savedID, name: name)
+            }
             notify("Saved “\(name)”")
         } catch {
             notify(error.localizedDescription, isError: true)
@@ -1001,6 +1008,9 @@ final class WorkbenchStore: ObservableObject {
                 self.applyEnvelope(env, forceFit: true)
                 await self.refreshProjects()
                 self.activeModal = nil
+                if !isRecovery {
+                    RecentCircuitsStore.shared.recordLibraryProject(id: entry.id, name: entry.name)
+                }
                 self.notify(isRecovery ? "Recovered copy of “\(entry.name)”" : "Opened “\(entry.name)”")
             } catch {
                 self.notify(error.localizedDescription, isError: true)
@@ -1060,9 +1070,41 @@ final class WorkbenchStore: ObservableObject {
                 )
                 await self.pollOnce(force: true)
                 self.fitRequestCounter += 1
+                RecentCircuitsStore.shared.recordFile(url: url)
                 self.notify("Opened \(url.lastPathComponent)")
             } catch {
                 self.notify(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    func openRecentItem(_ item: RecentCircuitItem) {
+        switch item.kind {
+        case .file:
+            if let path = item.filePath {
+                let url = URL(fileURLWithPath: path)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    openElabFile(at: url)
+                } else {
+                    notify("File “\(item.title)” could not be found.", isError: true)
+                }
+            }
+        case .libraryProject:
+            guard let id = item.projectID else { return }
+            if let entry = projectsList.first(where: { $0.id == id }) {
+                openSavedProject(entry)
+            } else {
+                // Create lightweight entry if projects list hasn't refreshed yet
+                let fallback = ProjectEntry(
+                    id: id,
+                    name: item.title,
+                    updatedAt: "",
+                    sha256: "",
+                    trashed: false,
+                    retained: nil,
+                    checkpoint: false
+                )
+                openSavedProject(fallback)
             }
         }
     }

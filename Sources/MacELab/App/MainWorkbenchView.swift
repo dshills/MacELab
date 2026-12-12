@@ -276,8 +276,9 @@ struct MainWorkbenchView: View {
                     }
                 } label: {
                     Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: 13))
+                        .font(.system(size: 12.5))
                         .frame(width: 28, height: 26)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
@@ -294,8 +295,9 @@ struct MainWorkbenchView: View {
                     }
                 } label: {
                     Image(systemName: store.appearance.iconName)
-                        .font(.system(size: 13))
+                        .font(.system(size: 12.5))
                         .frame(width: 28, height: 26)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()

@@ -252,6 +252,9 @@ struct HelpAndShortcutsSheet: View {
         ("⌘K", "Open Command Palette (all 242 commands)"),
         ("⌘S / ⌘O", "Save project / Open .elab file"),
         ("⌘F", "Find parts, pins, or signals across all sheets"),
+        ("Double-Click", "Edit component value inline with live slider"),
+        ("⌘⌥N", "Open a new independent MacELab window"),
+        ("⌘⌥T", "Toggle live telemetry badges on components"),
         ("Arrow Keys", "Nudge selected component by 10 grid units (Shift: 100)")
     ]
 

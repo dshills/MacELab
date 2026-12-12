@@ -41,6 +41,18 @@ struct SchematicCanvasView: View {
     @State private var inlineWiperDraft: Double = 0.5
     @State private var inlineWiperPartID: String = ""
 
+    // Magnetic alignment guides while dragging parts
+    @State private var activeAlignmentGuides: [AlignmentGuide] = []
+
+    // Double-click inline value editor HUD
+    @State private var inlineEditorPartID: String?
+    @State private var inlineEditorText: String = ""
+    @State private var inlineEditorBaseValue: Double = 1000
+    @State private var inlineEditorSliderT: Double = 0
+    @State private var inlineEditorUnit: String = "Ω"
+    @State private var inlineEditorLastSentAt: Date = .distantPast
+    @FocusState private var inlineEditorFieldFocused: Bool
+
     // Inline diagnostic canvas banner state
     @State private var dismissedDiagnosticSignature: String = ""
     @State private var diagnosticBannerIndex: Int = 0
@@ -85,6 +97,7 @@ struct SchematicCanvasView: View {
                         let animTime = timeline.date.timeIntervalSinceReferenceDate
                         Canvas { context, size in
                             drawGrid(in: &context, size: size)
+                            drawAlignmentGuides(in: &context, size: size)
                             drawWires(in: &context, size: size)
                             drawCurrentMarkers(in: &context, size: size, animationTime: shouldAnimateCurrent ? animTime : nil)
                             drawSheetPorts(in: &context, size: size)
@@ -181,6 +194,9 @@ struct SchematicCanvasView: View {
 
                     // Tactile inline Potentiometer HUD slider when a potentiometer is selected
                     inlinePotentiometerHUD(size: geo.size)
+
+                    // Double-click Inline Value Editor HUD with live logarithmic slider
+                    inlineValueEditorHUD(size: geo.size)
 
                     // Top-left live status pill & 1-click inline diagnostic banner
                     VStack {
@@ -298,6 +314,18 @@ struct SchematicCanvasView: View {
                     }
                     .buttonStyle(.plain)
                     .help(prefs.currentCues ? "Hide animated current flow" : "Show animated current flow along wires")
+
+                    Button {
+                        store.showLiveTelemetryBadges.toggle()
+                    } label: {
+                        Image(systemName: "gauge.with.dots.needle.67percent")
+                            .font(.system(size: 11.5))
+                            .frame(width: 26, height: 22)
+                            .background(store.showLiveTelemetryBadges ? palette.positive.opacity(0.20) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                            .foregroundStyle(store.showLiveTelemetryBadges ? palette.positive : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(store.showLiveTelemetryBadges ? "Hide live telemetry badges on components" : "Show live telemetry badges (mA, V, mW) next to components")
                 }
                 .padding(2)
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
@@ -503,7 +531,7 @@ struct SchematicCanvasView: View {
             if store.activeTool == .pan {
                 return "Drag to pan schematic · Pinch or scroll to zoom"
             }
-            return "Click to inspect · Drag to move · Click switches to toggle · Right-click for options"
+            return "Click to inspect · Double-click part to edit value · Drag to align · Right-click for options"
         }()
 
         return Text(text)
@@ -681,6 +709,171 @@ struct SchematicCanvasView: View {
                     inlineWiperDraft = newPos
                 }
             }
+        }
+    }
+
+    // MARK: - Double-Click Inline Value Editor HUD
+
+    @ViewBuilder
+    private func inlineValueEditorHUD(size: CGSize) -> some View {
+        if let partID = inlineEditorPartID,
+           let part = store.scene?.parts.first(where: { $0.id == partID }),
+           draggingPartIDs.isEmpty {
+            let topWorldY = (part.bounds.count == 4 ? part.bounds[1] : part.position.y - 28) - 24
+            let sp = worldToScreen(CGPoint(x: part.position.x, y: topWorldY), size: size)
+            let hudW: CGFloat = 256
+            let hudH: CGFloat = 122
+            let preferredY = sp.y - hudH * 0.5 - 12
+            let fallbackY = worldToScreen(CGPoint(x: part.position.x, y: (part.bounds.count == 4 ? part.bounds[3] : part.position.y + 28) + 28), size: size).y + hudH * 0.5
+            let clampedX = min(max(sp.x, hudW * 0.5 + 14), max(hudW * 0.5 + 14, size.width - hudW * 0.5 - 14))
+            let clampedY = preferredY > hudH * 0.5 + 14
+                ? preferredY
+                : min(max(fallbackY, hudH * 0.5 + 14), max(hudH * 0.5 + 14, size.height - hudH * 0.5 - 14))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(part.id)
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(palette.accent)
+                    Text(part.name)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        inlineEditorPartID = nil
+                        store.activeModal = .compareChange(partID: part.id)
+                    } label: {
+                        Text("Compare…")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.accent)
+                    .help("Compare before/after waveforms for this part")
+
+                    Button {
+                        inlineEditorPartID = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.escape, modifiers: [])
+                }
+
+                HStack(spacing: 6) {
+                    TextField("Value", text: $inlineEditorText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .focused($inlineEditorFieldFocused)
+                        .onSubmit {
+                            commitInlineEditorText(partID: part.id, dismissAfter: true)
+                        }
+
+                    Button("Apply") {
+                        commitInlineEditorText(partID: part.id, dismissAfter: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(palette.accent)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 6) {
+                    Button("÷2") {
+                        stepInlineEditorValue(partID: part.id, factor: 0.5)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Slider(value: $inlineEditorSliderT, in: -1...1) { editing in
+                        if !editing {
+                            let val = InlineValueSliderMath.value(forNormalized: inlineEditorSliderT, base: inlineEditorBaseValue)
+                            let formatted = InlineValueSliderMath.commandString(value: val, unit: inlineEditorUnit)
+                            inlineEditorText = formatted
+                            Task {
+                                await store.runCommand("component.set", params: [
+                                    "id": .string(part.id),
+                                    "value": .string(formatted)
+                                ], silentError: true)
+                            }
+                        }
+                    }
+                    .onChange(of: inlineEditorSliderT) { _, newT in
+                        let val = InlineValueSliderMath.value(forNormalized: newT, base: inlineEditorBaseValue)
+                        let formatted = InlineValueSliderMath.commandString(value: val, unit: inlineEditorUnit)
+                        inlineEditorText = formatted
+                        let now = Date()
+                        if now.timeIntervalSince(inlineEditorLastSentAt) >= 0.08 {
+                            inlineEditorLastSentAt = now
+                            Task {
+                                await store.runCommand("component.set", params: [
+                                    "id": .string(part.id),
+                                    "value": .string(formatted)
+                                ], silentError: true)
+                            }
+                        }
+                    }
+
+                    Button("×2") {
+                        stepInlineEditorValue(partID: part.id, factor: 2.0)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            .padding(11)
+            .frame(width: hudW)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 11))
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(palette.accent.opacity(0.55), lineWidth: 1.2))
+            .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
+            .position(x: clampedX, y: clampedY)
+            .transition(.scale(scale: 0.94).combined(with: .opacity))
+        }
+    }
+
+    private func openInlineEditor(for part: ScenePart) {
+        let comp = store.snapshot?.components.first(where: { $0.id == part.id })
+        let base = (comp?.value ?? part.value).flatMap { $0 > 0 ? $0 : nil } ?? 1.0
+        let unit = comp?.unit ?? part.unit ?? ""
+        inlineEditorBaseValue = base
+        inlineEditorUnit = unit
+        inlineEditorSliderT = 0
+        inlineEditorText = part.valueText ?? InlineValueSliderMath.commandString(value: base, unit: unit)
+        inlineEditorPartID = part.id
+        store.selectObject(part.id)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            inlineEditorFieldFocused = true
+        }
+    }
+
+    private func commitInlineEditorText(partID: String, dismissAfter: Bool) {
+        let trimmed = inlineEditorText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if dismissAfter {
+            inlineEditorPartID = nil
+        }
+        Task {
+            await store.runCommand("component.set", params: [
+                "id": .string(partID),
+                "value": .string(trimmed)
+            ])
+        }
+    }
+
+    private func stepInlineEditorValue(partID: String, factor: Double) {
+        let current = InlineValueSliderMath.value(forNormalized: inlineEditorSliderT, base: inlineEditorBaseValue)
+        let next = InlineValueSliderMath.roundSignificant(max(1e-12, current * factor), digits: 3)
+        inlineEditorBaseValue = next
+        inlineEditorSliderT = 0
+        let formatted = InlineValueSliderMath.commandString(value: next, unit: inlineEditorUnit)
+        inlineEditorText = formatted
+        Task {
+            await store.runCommand("component.set", params: [
+                "id": .string(partID),
+                "value": .string(formatted)
+            ])
         }
     }
 
@@ -1212,7 +1405,20 @@ struct SchematicCanvasView: View {
                         }
                     }
 
-                    if !draggingPartIDs.isEmpty || draggingPinID != nil {
+                    if !draggingPartIDs.isEmpty {
+                        let rawDelta = CGSize(
+                            width: currentWorld.x - dragStartWorld.x,
+                            height: currentWorld.y - dragStartWorld.y
+                        )
+                        let result = CanvasAlignmentEngine.snap(
+                            draggedIDs: draggingPartIDs,
+                            rawDelta: rawDelta,
+                            originalPositions: dragOriginalPositions,
+                            allParts: store.scene?.parts ?? []
+                        )
+                        dragOffsetWorld = result.delta
+                        activeAlignmentGuides = result.guides
+                    } else if draggingPinID != nil {
                         let rawDx = currentWorld.x - dragStartWorld.x
                         let rawDy = currentWorld.y - dragStartWorld.y
                         dragOffsetWorld = CGSize(
@@ -1233,6 +1439,7 @@ struct SchematicCanvasView: View {
                     draggingPartIDs = []
                     dragOriginalPositions = [:]
                     dragOffsetWorld = .zero
+                    activeAlignmentGuides = []
                     draggingPinID = nil
                     dragPinOriginalPos = nil
                     marqueeStartScreen = nil
@@ -1364,6 +1571,7 @@ struct SchematicCanvasView: View {
                     } else if let wire = hitTestWire(world: endWorld) {
                         store.selectObject(wire.id)
                     } else {
+                        inlineEditorPartID = nil
                         store.selectObject("")
                         store.wireStartPin = nil
                     }
@@ -1380,9 +1588,10 @@ struct SchematicCanvasView: View {
             } else if part.kind == "pushbutton" || part.kind == "bouncing-pushbutton" {
                 Task { await store.runCommand("button.click", params: ["id": .string(part.id)]) }
             } else if part.unit != nil && !(part.unit?.isEmpty ?? true) && part.block == nil {
-                store.activeModal = .compareChange(partID: part.id)
+                openInlineEditor(for: part)
             }
         } else {
+            inlineEditorPartID = nil
             fitToCircuit(size: canvasSize)
         }
     }
@@ -1432,6 +1641,43 @@ struct SchematicCanvasView: View {
             wx += minorStepWorld
         }
         context.fill(dotPath, with: .color(palette.canvasGridDot))
+    }
+
+    private func drawAlignmentGuides(in context: inout GraphicsContext, size: CGSize) {
+        guard !activeAlignmentGuides.isEmpty else { return }
+        for guide in activeAlignmentGuides {
+            let color = guide.isPinAligned ? palette.pinHover : palette.accent
+            var path = Path()
+            let p1: CGPoint
+            let p2: CGPoint
+            switch guide.axis {
+            case .vertical:
+                p1 = worldToScreen(CGPoint(x: guide.coord, y: guide.spanStart), size: size)
+                p2 = worldToScreen(CGPoint(x: guide.coord, y: guide.spanEnd), size: size)
+            case .horizontal:
+                p1 = worldToScreen(CGPoint(x: guide.spanStart, y: guide.coord), size: size)
+                p2 = worldToScreen(CGPoint(x: guide.spanEnd, y: guide.coord), size: size)
+            }
+            path.move(to: p1)
+            path.addLine(to: p2)
+
+            context.stroke(
+                path,
+                with: .color(color.opacity(0.28)),
+                style: StrokeStyle(lineWidth: 3.5, lineCap: .round)
+            )
+            context.stroke(
+                path,
+                with: .color(color.opacity(0.95)),
+                style: StrokeStyle(lineWidth: 1.1, lineCap: .round, dash: guide.isPinAligned ? [] : [5, 3])
+            )
+
+            // Subtle endpoint ticks
+            for endpoint in [p1, p2] {
+                let tick = Path(ellipseIn: CGRect(x: endpoint.x - 2.2, y: endpoint.y - 2.2, width: 4.4, height: 4.4))
+                context.fill(tick, with: .color(color))
+            }
+        }
     }
 
     private func drawWires(in context: inout GraphicsContext, size: CGSize) {
@@ -1755,6 +2001,66 @@ struct SchematicCanvasView: View {
                         at: valPos,
                         anchor: .top
                     )
+                }
+
+                // Opt-in Live Telemetry Badge cleanly below value text
+                if store.showLiveTelemetryBadges && zoom >= 0.55,
+                   let badge = PartTelemetryBadge.resolve(for: part, snapshot: store.snapshot) {
+                    let hasValText = (part.valueText?.isEmpty == false) && part.kind != "net-label"
+                    let badgeWorldY = (part.bounds.count == 4 ? part.bounds[3] : part.position.y + 24) + dy + (hasValText ? 26 : 10)
+                    let badgeCenter = worldToScreen(CGPoint(x: centerWorld.x, y: badgeWorldY), size: size)
+
+                    let badgeColor: Color = {
+                        switch badge.tone {
+                        case .current, .power: return palette.currentCue
+                        case .voltage, .charge: return palette.accent
+                        case .led(let b): return b > 0.05 ? Color(red: 1.0, green: 0.42, blue: 0.32) : palette.schematicValue
+                        }
+                    }()
+
+                    let resolvedText = context.resolve(
+                        Text(badge.text)
+                            .font(.system(size: max(9.0, 9.8 * min(zoom, 1.15)), weight: .semibold, design: .monospaced))
+                            .foregroundStyle(badgeColor)
+                    )
+                    let textSize = resolvedText.measure(in: CGSize(width: 120, height: 18))
+                    let extraLeft: CGFloat = {
+                        if case .led = badge.tone { return 10 }
+                        return 0
+                    }()
+                    let extraBottom: CGFloat = {
+                        if case .charge = badge.tone { return 4.5 }
+                        return 0
+                    }()
+                    let pillW = textSize.width + 12 + extraLeft
+                    let pillH = textSize.height + 5 + extraBottom
+                    let pillRect = CGRect(x: badgeCenter.x - pillW * 0.5, y: badgeCenter.y, width: pillW, height: pillH)
+                    let pillPath = Path(roundedRect: pillRect, cornerRadius: 5)
+                    context.fill(pillPath, with: .color(palette.canvasBackground.opacity(0.90)))
+                    context.stroke(pillPath, with: .color(badgeColor.opacity(0.55)), lineWidth: 0.9)
+
+                    if case .led(let b) = badge.tone {
+                        let dotR: CGFloat = 2.8
+                        let dotCenter = CGPoint(x: pillRect.minX + 7.5, y: pillRect.minY + (pillH - extraBottom) * 0.5)
+                        context.fill(
+                            Path(ellipseIn: CGRect(x: dotCenter.x - dotR, y: dotCenter.y - dotR, width: dotR * 2, height: dotR * 2)),
+                            with: .color(b > 0.05 ? Color(red: 1.0, green: 0.34, blue: 0.24) : palette.schematicValue.opacity(0.4))
+                        )
+                    }
+
+                    context.draw(
+                        resolvedText,
+                        at: CGPoint(x: pillRect.minX + 6 + extraLeft, y: pillRect.minY + 2.5),
+                        anchor: .topLeading
+                    )
+
+                    if case .charge(let frac) = badge.tone {
+                        let barRect = CGRect(x: pillRect.minX + 5, y: pillRect.maxY - 4.2, width: pillW - 10, height: 2.2)
+                        context.fill(Path(roundedRect: barRect, cornerRadius: 1), with: .color(palette.borderSubtle))
+                        let fillW = max(2, barRect.width * CGFloat(frac))
+                        let fillRect = CGRect(x: barRect.minX, y: barRect.minY, width: fillW, height: barRect.height)
+                        context.fill(Path(roundedRect: fillRect, cornerRadius: 1), with: .color(palette.accent))
+                    }
                 }
             }
 

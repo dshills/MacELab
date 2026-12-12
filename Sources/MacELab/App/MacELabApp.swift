@@ -121,6 +121,7 @@ private struct WorkbenchWindowHostView: View {
 
 private struct MacELabCommands: Commands {
     @FocusedValue(\.activeWorkbenchStore) private var focusedStore: WorkbenchStore?
+    @ObservedObject private var recentStore = RecentCircuitsStore.shared
     @Environment(\.openWindow) private var openWindow
 
     private var store: WorkbenchStore? {
@@ -139,6 +140,26 @@ private struct MacELabCommands: Commands {
             Divider()
             Button("Open .elab File…") { store?.openElabFilePanel() }
                 .keyboardShortcut("o", modifiers: .command)
+            Menu("Open Recent") {
+                if recentStore.items.isEmpty {
+                    Text("No Recent Circuits")
+                } else {
+                    ForEach(recentStore.items) { item in
+                        Button {
+                            store?.openRecentItem(item)
+                        } label: {
+                            Label(
+                                item.title,
+                                systemImage: item.kind == .file ? "doc.badge.gearshape" : "folder"
+                            )
+                        }
+                    }
+                    Divider()
+                    Button("Clear Menu") {
+                        recentStore.clear()
+                    }
+                }
+            }
             Button("Projects & Recovery…") { store?.activeModal = .projects }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
             Divider()
@@ -243,6 +264,10 @@ private struct MacELabCommands: Commands {
                 .keyboardShortcut("2", modifiers: [.command, .option])
             Button("Toggle Instrument Bay") { store?.showInstruments.toggle() }
                 .keyboardShortcut("3", modifiers: [.command, .option])
+            Button(store?.showLiveTelemetryBadges == true ? "Hide Live Telemetry Badges" : "Show Live Telemetry Badges") {
+                store?.showLiveTelemetryBadges.toggle()
+            }
+            .keyboardShortcut("t", modifiers: [.command, .option])
             Divider()
             Menu("Appearance") {
                 ForEach(AppAppearance.allCases) { theme in
