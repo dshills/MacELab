@@ -3335,4 +3335,114 @@ final class MacELabTests: XCTestCase {
         let recommended = LogicAnalyzerEngine.recommendedDigitalProbeIDs(snapshot: store.snapshot)
         XCTAssertGreaterThanOrEqual(recommended.count, 3, "binary-counter should auto-recommend digital output probes")
     }
+
+    @MainActor
+    func testCustomRealPartCreatorAndDatasheetSpecExtractor() throws {
+        // 1. LCSC MOSFET snippet extraction
+        let mosText = """
+        Mfr. Part #: AO3400A
+        Manufacturer: Alpha & Omega
+        LCSC Part: C20917
+        Package: SOT-23
+        Description: 30V 5.8A N-Channel MOSFET, Vgs(th)=1.05V, Rds(on)=28mOhm @ 4.5V, Pd=1.4W, RthJA=90°C/W
+        """
+        let mosDraft = DatasheetSpecExtractor.extract(from: mosText)
+        XCTAssertEqual(mosDraft.mpn, "AO3400A")
+        XCTAssertEqual(mosDraft.manufacturer, "Alpha & Omega")
+        XCTAssertEqual(mosDraft.lcscCode, "C20917")
+        XCTAssertEqual(mosDraft.category, .mosfetJfet)
+        XCTAssertEqual(mosDraft.elabKind, "nmos")
+        XCTAssertEqual(mosDraft.packageCode, .sot23)
+        XCTAssertEqual(try XCTUnwrap(mosDraft.maxVoltageV), 30.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(mosDraft.maxCurrentA), 5.8, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(mosDraft.maxPowerW), 1.4, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(mosDraft.mosfetVth), 1.05, accuracy: 0.01)
+        XCTAssertGreaterThan(try XCTUnwrap(mosDraft.mosfetBeta), 5.0)
+        XCTAssertEqual(try XCTUnwrap(mosDraft.rthJA), 90.0, accuracy: 0.1)
+        XCTAssertEqual(mosDraft.pinout.count, 3)
+        XCTAssertEqual(mosDraft.pinout.map(\.terminalName), ["gate", "source", "drain"])
+
+        // 2. DigiKey Op-Amp snippet extraction
+        let opText = """
+        Manufacturer Part Number: OPA2134UA
+        Manufacturer: Texas Instruments
+        Package: SOIC-8
+        Description: Dual Audio Operational Amplifier, GBW 8 MHz, Slew Rate 20 V/us, 36V, RthJA 125 C/W
+        """
+        let opDraft = DatasheetSpecExtractor.extract(from: opText)
+        XCTAssertEqual(opDraft.mpn, "OPA2134UA")
+        XCTAssertEqual(opDraft.manufacturer, "Texas Instruments")
+        XCTAssertEqual(opDraft.category, .opampAnalog)
+        XCTAssertEqual(opDraft.elabKind, "opamp")
+        XCTAssertEqual(opDraft.packageCode, .soic8)
+        XCTAssertEqual(try XCTUnwrap(opDraft.opampGBWHz), 8_000_000, accuracy: 1000)
+        XCTAssertEqual(try XCTUnwrap(opDraft.opampSlewVPerUS), 20.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(opDraft.rthJA), 125.0, accuracy: 0.1)
+
+        // 3. Yageo 0805 Resistor one-liner extraction
+        let resText = "RC0805FR-074K7L Yageo C17673 0805 4.7kOhm ±1% 1/8W 150V Thick Film Chip Resistor"
+        let resDraft = DatasheetSpecExtractor.extract(from: resText)
+        XCTAssertEqual(resDraft.mpn, "RC0805FR-074K7L")
+        XCTAssertEqual(resDraft.manufacturer, "Yageo")
+        XCTAssertEqual(resDraft.lcscCode, "C17673")
+        XCTAssertEqual(resDraft.category, .resistor)
+        XCTAssertEqual(resDraft.packageCode, .r0805)
+        XCTAssertEqual(try XCTUnwrap(resDraft.tolerancePct), 1.0, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(resDraft.maxPowerW), 0.125, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(resDraft.maxVoltageV), 150.0, accuracy: 0.1)
+
+        // 4. Full SI engineering value parser (pF, nF, µH, RKM, V)
+        XCTAssertEqual(try XCTUnwrap(CustomPartCreatorSheet.parseEngineeringValueWithUnits("100 pF")), 100e-12, accuracy: 1e-15)
+        XCTAssertEqual(try XCTUnwrap(CustomPartCreatorSheet.parseEngineeringValueWithUnits("22 nF")), 22e-9, accuracy: 1e-12)
+        XCTAssertEqual(try XCTUnwrap(CustomPartCreatorSheet.parseEngineeringValueWithUnits("10 µH")), 10e-6, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(CustomPartCreatorSheet.parseEngineeringValueWithUnits("4K7")), 4700.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(CustomPartCreatorSheet.parseEngineeringValueWithUnits("4.7 kΩ")), 4700.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(CustomPartCreatorSheet.parseEngineeringValueWithUnits("3.3 V")), 3.3, accuracy: 1e-6)
+
+        // 5. Upgraded SPICE .model -> ELab live solver presets for NMOS & Diode
+        let nmosCard = ".model IRLZ44N NMOS(VTO=1.6 KP=18.5 LAMBDA=0.015)"
+        let parsedNMOS = try XCTUnwrap(SpiceModelParser.parse(nmosCard))
+        let nmosSpec = parsedNMOS.toRealPartSpec(manufacturer: "Infineon", packageCode: .to220)
+        XCTAssertEqual(nmosSpec.compatibleKinds, ["nmos"])
+        let mPreset = try XCTUnwrap(nmosSpec.simulation.mosfet)
+        XCTAssertEqual(mPreset.thresholdV, 1.6, accuracy: 0.01)
+        XCTAssertEqual(mPreset.betaAPerV2, 18.5, accuracy: 0.01)
+        XCTAssertEqual(mPreset.lambdaPerV, 0.015, accuracy: 0.001)
+
+        let diodeCard = ".model SS14 D(IS=2.5u N=1.08 RS=0.14 BV=40)"
+        let parsedDiode = try XCTUnwrap(SpiceModelParser.parse(diodeCard))
+        let diodeSpec = parsedDiode.toRealPartSpec(manufacturer: "Vishay", packageCode: .sod123)
+        let dPreset = try XCTUnwrap(diodeSpec.simulation.diode)
+        XCTAssertEqual(dPreset.saturationCurrentA, 2.5e-6, accuracy: 1e-9)
+        XCTAssertEqual(dPreset.emissionCoeff, 1.08, accuracy: 0.01)
+        XCTAssertEqual(dPreset.seriesResistanceOhm, 0.14, accuracy: 0.01)
+
+        // 6. PartsBinStore custom part create / edit / persist-reload / delete round-trip
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-custom-parts-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let bin = PartsBinStore(dataDirectory: tmpDir)
+        bin.addCustomPart(nmosSpec, addToBinQty: 15, location: "Power MOSFET Tray")
+        XCTAssertEqual(bin.customParts.count, 1)
+        XCTAssertEqual(bin.quantityInBin(partID: nmosSpec.id), 15)
+
+        // Edit in place (same ID, updated manufacturer & qty)
+        let editedSpec = parsedNMOS.toRealPartSpec(manufacturer: "International Rectifier", packageCode: .dpak, lcscCode: "C99999")
+        bin.addCustomPart(editedSpec, addToBinQty: 30, location: "DPAK Reel")
+        XCTAssertEqual(bin.customParts.count, 1, "Editing an existing custom part ID must replace rather than duplicate")
+
+        // Verify JSON persistence across fresh PartsBinStore instance
+        let reloaded = PartsBinStore(dataDirectory: tmpDir)
+        let loaded = try XCTUnwrap(reloaded.part(id: editedSpec.id))
+        XCTAssertEqual(loaded.manufacturer, "International Rectifier")
+        XCTAssertEqual(loaded.lcscCode, "C99999")
+        XCTAssertEqual(reloaded.quantityInBin(partID: editedSpec.id), 30)
+
+        // Delete custom part
+        reloaded.deleteCustomPart(id: editedSpec.id)
+        XCTAssertNil(reloaded.part(id: editedSpec.id))
+        XCTAssertEqual(reloaded.quantityInBin(partID: editedSpec.id), 0)
+    }
 }

@@ -66,7 +66,28 @@ struct ParsedSpiceModel: Equatable, Sendable {
                 cbcF: cjc
             )
             sim.thermal = RealThermalPreset(rthJAKPerW: pkg == .dpak ? 45 : 350, cthJPerK: 0.015, alphaPerK: 0)
+        } else if upperType == "NMOS" || upperType == "PMOS" || upperType == "NJF" || upperType == "PJF" {
+            let vtoRaw = abs(params["VTO"] ?? params["VT0"] ?? 1.5)
+            let vth = min(max(vtoRaw, 0.2), 12.0)
+            let kpRaw = params["KP"] ?? params["BETA"] ?? 2.0
+            let beta = min(max(kpRaw, 0.01), 100.0)
+            let lambda = min(max(params["LAMBDA"] ?? 0.02, 0.0), 0.5)
+            sim.mosfet = RealMOSFETPreset(
+                thresholdV: vth,
+                betaAPerV2: beta,
+                lambdaPerV: lambda
+            )
+            let defaultRth: Double = (pkg == .dpak || pkg == .d2pak || pkg == .to220) ? 45 : 150
+            sim.thermal = RealThermalPreset(rthJAKPerW: defaultRth, cthJPerK: 0.02, alphaPerK: 0)
         } else if upperType == "D" {
+            let isA = min(max(params["IS"] ?? 1e-12, 1e-18), 1e-4)
+            let n = min(max(params["N"] ?? 1.6, 0.8), 4.0)
+            let rs = min(max(params["RS"] ?? 0.2, 0.001), 100.0)
+            sim.diode = RealDiodePreset(
+                saturationCurrentA: isA,
+                emissionCoeff: n,
+                seriesResistanceOhm: rs
+            )
             sim.thermal = RealThermalPreset(rthJAKPerW: 250, cthJPerK: 0.01, alphaPerK: 0)
         }
 
@@ -112,6 +133,12 @@ struct ParsedSpiceModel: Equatable, Sendable {
         let note: String = {
             if let b = sim.bipolar {
                 return "SPICE Import · β=\(Int(b.forwardBeta)), VA=\(Int(b.earlyVoltageV))V"
+            }
+            if let m = sim.mosfet {
+                return String(format: "SPICE Import · Vth=%.2fV, β=%.2fA/V²", m.thresholdV, m.betaAPerV2)
+            }
+            if let d = sim.diode {
+                return String(format: "SPICE Import · n=%.2f, Rs=%.2fΩ", d.emissionCoeff, d.seriesResistanceOhm)
             }
             if let bv = params["BV"] {
                 return "SPICE Import · BV=\(Int(bv))V"

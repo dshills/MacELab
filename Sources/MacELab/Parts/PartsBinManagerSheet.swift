@@ -18,7 +18,9 @@ struct PartsBinManagerSheet: View {
     @State private var filterSMDOnly = true
     @State private var selectedPartID: String? = nil
     @State private var showStarterKits = false
-    @State private var showCustomImporter = false
+    @State private var showCustomCreator = false
+    @State private var editingCustomPart: RealPartSpec? = nil
+    @State private var duplicatingTemplatePart: RealPartSpec? = nil
 
     private var targetComponent: ComponentModel? {
         guard let cid = assigningToComponentID else { return nil }
@@ -96,16 +98,29 @@ struct PartsBinManagerSheet: View {
                 Spacer()
 
                 Button {
-                    showCustomImporter = true
+                    showCustomCreator = true
                 } label: {
-                    Label("Import SPICE / Custom", systemImage: "plus.circle.fill")
+                    Label("New Custom Part", systemImage: "plus.circle.fill")
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .buttonStyle(.bordered)
-                .sheet(isPresented: $showCustomImporter) {
-                    CustomPartImporterSheet(binStore: binStore) { saved in
+                .help("Create a custom real part by pasting a datasheet/LCSC snippet, using the visual editor, or importing a SPICE .model card")
+                .sheet(isPresented: $showCustomCreator) {
+                    CustomPartCreatorSheet(binStore: binStore) { saved in
                         selectedPartID = saved.id
                         store.notify("Saved custom part \(saved.mpn) to library")
+                    }
+                }
+                .sheet(item: $editingCustomPart) { part in
+                    CustomPartCreatorSheet(binStore: binStore, editingPart: part, isDuplicateTemplate: false) { saved in
+                        selectedPartID = saved.id
+                        store.notify("Updated custom part \(saved.mpn)")
+                    }
+                }
+                .sheet(item: $duplicatingTemplatePart) { part in
+                    CustomPartCreatorSheet(binStore: binStore, editingPart: part, isDuplicateTemplate: true) { saved in
+                        selectedPartID = saved.id
+                        store.notify("Created custom variant \(saved.mpn)")
                     }
                 }
 
@@ -601,6 +616,49 @@ struct PartsBinManagerSheet: View {
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                Divider()
+
+                // Custom Part Actions (Edit / Delete / Duplicate as Custom)
+                VStack(alignment: .leading, spacing: 6) {
+                    if part.source == .custom {
+                        HStack(spacing: 8) {
+                            Button {
+                                editingCustomPart = part
+                            } label: {
+                                Label("Edit Part…", systemImage: "pencil")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button(role: .destructive) {
+                                let deletedMPN = part.mpn
+                                binStore.deleteCustomPart(id: part.id)
+                                if selectedPartID == part.id {
+                                    selectedPartID = nil
+                                }
+                                store.notify("Removed custom part \(deletedMPN)")
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    Button {
+                        duplicatingTemplatePart = part
+                    } label: {
+                        Label("Duplicate as Custom Part…", systemImage: "doc.on.doc")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
             .padding(14)
