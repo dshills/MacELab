@@ -140,6 +140,12 @@ struct PCBPhysicsReport: Sendable {
     let decouplingParents: [String: String]
     /// Matched differential pairs & current mirrors that benefit from close thermal symmetry.
     let matchedPairs: [PCBMatchedPair]
+    /// Complementary push-pull vertical mirror pairs (e.g., upper NPN ↔ lower PNP).
+    let complementaryPairs: [PCBComplementaryPair]
+    /// Star Ground Hub coordinate at the high-current power/load return node (when applicable).
+    let starGroundHubMM: PCBPointMM?
+    /// Per-component signal-flow stage kind for clean visual stage bands.
+    let stageByComponent: [String: PCBSignalStageKind]
     /// Copper heatsink pour islands automatically associated with hot components.
     let thermalIslands: [PCBThermalIsland]
     let thermalEstimates: [String: PCBComponentThermalEstimate]
@@ -152,6 +158,7 @@ struct PCBPhysicsReport: Sendable {
     let emiScore: Int           // 0..100
     let groundIntegrityScore: Int // 0..100
     let manufacturabilityScore: Int // 0..100
+    let signalFlowScore: Int    // 0..100
     let maxBoardTempC: Double
     let totalPowerW: Double
     let totalLoopAreaMM2: Double
@@ -163,6 +170,9 @@ struct PCBPhysicsReport: Sendable {
         netClasses: [:],
         decouplingParents: [:],
         matchedPairs: [],
+        complementaryPairs: [],
+        starGroundHubMM: nil,
+        stageByComponent: [:],
         thermalIslands: [],
         thermalEstimates: [:],
         thermalGrid: PCBThermalGrid(cols: 2, rows: 2, widthMM: 80, heightMM: 55, ambientC: 25, minTempC: 25, maxTempC: 25, tempsC: [25, 25, 25, 25]),
@@ -173,6 +183,7 @@ struct PCBPhysicsReport: Sendable {
         emiScore: 100,
         groundIntegrityScore: 100,
         manufacturabilityScore: 100,
+        signalFlowScore: 100,
         maxBoardTempC: 25,
         totalPowerW: 0,
         totalLoopAreaMM2: 0,
@@ -433,6 +444,7 @@ enum PCBPhysicsAnalyzer {
         guard let snap = snapshot, !layout.placements.isEmpty else { return .empty }
         let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
         let cls = classify(snapshot: snap, netInfo: netInfo)
+        let topo = PCBSignalFlowAnalyzer.analyze(snapshot: snap, netInfo: netInfo)
         let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
 
         let thermalVias = layout.vias.filter { $0.purpose == .thermal }
@@ -815,8 +827,9 @@ enum PCBPhysicsAnalyzer {
             ))
         }
 
-        // Check matched differential-pair / current-mirror thermal symmetry (keep ≤ 14 mm apart!)
-        for pair in cls.matchedPairs {
+        // Check matched differential-pair / current-mirror thermal symmetry (keep ≤ 16 mm apart!)
+        let allMatchedPairs = topo.horizontalMatchedPairs.isEmpty ? cls.matchedPairs : topo.horizontalMatchedPairs
+        for pair in allMatchedPairs {
             guard let plA = layout.placements.first(where: { $0.componentID == pair.firstID }),
                   let plB = layout.placements.first(where: { $0.componentID == pair.secondID }) else { continue }
             let d = hypot(plA.xMM - plB.xMM, plA.yMM - plB.yMM)
@@ -835,6 +848,95 @@ enum PCBPhysicsAnalyzer {
             }
         }
 
+        // 4h. Professional Audio & Analog Layout Checks (Signal Flow, Star Ground, Thermal Bias Tracking, High-Z Length)
+        var flowPenalty = 0
+        let placementsByID = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.componentID, $0) })
+
+        // Compute Star Ground Hub at the centroid of high-current power-ground returns
+        let powerGndPts = topo.powerGroundPartIDs.compactMap { placementsByID[$0] }.map { PCBPointMM(x: $0.xMM, y: $0.yMM) }
+        let starGroundHub: PCBPointMM? = powerGndPts.isEmpty ? nil : PCBPointMM(
+            x: powerGndPts.map(\.x).reduce(0, +) / Double(powerGndPts.count),
+            y: powerGndPts.map(\.y).reduce(0, +) / Double(powerGndPts.count)
+        )
+
+        // Check Signal-Flow Monotonicity (Input left -> Output right)
+        let inputXs = layout.placements.filter { topo.stageKind[$0.componentID] == .input }.map(\.xMM)
+        let outputXs = layout.placements.filter { topo.stageKind[$0.componentID] == .powerOutput || topo.stageKind[$0.componentID] == .loadPower }.map(\.xMM)
+        if let avgInX = inputXs.isEmpty ? nil : inputXs.reduce(0, +) / Double(inputXs.count),
+           let avgOutX = outputXs.isEmpty ? nil : outputXs.reduce(0, +) / Double(outputXs.count) {
+            if avgOutX <= avgInX + 8.0 {
+                flowPenalty += 18
+                findings.append(PCBPhysicsFinding(
+                    code: "signal-flow-folded",
+                    category: .partitioning,
+                    severity: "warning",
+                    title: "Output stage folds back near input stage",
+                    explanation: "Audio & analog PCBs should flow cleanly left-to-right from Input to Output so output fields cannot couple back into high-gain inputs.",
+                    action: "Run Auto-Layout to enforce unidirectional Left → Right signal flow.",
+                    locationMM: PCBPointMM(x: avgOutX, y: layout.heightMM * 0.5),
+                    componentID: nil
+                ))
+            }
+
+            // Douglas Self Blameless Power-Supply Rule: high-current supplies must sit on the OUTPUT side, not INPUT side!
+            for psuID in topo.powerSideSupplyIDs {
+                if let psu = placementsByID[psuID], psu.xMM < (avgInX + avgOutX) * 0.5 {
+                    emiPenalty += 12
+                    flowPenalty += 12
+                    findings.append(PCBPhysicsFinding(
+                        code: "audio-psu-past-input",
+                        category: .emi,
+                        severity: "warning",
+                        title: "Power entry \(psuID) sits on the quiet input half of the board",
+                        explanation: "Half-wave rectified Class-AB supply currents flowing past the input stage induce even-order harmonic distortion (Douglas Self rule).",
+                        action: "Place power supply entry \(psuID) next to the output power stage on the right edge.",
+                        locationMM: PCBPointMM(x: psu.xMM, y: psu.yMM),
+                        componentID: psuID
+                    ))
+                }
+            }
+        }
+
+        // Thermal-tracking V_BE multiplier check (Q10 must stay thermally coupled to power output transistors!)
+        for trackerID in topo.thermalTrackerIDs {
+            guard let tPl = placementsByID[trackerID] else { continue }
+            let outDists = topo.powerOutputDeviceIDs.compactMap { placementsByID[$0] }.map { hypot($0.xMM - tPl.xMM, $0.yMM - tPl.yMM) }
+            if let nearest = outDists.min(), nearest > 26.0 {
+                thermalPenalty += 10
+                findings.append(PCBPhysicsFinding(
+                    code: "audio-thermal-bias",
+                    category: .thermal,
+                    severity: "warning",
+                    title: "Bias tracker \(trackerID) is \(String(format: "%.0f", nearest)) mm from output transistors",
+                    explanation: "In a Class-AB amplifier, the V_BE bias multiplier must sense output transistor heat to prevent thermal runaway.",
+                    action: "Move \(trackerID) adjacent to the power output transistors.",
+                    locationMM: PCBPointMM(x: tPl.xMM, y: tPl.yMM),
+                    componentID: trackerID
+                ))
+            }
+        }
+
+        // High-Z critical node trace length check (scales cleanly by pin count: ~16 mm budget per MST hop)
+        for hzNet in topo.highZCriticalNets {
+            let pinCount = netInfo.netToTerminals[hzNet]?.count ?? 2
+            let maxBudgetMM = max(30.0, Double(max(2, pinCount) - 1) * 16.5)
+            let totalLen = layout.traces.filter { $0.netID == hzNet }.reduce(0.0) { $0 + $1.lengthMM }
+            if totalLen > maxBudgetMM {
+                emiPenalty += 8
+                flowPenalty += 8
+                findings.append(PCBPhysicsFinding(
+                    code: "highz-trace-length",
+                    category: .emi,
+                    severity: "warning",
+                    title: "High-impedance node \(hzNet) is \(String(format: "%.0f", totalLen)) mm long",
+                    explanation: "Long traces on high-impedance feedback or Miller compensation nodes act as antennas for hum and RF instability.",
+                    action: "Keep feedback divider and Miller capacitor tightly grouped right beside the input/VAS transistor pins.",
+                    locationMM: layout.traces.first(where: { $0.netID == hzNet })?.points.first,
+                    componentID: nil
+                ))
+            }
+        }
+
         // 5. Combine into 0..100 Engineering Sub-Scores & Overall Board Score
         let drc = PCBDrcEngine.runDRC(layout: layout, snapshot: snap)
         let drcErrors = drc.filter { $0.severity == "error" }.count
@@ -843,13 +945,17 @@ enum PCBPhysicsAnalyzer {
         let thermalScore = max(0, 100 - thermalPenalty)
         let emiScore = max(0, 100 - emiPenalty)
         let groundScore = max(0, 100 - groundPenalty)
-        let overall = Int((Double(thermalScore) * 0.25 + Double(emiScore) * 0.30 + Double(groundScore) * 0.20 + Double(mfgScore) * 0.25).rounded())
+        let signalFlowScore = max(0, 100 - flowPenalty)
+        let overall = Int((Double(thermalScore) * 0.22 + Double(emiScore) * 0.26 + Double(groundScore) * 0.18 + Double(mfgScore) * 0.24 + Double(signalFlowScore) * 0.10).rounded())
 
         return PCBPhysicsReport(
             componentDomains: cls.componentDomains,
             netClasses: cls.netClasses,
             decouplingParents: cls.decouplingParents,
-            matchedPairs: cls.matchedPairs,
+            matchedPairs: allMatchedPairs,
+            complementaryPairs: topo.complementaryPairs,
+            starGroundHubMM: starGroundHub,
+            stageByComponent: topo.stageKind,
             thermalIslands: thermalIslands,
             thermalEstimates: thermalEstimates,
             thermalGrid: thermalGrid,
@@ -860,6 +966,7 @@ enum PCBPhysicsAnalyzer {
             emiScore: emiScore,
             groundIntegrityScore: groundScore,
             manufacturabilityScore: mfgScore,
+            signalFlowScore: signalFlowScore,
             maxBoardTempC: maxBoardTempC,
             totalPowerW: totalPowerW,
             totalLoopAreaMM2: totalLoopArea,

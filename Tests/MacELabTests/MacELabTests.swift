@@ -1378,4 +1378,121 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(pdfData.prefix(4) == Data("%PDF".utf8), "Lab Report export must be a valid PDF")
         XCTAssertGreaterThan(pdfData.count, 5000, "Lab Report PDF with schematic, plots, table & PCB summary should have rich content")
     }
+
+    /// Primary Master-Designer Benchmark: 12-Transistor, 39-Part Full Hi-Fi Class-AB Power Amplifier PCB Layout.
+    /// Verifies Douglas Self / Bob Cordell audio power amplifier PCB rules:
+    ///   - Zero DRC errors (0 edge, 0 mount, 0 overlap, 0 unrouted, 0 copper/pad clearance)
+    ///   - Unidirectional Left → Right signal flow (VIN → Q1/Q2 → Q5 → Q10 → Q11/Q12 → Q6/Q7 → RL)
+    ///   - Split-rail vertical discipline (+VCC upper NPN half, -VEE lower PNP half, complementary symmetry)
+    ///   - Douglas Self Blameless Power Entry (VP/VN on output right side, Star Ground on power return)
+    ///   - Matched differential pair (Q1/Q2) & current mirror (Q3/Q4) adjacency
+    ///   - V_BE multiplier (Q10) thermal coupling to output stage (Q6/Q7)
+    ///   - Ultra-short high-Z nodes (Miller C1 near Q5, FEEDBACK divider RF/RG near Q1)
+    @MainActor
+    func testClassABAmplifierMasterDesignerPCBQuality() async throws {
+        let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-classab-master-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        _ = await store.runCommand("example.load", params: ["id": .string("full-class-ab"), "discard_changes": .bool(true)])
+        store.autoOptimizePCB(strategy: .balanced)
+
+        let layout = store.pcbLayout
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: store.snapshot)
+        let topo = PCBSignalFlowAnalyzer.analyze(snapshot: store.snapshot, netInfo: netInfo)
+        let report = PCBPhysicsAnalyzer.analyze(layout: layout, snapshot: store.snapshot)
+        let drc = PCBDrcEngine.runDRC(layout: layout, snapshot: store.snapshot)
+        let plByID = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.componentID, $0) })
+
+        let totalCopperMM = layout.traces.reduce(0.0) { $0 + $1.lengthMM }
+        let signalVias = layout.vias.filter { $0.purpose == .signal }.count
+        let avgVerts = Double(layout.traces.map(\.points.count).reduce(0, +)) / Double(max(1, layout.traces.count))
+        print(String(
+            format: "[CLASS-AB BENCHMARK] %.0fx%.0f mm | Score %d/100 (T:%d EMI:%d GND:%d Flow:%d DRC:%d) | %d traces (avg %.1f verts, %.0f mm Cu) | Vias: %d sig, %d therm, %d gnd | Peak %.0f°C | Findings: %@",
+            layout.widthMM, layout.heightMM, report.overallScore,
+            report.thermalScore, report.emiScore, report.groundIntegrityScore, report.signalFlowScore, report.manufacturabilityScore,
+            layout.traces.count, avgVerts, totalCopperMM,
+            signalVias, report.thermalViaCount, report.gndStitchViaCount, report.maxBoardTempC,
+            report.findings.map(\.title).joined(separator: " | ")
+        ))
+
+        // 1. Topology Engine must discover all core Class-AB analog motifs purely from the netlist
+        XCTAssertTrue(topo.isSplitRail, "Class-AB must be detected as split-rail (+VCC / -VEE)")
+        XCTAssertTrue(topo.isAudioPowerAmp, "Class-AB must be detected as an audio power amplifier")
+        XCTAssertTrue(topo.thermalTrackerIDs.contains("Q10"), "Q10 V_BE multiplier must be detected automatically as thermal tracker")
+        XCTAssertTrue(topo.powerOutputDeviceIDs.contains("Q6") && topo.powerOutputDeviceIDs.contains("Q7"), "Q6 & Q7 must be detected as complementary output power stage")
+        XCTAssertTrue(topo.complementaryPairs.contains(where: { $0.upperID == "Q6" && $0.lowerID == "Q7" }))
+        XCTAssertTrue(topo.complementaryPairs.contains(where: { $0.upperID == "Q11" && $0.lowerID == "Q12" }))
+        XCTAssertTrue(topo.horizontalMatchedPairs.contains(where: { ($0.firstID == "Q1" && $0.secondID == "Q2") || ($0.firstID == "Q2" && $0.secondID == "Q1") }))
+        XCTAssertTrue(topo.horizontalMatchedPairs.contains(where: { ($0.firstID == "Q3" && $0.secondID == "Q4") || ($0.firstID == "Q4" && $0.secondID == "Q3") }))
+
+        // 2. Zero hard DRC errors & 100% routed
+        let hardErrors = drc.filter { $0.severity == "error" }
+        XCTAssertTrue(hardErrors.isEmpty, "Class-AB PCB must have ZERO hard DRC errors, got: \(hardErrors.map(\.title))")
+        let unrouted = PCBAutoLayoutEngine.computeRatsnest(layout: layout, snapshot: store.snapshot)
+        XCTAssertTrue(unrouted.isEmpty, "Class-AB PCB must have 0 unrouted airwires")
+
+        // 3. Unidirectional Left → Right Signal Flow (VIN < Diff Pair < VAS < Output Stage < Load)
+        let vin = try XCTUnwrap(plByID["VIN"])
+        let q1 = try XCTUnwrap(plByID["Q1"])
+        let q2 = try XCTUnwrap(plByID["Q2"])
+        let q3 = try XCTUnwrap(plByID["Q3"])
+        let q4 = try XCTUnwrap(plByID["Q4"])
+        let q5 = try XCTUnwrap(plByID["Q5"])
+        let c1 = try XCTUnwrap(plByID["C1"])
+        let q10 = try XCTUnwrap(plByID["Q10"])
+        let q11 = try XCTUnwrap(plByID["Q11"])
+        let q12 = try XCTUnwrap(plByID["Q12"])
+        let q6 = try XCTUnwrap(plByID["Q6"])
+        let q7 = try XCTUnwrap(plByID["Q7"])
+        let rl = try XCTUnwrap(plByID["RL"])
+        let vp = try XCTUnwrap(plByID["VP"])
+        let vn = try XCTUnwrap(plByID["VN"])
+        let midY = layout.heightMM * 0.5
+
+        XCTAssertLessThan(vin.xMM, layout.widthMM * 0.25, "Input VIN must sit on the left input edge")
+        XCTAssertLessThan((q1.xMM + q2.xMM) * 0.5, q5.xMM, "Input diff pair Q1/Q2 must precede VAS Q5 left-to-right")
+        XCTAssertLessThan(q5.xMM, (q6.xMM + q7.xMM) * 0.5, "VAS Q5 must precede output stage Q6/Q7 left-to-right")
+        XCTAssertGreaterThan(rl.xMM, layout.widthMM * 0.72, "Speaker load RL must sit on the right output edge")
+
+        // 4. Douglas Self Blameless Power Supply Rule: VP & VN enter at the RIGHT/OUTPUT side + split-rail top/bottom!
+        XCTAssertGreaterThan(vp.xMM, layout.widthMM * 0.65, "Positive rail supply VP must enter on the output half (Douglas Self rule)")
+        XCTAssertGreaterThan(vn.xMM, layout.widthMM * 0.65, "Negative rail supply VN must enter on the output half (Douglas Self rule)")
+        XCTAssertLessThan(vp.yMM, midY, "Positive supply VP belongs in upper +VCC half")
+        XCTAssertGreaterThan(vn.yMM, midY, "Negative supply VN belongs in lower -VEE half")
+
+        // 5. Split-Rail Complementary Push-Pull Vertical Symmetry
+        XCTAssertLessThan(q6.yMM, midY, "Upper NPN output Q6 belongs in upper +VCC half")
+        XCTAssertGreaterThan(q7.yMM, midY, "Lower PNP output Q7 belongs in lower -VEE half")
+        XCTAssertLessThan(q11.yMM, midY, "Upper NPN driver Q11 belongs in upper +VCC half")
+        XCTAssertGreaterThan(q12.yMM, midY, "Lower PNP driver Q12 belongs in lower -VEE half")
+        XCTAssertLessThanOrEqual(abs(q6.xMM - q7.xMM), 14.0, "Complementary output Q6/Q7 should align vertically")
+        XCTAssertLessThanOrEqual(abs(q11.xMM - q12.xMM), 14.0, "Complementary drivers Q11/Q12 should align vertically")
+
+        // 6. Matched Analog Pair Proximity & V_BE Multiplier Thermal Coupling & High-Z Miller Proximity
+        XCTAssertLessThanOrEqual(hypot(q1.xMM - q2.xMM, q1.yMM - q2.yMM), 20.0, "Differential pair Q1/Q2 must stay tightly paired")
+        XCTAssertLessThanOrEqual(hypot(q3.xMM - q4.xMM, q3.yMM - q4.yMM), 20.0, "Current mirror Q3/Q4 must stay tightly paired")
+        let q10ToOut = min(hypot(q10.xMM - q6.xMM, q10.yMM - q6.yMM), hypot(q10.xMM - q7.xMM, q10.yMM - q7.yMM))
+        XCTAssertLessThanOrEqual(q10ToOut, 30.0, "V_BE multiplier Q10 must couple thermally near output stage Q6/Q7 (got \(q10ToOut) mm)")
+        XCTAssertLessThanOrEqual(hypot(c1.xMM - q5.xMM, c1.yMM - q5.yMM), 22.0, "Miller cap C1 must stay tight beside VAS Q5")
+
+        // 7. Star Ground Hub on power side & high Engineering Score
+        let star = try XCTUnwrap(report.starGroundHubMM)
+        XCTAssertGreaterThan(star.x, layout.widthMM * 0.60, "Star Ground hub must anchor at the power/output return side")
+        XCTAssertEqual(report.signalFlowScore, 100, "Class-AB signal flow & audio topology score should be 100/100")
+        XCTAssertGreaterThanOrEqual(report.overallScore, 82, "Class-AB master PCB should score ≥ 82/100, got \(report.overallScore)")
+    }
 }

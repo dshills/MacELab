@@ -160,6 +160,7 @@ enum PCBAStarRouter {
         }
         let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
         let cls = PCBPhysicsAnalyzer.classify(snapshot: snap, netInfo: netInfo)
+        let topo = PCBSignalFlowAnalyzer.analyze(snapshot: snap, netInfo: netInfo)
         var clean = layout
         clean.traces = []
         clean.vias = []
@@ -168,13 +169,14 @@ enum PCBAStarRouter {
         guard !baseAirwires.isEmpty else { return clean }
 
         func priorityRank(_ netID: String) -> Int {
+            if topo.highZCriticalNets.contains(netID) { return 0 } // Ultra-short High-Z feedback & Miller nodes first!
             switch cls.netClasses[netID] ?? .signal {
-            case .switchingAggressor: return 0 // Shortest switching loops first (lowest EMI)
-            case .highCurrent:        return 1
-            case .powerRail:          return 2
-            case .sensitiveAnalog:    return 3
-            case .signal:             return 4
-            case .ground:             return 5
+            case .switchingAggressor: return 1 // Shortest switching loops next (lowest EMI)
+            case .highCurrent:        return 2
+            case .powerRail:          return 3
+            case .sensitiveAnalog:    return 4
+            case .signal:             return 5
+            case .ground:             return 6
             }
         }
 
@@ -184,10 +186,10 @@ enum PCBAStarRouter {
             return hypot(a.to.x - a.from.x, a.to.y - a.from.y) < hypot(b.to.x - b.from.x, b.to.y - b.from.y)
         }
 
-        // Pass 1: Physics-priority routing with EMI 3W repulsion & B.Cu ground-plane preservation
-        var best = runSinglePass(layout: clean, airwires: ordered, snap: snap, netInfo: netInfo, cls: cls, maxExpansions: 65_000, groundPenalty: 0.55)
+        // Pass 1: Physics-priority routing with bend penalty, bus-corridor bias, EMI 3W repulsion & strong B.Cu ground-plane preservation
+        var best = runSinglePass(layout: clean, airwires: ordered, snap: snap, netInfo: netInfo, cls: cls, topo: topo, maxExpansions: 65_000, groundPenalty: 1.15)
         if best.fallbackIDs.isEmpty {
-            return best.layout
+            return smoothTraces(best.layout, snapshot: snap)
         }
 
         // Pass 2 & Pass 3: Multi-Pass Rip-Up & Reroute — promote congested wires first & widen search budget
@@ -201,8 +203,9 @@ enum PCBAStarRouter {
                 snap: snap,
                 netInfo: netInfo,
                 cls: cls,
+                topo: topo,
                 maxExpansions: passIdx == 2 ? 95_000 : 120_000,
-                groundPenalty: passIdx == 2 ? 0.25 : 0.10
+                groundPenalty: passIdx == 2 ? 0.55 : 0.15
             )
             if cand.fallbackIDs.count < best.fallbackIDs.count
                 || (cand.fallbackIDs.count == best.fallbackIDs.count && cand.layout.vias.count < best.layout.vias.count) {
@@ -211,7 +214,7 @@ enum PCBAStarRouter {
             currentOrder = promoted
             if best.fallbackIDs.isEmpty { break }
         }
-        return best.layout
+        return smoothTraces(best.layout, snapshot: snap)
     }
 
     private static func runSinglePass(
@@ -220,6 +223,7 @@ enum PCBAStarRouter {
         snap: WorkbenchSnapshot,
         netInfo: PhysicalNetInfo,
         cls: PCBPhysicsAnalyzer.CircuitClassification,
+        topo: PCBTopologyPlan,
         maxExpansions: Int,
         groundPenalty: Float
     ) -> (layout: PCBLayout, fallbackIDs: Set<String>) {
@@ -445,6 +449,25 @@ enum PCBAStarRouter {
 
                 let curG = gScore[st]
 
+                // Compute incoming direction for crisp bend-penalty straightening (eliminates staircase zig-zags!)
+                var prevDx = 0, prevDy = 0
+                let prevSt = Int(cameFrom[st])
+                if prevSt >= 0 {
+                    let prevLayer = prevSt >= layerSize ? 1 : 0
+                    if prevLayer == layer {
+                        let pRem = prevSt - prevLayer * layerSize
+                        let py = pRem / gw
+                        let px = pRem - py * gw
+                        prevDx = cx - px
+                        prevDy = cy - py
+                    }
+                }
+
+                let isPosRail = topo.isSplitRail && topo.positiveRailNets.contains(wire.netID)
+                let isNegRail = topo.isSplitRail && topo.negativeRailNets.contains(wire.netID)
+                let topBusMaxY = Int(ceil(9.5 / cellMM))
+                let botBusMinY = max(0, gh - Int(ceil(9.5 / cellMM)))
+
                 // 8 neighbors on same copper layer
                 for (dx, dy, stepCost, isH, isV) in dirs {
                     let nx = cx + dx
@@ -466,16 +489,21 @@ enum PCBAStarRouter {
                         }
                     }
 
-                    // Direction bias + Ground-Plane Preservation (Rick Hartley EMC rule) + EMI 3W repulsion
+                    // Direction bias + Bend penalty + Split-rail bus corridor + Ground-Plane Preservation + EMI 3W repulsion
                     var dirPenalty: Float = 0
-                    if layer == 0 && isV { dirPenalty = 0.22 }
-                    if layer == 1 && isH { dirPenalty = 0.22 }
+                    if layer == 0 && isV { dirPenalty = 0.18 }
+                    if layer == 1 && isH { dirPenalty = 0.18 }
+                    let bendPenalty: Float = ((prevDx != 0 || prevDy != 0) && (dx != prevDx || dy != prevDy)) ? 0.42 : 0
+                    // Encourage +VCC along top bus corridor & -VEE along bottom bus corridor
+                    var busPenalty: Float = 0
+                    if isPosRail && isH && ny > topBusMaxY { busPenalty = 0.28 }
+                    if isNegRail && isH && ny < botBusMinY { busPenalty = 0.28 }
                     // Strongly prefer F.Cu so B.Cu ground reference plane stays unbroken (use B.Cu for short crossover jumps)
                     let groundSlotPenalty: Float = (preserveGroundPlane && layer == 1) ? groundPenalty : 0
                     // Sensitive analog traces steer ≥ 3W away from switching aggressor traces
                     let emiPenalty: Float = isSensitive ? emiCost[nst] : (isAggressor ? emiCost[nst] * 0.45 : 0)
 
-                    let candG = curG + stepCost + dirPenalty + groundSlotPenalty + emiPenalty
+                    let candG = curG + stepCost + dirPenalty + bendPenalty + busPenalty + groundSlotPenalty + emiPenalty
                     if visitEpoch[nst] != epoch || candG < gScore[nst] {
                         visitEpoch[nst] = epoch
                         gScore[nst] = candG
@@ -581,6 +609,82 @@ enum PCBAStarRouter {
         }
 
         return (next, fallbackIDs)
+    }
+
+    /// Post-route clearance-verified 45° rubber-band smoother:
+    /// Collapses grid staircases into crisp straight & 45°-chamfered runs while strictly preserving zero DRC violations!
+    private static func smoothTraces(_ layout: PCBLayout, snapshot: WorkbenchSnapshot) -> PCBLayout {
+        var result = layout
+        let edgeMargin = max(1.0, layout.designRules.edgeClearanceMM * 0.85)
+        let mountCorners: [PCBPointMM] = layout.mountingHoles ? [
+            PCBPointMM(x: 4.0, y: 4.0),
+            PCBPointMM(x: layout.widthMM - 4.0, y: 4.0),
+            PCBPointMM(x: layout.widthMM - 4.0, y: layout.heightMM - 4.0),
+            PCBPointMM(x: 4.0, y: layout.heightMM - 4.0)
+        ] : []
+
+        func inSafeBounds(_ pts: [PCBPointMM]) -> Bool {
+            for pt in pts {
+                if pt.x < edgeMargin || pt.x > result.widthMM - edgeMargin || pt.y < edgeMargin || pt.y > result.heightMM - edgeMargin {
+                    return false
+                }
+            }
+            for i in 0..<(pts.count - 1) {
+                for hole in mountCorners {
+                    if PCBAutoLayoutEngine.distToSegment(p: hole, a: pts[i], b: pts[i + 1]) < 3.1 {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
+        for idx in 0..<result.traces.count {
+            let tr = result.traces[idx]
+            guard tr.points.count >= 4 else { continue }
+
+            // Try clean 2-segment 45° miter shortcut from start to end first (best-case pro look!)
+            let start = tr.points.first!
+            let end = tr.points.last!
+            var replaced = false
+            for horizFirst in [true, false] {
+                let cand = PCB45Miter.segments(from: start, to: end, horizontalFirst: horizFirst)
+                if inSafeBounds(cand),
+                   !PCB45Miter.hasClearanceConflict(points: cand, layer: tr.layer, widthMM: tr.widthMM, netID: tr.netID, layout: result, snapshot: snapshot) {
+                    result.traces[idx].points = simplifyCollinear(cand)
+                    replaced = true
+                    break
+                }
+            }
+            if replaced { continue }
+
+            // Otherwise greedily collapse interior staircase windows (i ..< j) with clean 45° elbows
+            var pts = tr.points
+            var i = 0
+            while i + 2 < pts.count {
+                var jumped = false
+                let maxJ = min(pts.count - 1, i + 6)
+                for j in stride(from: maxJ, through: i + 2, by: -1) {
+                    let a = pts[i], b = pts[j]
+                    for horizFirst in [true, false] {
+                        let miter = PCB45Miter.segments(from: a, to: b, horizontalFirst: horizFirst)
+                        if miter.count < (j - i + 1),
+                           inSafeBounds(miter),
+                           !PCB45Miter.hasClearanceConflict(points: miter, layer: tr.layer, widthMM: tr.widthMM, netID: tr.netID, layout: result, snapshot: snapshot) {
+                            pts.replaceSubrange(i...j, with: miter)
+                            result.traces[idx].points = pts
+                            jumped = true
+                            break
+                        }
+                    }
+                    if jumped { break }
+                }
+                i += 1
+            }
+            result.traces[idx].points = simplifyCollinear(pts)
+        }
+
+        return result
     }
 
     private static func simplifyCollinear(_ pts: [PCBPointMM]) -> [PCBPointMM] {

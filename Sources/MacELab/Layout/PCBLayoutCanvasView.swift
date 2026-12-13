@@ -144,6 +144,7 @@ struct PCBLayoutCanvasView: View {
                             drawThermalHeatsinkIslands(in: &context, geom: geom, report: currentPhysics)
                         }
                         if viewMode == .emi {
+                            drawSignalFlowStageBands(in: &context, geom: geom, report: currentPhysics)
                             drawEMILoopsUnderlay(in: &context, geom: geom, report: currentPhysics)
                         }
                         if visibility.backCopper {
@@ -159,6 +160,7 @@ struct PCBLayoutCanvasView: View {
                         } else if viewMode == .emi {
                             drawEMIDomainBadges(in: &context, geom: geom, report: currentPhysics)
                             drawMatchedPairLinks(in: &context, geom: geom, report: currentPhysics)
+                            drawStarGroundMarker(in: &context, geom: geom, report: currentPhysics)
                         }
                         if !realisticPreview && visibility.ratsnest {
                             drawRatsnest(in: &context, geom: geom)
@@ -1656,6 +1658,75 @@ struct PCBLayoutCanvasView: View {
     }
 
     // MARK: - Thermal Camera, Copper Heatsink Islands, Matched Pairs & EMI Overlays
+
+    private func drawSignalFlowStageBands(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
+        guard !report.stageByComponent.isEmpty, store.pcbLayout.placements.count >= 6 else { return }
+        // Group placed component X extents by signal-flow stage to display Left → Right signal architecture
+        var extents: [PCBSignalStageKind: (minX: Double, maxX: Double)] = [:]
+        for pl in store.pcbLayout.placements {
+            guard let st = report.stageByComponent[pl.componentID] else { continue }
+            if let prev = extents[st] {
+                extents[st] = (min(prev.minX, pl.xMM), max(prev.maxX, pl.xMM))
+            } else {
+                extents[st] = (pl.xMM, pl.xMM)
+            }
+        }
+        guard extents.count >= 3 else { return }
+
+        // Midline symmetry guide for complementary push-pull boards
+        if !report.complementaryPairs.isEmpty {
+            let midL = geom.mmToScreen(PCBPointMM(x: 2.0, y: store.pcbLayout.heightMM * 0.5))
+            let midR = geom.mmToScreen(PCBPointMM(x: store.pcbLayout.widthMM - 2.0, y: store.pcbLayout.heightMM * 0.5))
+            var ml = Path()
+            ml.move(to: midL); ml.addLine(to: midR)
+            context.stroke(ml, with: .color(Color.white.opacity(0.18)), style: StrokeStyle(lineWidth: 1.0, dash: [6, 5]))
+        }
+
+        // Stage header tags along the top interior of the board
+        for stage in PCBSignalStageKind.allCases {
+            guard let ext = extents[stage] else { continue }
+            let cx = (ext.minX + ext.maxX) * 0.5
+            let sp = geom.mmToScreen(PCBPointMM(x: cx, y: 2.2))
+            context.draw(
+                Text(stage.rawValue)
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.62)),
+                at: CGPoint(x: sp.x, y: geom.boardRect.minY - 8),
+                anchor: .bottom
+            )
+        }
+    }
+
+    private func drawStarGroundMarker(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
+        // Vertical complementary push-pull symmetry links
+        for pair in report.complementaryPairs {
+            guard let plU = store.pcbLayout.placements.first(where: { $0.componentID == pair.upperID }),
+                  let plL = store.pcbLayout.placements.first(where: { $0.componentID == pair.lowerID }) else { continue }
+            let u = geom.mmToScreen(PCBPointMM(x: plU.xMM, y: plU.yMM))
+            let l = geom.mmToScreen(PCBPointMM(x: plL.xMM, y: plL.yMM))
+            var link = Path()
+            link.move(to: u); link.addLine(to: l)
+            let gold = Color(red: 1.0, green: 0.78, blue: 0.24)
+            context.stroke(link, with: .color(gold.opacity(0.75)), style: StrokeStyle(lineWidth: 1.4, dash: [3, 3]))
+        }
+
+        // Star Ground Hub Marker
+        if let star = report.starGroundHubMM {
+            let sp = geom.mmToScreen(star)
+            let r: CGFloat = 11.0
+            let glow = Path(ellipseIn: CGRect(x: sp.x - r, y: sp.y - r, width: r * 2, height: r * 2))
+            let teal = Color(red: 0.24, green: 0.96, blue: 0.72)
+            context.fill(glow, with: .color(teal.opacity(0.24)))
+            context.stroke(glow, with: .color(teal), lineWidth: 1.6)
+            context.draw(
+                Text("★ STAR GND")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(teal),
+                at: CGPoint(x: sp.x, y: sp.y + r + 7),
+                anchor: .center
+            )
+        }
+    }
 
     private func drawThermalHeatsinkIslands(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
         for island in report.thermalIslands {
