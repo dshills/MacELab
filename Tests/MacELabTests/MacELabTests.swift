@@ -2416,4 +2416,46 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(store.dmmBlackProbe, blkGnd)
         XCTAssertEqual(store.dmmArmedProbe, .red)
     }
+
+    @MainActor
+    func testPrintable1to1BreadboardBuildBookletPDF() async throws {
+        // Verify exact 1:1 physical scale constants (2.54 mm = 7.200 pt)
+        XCTAssertEqual(BreadboardBuildBookletExporter.ptPerPitch, 7.2, accuracy: 1e-6)
+        XCTAssertEqual(BreadboardBuildBookletExporter.ptPerMM * 25.4, 72.0, accuracy: 1e-6)
+
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-booklet-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        _ = await store.runCommand("example.load", params: ["id": .string("555-flasher"), "discard_changes": .bool(true)])
+        store.syncPhysicalLayoutsIfNeeded()
+
+        let pdfData = try XCTUnwrap(BreadboardBuildBookletExporter.generatePDF(
+            title: "555 Flasher",
+            layout: store.breadboardLayout,
+            pcb: store.pcbLayout,
+            snapshot: store.snapshot
+        ))
+        XCTAssertGreaterThan(pdfData.count, 4000, "Build booklet PDF should contain rich multi-page vector content")
+        XCTAssertTrue(String(decoding: pdfData.prefix(5), as: UTF8.self) == "%PDF-", "Output must be a valid PDF header")
+
+        // Verify PDF parses with CoreGraphics CGPDFDocument and has >= 2 pages (1:1 blueprint + checklist/BOM)
+        let provider = try XCTUnwrap(CGDataProvider(data: pdfData as CFData))
+        let pdfDoc = try XCTUnwrap(CGPDFDocument(provider))
+        XCTAssertGreaterThanOrEqual(pdfDoc.numberOfPages, 2, "Build booklet must include Page 1 (1:1 board + wire ruler) and Page 2+ (resistor cheat sheet, checklist & BOM)")
+    }
 }

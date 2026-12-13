@@ -376,6 +376,16 @@ struct BreadboardCanvasView: View {
                 .controlSize(.small)
                 .fixedSize(horizontal: true, vertical: false)
 
+                Button { store.exportBreadboardBuildBookletPDF() } label: {
+                    Label("1:1 PDF", systemImage: "printer.fill")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+                .help("Export printable 1:1 scale Benchtop Build Booklet PDF with wire-cutting ruler, resistor color bands & checklist")
+
                 // Live simulation controls
                 HStack(spacing: 5) {
                     Button { store.stepSimulation() } label: {

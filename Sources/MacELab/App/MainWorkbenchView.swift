@@ -545,6 +545,11 @@ struct MainWorkbenchView: View {
                         Label("Share Schematic PDF…", systemImage: "doc.richtext")
                     }
                     Button {
+                        store.exportBreadboardBuildBookletPDF()
+                    } label: {
+                        Label("Export 1:1 Build Booklet PDF…", systemImage: "printer.fill")
+                    }
+                    Button {
                         store.shareArtifact(kind: "project", defaultFilename: "\(store.documentTitle).elab")
                     } label: {
                         Label("Share .elab Project…", systemImage: "doc.badge.gearshape")

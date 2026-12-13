@@ -1945,6 +1945,32 @@ final class WorkbenchStore: ObservableObject {
         breadboardCompletedStepIDs.removeAll()
     }
 
+    func exportBreadboardBuildBookletPDF() {
+        syncPhysicalLayoutsIfNeeded()
+        guard let pdfData = BreadboardBuildBookletExporter.generatePDF(
+            title: documentTitle,
+            layout: breadboardLayout,
+            pcb: pcbLayout,
+            snapshot: snapshot
+        ) else {
+            notify("Could not generate Build Booklet PDF", isError: true)
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = "\(documentTitle)-Build-Booklet-1to1.pdf"
+        panel.title = "Export 1:1 Benchtop Build Booklet (PDF)"
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try pdfData.write(to: url, options: .atomic)
+                notify("Exported 1:1 Build Booklet PDF")
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch {
+                notify("PDF export failed: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
     func placeDMMProbe(_ target: DMMProbeTarget) {
         if dmmArmedProbe == .red {
             dmmRedProbe = target
