@@ -180,6 +180,7 @@ final class WorkbenchStore: ObservableObject {
     @Published var activeModal: ActiveSheetModal?
     @Published var toasts: [ToastNotification] = []
     @Published var isBusy = false
+    @Published var isOptimizingPCB = false
     @Published var isViewingLocalIndustrialPCB = false
     private var optimizingIndustrialSignature: String?
     private var forceAcceptNextBackendEnvelope = false
@@ -461,6 +462,7 @@ final class WorkbenchStore: ObservableObject {
         if isViewingLocalIndustrialPCB {
             isViewingLocalIndustrialPCB = false
             optimizingIndustrialSignature = nil
+            isOptimizingPCB = false
             forceAcceptNextBackendEnvelope = true
             await pollOnce(force: true)
         }
@@ -1030,23 +1032,27 @@ final class WorkbenchStore: ObservableObject {
             return
         }
 
-        // Build breadboard immediately and optimize the 6-Layer PCB
+        // Build breadboard and fast initial PCB placement immediately so BOTH 2D PCB and 3D View
+        // instantaneously show the real board outline and all 52/84/121 components while routing runs.
         breadboardLayout = BreadboardAutoBuilder.autoBuild(from: nextSnap)
         clearPCBUndoHistory()
 
         if synchronousPCB {
             pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: nextSnap, existing: nil, strategy: strategy)
             optimizingIndustrialSignature = nil
+            isOptimizingPCB = false
             savePhysicalLayouts()
             notify("Loaded \(exInfo.title) — 6-Layer PCB ready")
             return
         }
 
-        // Place initial footprints quickly so PCB/3D canvas shows the board immediately while routing completes
+        // Populate immediate placed board so 2D & 3D views never show a stale/empty board
+        pcbLayout = PCBAutoLayoutEngine.autoPlace(from: nextSnap, existing: nil, strategy: strategy)
         optimizingIndustrialSignature = sig
+        isOptimizingPCB = true
         busyCount += 1
         isBusy = true
-        notify("Loaded \(exInfo.title) — optimizing 6-Layer PCB…")
+        notify("Loaded \(exInfo.title) — routing 6-Layer PCB in background…")
 
         // Use a dedicated Foundation.Thread with a 4 MB stack for large multi-layer portfolio optimization
         final class ThreadBox: @unchecked Sendable {
@@ -1073,6 +1079,7 @@ final class WorkbenchStore: ObservableObject {
                 store.isBusy = store.busyCount > 0
                 if store.optimizingIndustrialSignature == box.sig {
                     store.optimizingIndustrialSignature = nil
+                    store.isOptimizingPCB = false
                 }
                 guard store.isViewingLocalIndustrialPCB, store.snapshot?.example?.info.id == box.exampleID else { return }
                 store.pcbLayout = optimized

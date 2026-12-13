@@ -210,6 +210,9 @@ struct MainWorkbenchView: View {
                     ForEach(WorkspaceCanvasMode.allCases) { mode in
                         let active = store.canvasMode == mode
                         Button {
+                            if mode == .pcb || mode == .pcb3D || mode == .breadboard {
+                                store.syncPhysicalLayoutsIfNeeded()
+                            }
                             withAnimation(.easeInOut(duration: 0.14)) {
                                 store.canvasMode = mode
                             }

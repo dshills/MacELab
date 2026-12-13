@@ -41,67 +41,126 @@ struct PCB3DCanvasView: View {
         return map
     }
 
+    private var hasPhysicalParts: Bool {
+        !store.pcbLayout.placements.isEmpty
+            || (store.snapshot?.components.contains(where: { PhysicalFootprintLibrary.isPhysicalPart(kind: $0.kind) }) ?? false)
+    }
+
     var body: some View {
         let report = physicsReport
         return VStack(spacing: 0) {
             toolbar3D
 
             ZStack {
-                SmoothPCBSceneKitView(
-                    layout: store.pcbLayout,
-                    components: store.snapshot?.components ?? [],
-                    ledBrightness: ledBrightnessMap,
-                    thermalGrid: report.thermalGrid,
-                    thermalMode: thermalMode,
-                    xRayMode: xRayMode,
-                    cameraPreset: cameraPreset,
-                    cameraRequestToken: cameraRequestToken,
-                    autoSpin: autoSpin,
-                    isDarkPalette: palette.isDark
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                // Top-left board specs pill & bottom-left navigation hint
-                VStack {
-                    HStack {
-                        HStack(spacing: 8) {
-                            Image(systemName: thermalMode ? "flame.fill" : "cube.transparent.fill")
-                                .foregroundStyle(thermalMode ? Color(red: 1.0, green: 0.45, blue: 0.14) : palette.accent)
-                            Text("\(Int(store.pcbLayout.widthMM)) × \(Int(store.pcbLayout.heightMM)) mm")
-                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                            Text(thermalMode
-                                 ? "· Thermal IR · Peak \(Int(report.maxBoardTempC.rounded())) °C · Score \(report.overallScore)/100"
-                                 : (xRayMode
-                                    ? "· X-Ray \(store.pcbLayout.stackup.shortLabel) Stackup · Z₀ \(Int(report.impedanceSummary.outerMicrostripZ0Ohm.rounded())) Ω · Score \(report.overallScore)/100"
-                                    : "· \(store.pcbLayout.stackup.shortLabel) 1.6 mm FR-4 · \(store.pcbLayout.solderMask.rawValue) · Score \(report.overallScore)/100"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
-
-                        Spacer()
-                    }
-                    .padding(12)
-
-                    Spacer()
-
-                    HStack {
-                        Text("Drag to orbit smoothly · Two-finger scroll or pinch to zoom · Option-drag to pan · Double-click to reset view")
-                            .font(.system(size: 11))
+                if hasPhysicalParts {
+                    SmoothPCBSceneKitView(
+                        layout: store.pcbLayout,
+                        components: store.snapshot?.components ?? [],
+                        ledBrightness: ledBrightnessMap,
+                        thermalGrid: report.thermalGrid,
+                        thermalMode: thermalMode,
+                        xRayMode: xRayMode,
+                        cameraPreset: cameraPreset,
+                        cameraRequestToken: cameraRequestToken,
+                        autoSpin: autoSpin,
+                        isDarkPalette: palette.isDark
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "cube.transparent")
+                            .font(.system(size: 38))
+                            .foregroundStyle(palette.accent.opacity(0.75))
+                        Text("No PCB Layout Yet")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("Place components in Schematic or load any example circuit — its 3D PCB is generated automatically from the PCB layout.")
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 360)
+                        HStack(spacing: 10) {
+                            Button("Explore Examples…") {
+                                store.activeModal = .examples
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(palette.accent)
+                            .controlSize(.small)
+                            Button("Open Schematic") {
+                                store.canvasMode = .schematic
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.canvasBackground)
+                }
+
+                // Top-left board specs pill, top-right background routing badge & bottom-left navigation hint
+                if hasPhysicalParts {
+                    VStack {
+                        HStack {
+                            HStack(spacing: 8) {
+                                Image(systemName: thermalMode ? "flame.fill" : "cube.transparent.fill")
+                                    .foregroundStyle(thermalMode ? Color(red: 1.0, green: 0.45, blue: 0.14) : palette.accent)
+                                Text("\(Int(store.pcbLayout.widthMM)) × \(Int(store.pcbLayout.heightMM)) mm")
+                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                Text(thermalMode
+                                     ? "· Thermal IR · Peak \(Int(report.maxBoardTempC.rounded())) °C · Score \(report.overallScore)/100"
+                                     : (xRayMode
+                                        ? "· X-Ray \(store.pcbLayout.stackup.shortLabel) Stackup · Z₀ \(Int(report.impedanceSummary.outerMicrostripZ0Ohm.rounded())) Ω · Score \(report.overallScore)/100"
+                                        : "· \(store.pcbLayout.stackup.shortLabel) 1.6 mm FR-4 · \(store.pcbLayout.solderMask.rawValue) · \(store.pcbLayout.placements.count) parts · Score \(report.overallScore)/100"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                            }
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 5)
                             .background(.ultraThinMaterial, in: Capsule())
                             .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+
+                            Spacer()
+
+                            if store.isOptimizingPCB {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                    Text("Routing \(store.pcbLayout.stackup.shortLabel) traces…")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().stroke(palette.accent.opacity(0.45), lineWidth: 1))
+                            }
+                        }
+                        .padding(12)
+
                         Spacer()
+
+                        HStack {
+                            Text("Auto-generated live from PCB · Drag to orbit · Scroll/pinch to zoom · Option-drag to pan · Double-click to reset")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+                            Spacer()
+                        }
+                        .padding(12)
                     }
-                    .padding(12)
+                    .allowsHitTesting(false)
                 }
-                .allowsHitTesting(false)
             }
+        }
+        .onAppear {
+            store.syncPhysicalLayoutsIfNeeded()
+        }
+        .onChange(of: store.snapshot?.components.count ?? 0) { _, _ in
+            store.syncPhysicalLayoutsIfNeeded()
+        }
+        .onChange(of: store.snapshot?.wires.count ?? 0) { _, _ in
+            store.syncPhysicalLayoutsIfNeeded()
         }
     }
 
@@ -267,6 +326,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
         // Diff tracking keys
         var lastGeometrySignature: String = ""
+        var lastCircuitSignature: String = ""
+        var lastBoardDimsKey: String = ""
         var lastMask: SolderMaskFinish?
         var lastThermalMode: Bool?
         var lastXRayMode: Bool?
@@ -421,12 +482,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         }
 
         func geometrySignature(layout: PCBLayout, components: [ComponentModel], xRayMode: Bool) -> String {
-            let plSig = layout.placements.map { "\($0.componentID):\($0.xMM):\($0.yMM):\($0.rotationDeg):\($0.footprintStyle.rawValue):\($0.side.rawValue)" }.joined(separator: ";")
-            let trList = layout.traces.map { "\($0.id):\($0.layer.rawValue):\($0.widthMM):\($0.points.count)" }.joined(separator: ",")
-            let viaList = layout.vias.map { "\($0.id):\($0.xMM):\($0.yMM)" }.joined(separator: ",")
-            let trSig = "\(layout.widthMM)-\(layout.heightMM)-\(layout.stackup.rawValue)-\(xRayMode)-\(layout.mountingHoles)-\(layout.groundPourEnabled)-\(trList)-\(viaList)"
-            let compSig = components.map { "\($0.id):\($0.kind):\($0.value ?? 0)" }.joined(separator: ",")
-            return "\(trSig)|\(plSig)|\(compSig)"
+            PCB3DGeometryDiff.signature(layout: layout, components: components, xRayMode: xRayMode)
         }
 
         func rebuildBoardGeometryIfNeeded(layout: PCBLayout, components: [ComponentModel], ledBrightness: [String: Double], xRayMode: Bool) {
@@ -861,6 +917,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
         coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)
         coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness, xRayMode: xRayMode)
+        coord.lastCircuitSignature = layout.circuitSignature
+        coord.lastBoardDimsKey = "\(Int(layout.widthMM.rounded()))x\(Int(layout.heightMM.rounded()))"
         coord.applyCameraPreset(cameraPreset, animated: false, in: view)
         coord.lastCameraToken = cameraRequestToken
         coord.applyAutoSpin(autoSpin)
@@ -873,15 +931,47 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             ? NSColor(red: 0.045, green: 0.068, blue: 0.085, alpha: 1.0)
             : NSColor(red: 0.92, green: 0.94, blue: 0.96, alpha: 1.0)
 
-        // Incremental updates ONLY — never replaces nsView.scene or resets user camera orbit!
+        // Incremental updates ONLY — never replaces nsView.scene or resets user camera orbit on live simulation polls!
         coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)
         coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness, xRayMode: xRayMode)
         coord.updateLEDs(ledBrightness)
         coord.applyAutoSpin(autoSpin)
 
+        let dimsKey = "\(Int(layout.widthMM.rounded()))x\(Int(layout.heightMM.rounded()))"
+        let circuitChanged = !layout.circuitSignature.isEmpty && layout.circuitSignature != coord.lastCircuitSignature
+        let boardResized = dimsKey != coord.lastBoardDimsKey
+        if circuitChanged || boardResized {
+            coord.lastCircuitSignature = layout.circuitSignature
+            coord.lastBoardDimsKey = dimsKey
+            coord.applyCameraPreset(cameraPreset, animated: true, in: nsView)
+        }
+
         if coord.lastCameraToken != cameraRequestToken {
             coord.lastCameraToken = cameraRequestToken
             coord.applyCameraPreset(cameraPreset, animated: true, in: nsView)
         }
+    }
+}
+
+/// Deterministic geometry diffing key ensuring every 2D PCB edit (component move/rotate/flip/SMD,
+/// trace vertex edit, via add/remove, stackup change, or split power zone) auto-regenerates the 3D PCB.
+enum PCB3DGeometryDiff {
+    static func signature(layout: PCBLayout, components: [ComponentModel], xRayMode: Bool) -> String {
+        let plSig = layout.placements.map {
+            "\($0.componentID):\(Int(($0.xMM * 20).rounded())):\(Int(($0.yMM * 20).rounded())):\($0.rotationDeg):\($0.footprintStyle.rawValue):\($0.side.rawValue)"
+        }.joined(separator: ";")
+        let trList = layout.traces.map { tr in
+            let pts = tr.points.map { "\(Int(($0.x * 20).rounded())),\(Int(($0.y * 20).rounded()))" }.joined(separator: ">")
+            return "\(tr.id):\(tr.layer.rawValue):\(Int((tr.widthMM * 100).rounded())):\(pts)"
+        }.joined(separator: ",")
+        let viaList = layout.vias.map {
+            "\($0.id):\(Int(($0.xMM * 20).rounded())):\(Int(($0.yMM * 20).rounded())):\(Int(($0.outerMM * 100).rounded())):\($0.purpose.rawValue)"
+        }.joined(separator: ",")
+        let zoneList = layout.powerZones.map {
+            "\($0.id):\($0.label):\(Int(($0.xMM * 10).rounded())):\(Int(($0.yMM * 10).rounded())):\(Int(($0.widthMM * 10).rounded()))x\(Int(($0.heightMM * 10).rounded()))"
+        }.joined(separator: ",")
+        let trSig = "\(Int((layout.widthMM * 10).rounded()))-\(Int((layout.heightMM * 10).rounded()))-\(layout.stackup.rawValue)-\(xRayMode)-\(layout.mountingHoles)-\(layout.groundPourEnabled)-\(trList)-\(viaList)-\(zoneList)"
+        let compSig = components.map { "\($0.id):\($0.kind):\($0.value ?? 0)" }.joined(separator: ",")
+        return "\(trSig)|\(plSig)|\(compSig)"
     }
 }

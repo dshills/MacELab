@@ -277,11 +277,20 @@ private struct MacELabCommands: Commands {
         CommandMenu("Layout") {
             Button("Schematic View") { store?.canvasMode = .schematic }
                 .keyboardShortcut("1", modifiers: .command)
-            Button("Breadboard Studio") { store?.canvasMode = .breadboard }
+            Button("Breadboard Studio") {
+                store?.syncPhysicalLayoutsIfNeeded()
+                store?.canvasMode = .breadboard
+            }
                 .keyboardShortcut("2", modifiers: .command)
-            Button("2-Layer PCB Editor") { store?.canvasMode = .pcb }
+            Button("PCB Layout Editor") {
+                store?.syncPhysicalLayoutsIfNeeded()
+                store?.canvasMode = .pcb
+            }
                 .keyboardShortcut("3", modifiers: .command)
-            Button("3D Board View") { store?.canvasMode = .pcb3D }
+            Button("3D Board View") {
+                store?.syncPhysicalLayoutsIfNeeded()
+                store?.canvasMode = .pcb3D
+            }
                 .keyboardShortcut("4", modifiers: .command)
             Divider()
             Button("Auto-Build Breadboard") {
