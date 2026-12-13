@@ -65,7 +65,8 @@ enum PCBPhysicsPlacer {
     static func autoPlace(
         from snapshot: WorkbenchSnapshot?,
         existing: PCBLayout? = nil,
-        strategy: PCBLayoutStrategy = .balanced
+        strategy: PCBLayoutStrategy = .balanced,
+        seedSalt: UInt64 = 0
     ) -> PCBLayout {
         var layout = existing ?? PCBLayout()
         layout.circuitSignature = PhysicalNetlistHelper.circuitSignature(for: snapshot)
@@ -254,8 +255,9 @@ enum PCBPhysicsPlacer {
             // 0.22 mm (8.7 mil) signal trace gives exact ~50 Ω microstrip impedance on 6L FR-4 & clean 1.27 mm SOIC escape!
             layout.defaultTraceWidthMM = layout.stackup == .sixLayer ? 0.22 : 0.25
         }
-        let basePadFactor: Double = layout.stackup == .sixLayer ? 48.0 : (layout.stackup == .fourLayer ? 56.0 : 68.0)
-        let padFactor = basePadFactor * (1.0 - smdFraction * 0.30)
+        // Rent's-Rule wire-congestion floor for high-pin-count (40..150+ part) complex boards
+        let basePadFactor: Double = layout.stackup == .sixLayer ? (parts.count >= 100 ? 78.0 : 48.0) : (layout.stackup == .fourLayer ? 56.0 : 68.0)
+        let padFactor = parts.count >= 100 ? basePadFactor : basePadFactor * (1.0 - smdFraction * 0.18)
         let rentsFloorArea = Double(totalPads) * padFactor
         let targetArea = max(strategy == .compact ? 2600.0 : 3400.0, max(totalPaddedArea * areaMultiplier, rentsFloorArea))
         let needsWideAspect = topo.isAudioPowerAmp || topo.hasIsolationBarrier || topo.archetype == .motorHBridge || parts.count >= 16
@@ -778,10 +780,16 @@ enum PCBPhysicsPlacer {
                     cost += max(0, edgeDist - 9.0) * 1.15 * thermalWeight
                 }
 
-                // Douglas Self rule: power-side supplies (VP/VN) stay anchored near the output/right edge!
+                // Douglas Self rule: power-side supplies (VP/VN) & audio speaker load (RL) stay anchored near the output/right edge!
                 if pi.isPowerSideSupply {
                     let distFromRight = max(0, (boardW - marginX - 10.0) - xs[i])
                     cost += distFromRight * 2.5
+                }
+                if topo.isAudioPowerAmp && topo.stageKind[pi.id] == .loadPower && !pi.isPowerSideSupply {
+                    let minLoadX = boardW * 0.74
+                    if xs[i] < minLoadX {
+                        cost += (minLoadX - xs[i]) * 8.0
+                    }
                 }
 
                 for j in (i + 1)..<parts.count {
@@ -863,7 +871,10 @@ enum PCBPhysicsPlacer {
                 claimedInCluster.insert(b.anchor); claimedInCluster.insert(b.part)
             }
         }
-        let macroClusters: [[Int]] = clusterByAnchor.values.filter { $0.count >= 2 && $0.count <= 8 }
+        let macroClusters: [[Int]] = clusterByAnchor.keys.sorted().compactMap { k in
+            guard let vals = clusterByAnchor[k], vals.count >= 2 && vals.count <= 8 else { return nil }
+            return vals
+        }
 
         // Stable 64-bit FNV-1a seed (deterministic across launches, unlike Swift's randomized String.hashValue!)
         var stableHash: UInt64 = 14695981039346656037
@@ -871,7 +882,7 @@ enum PCBPhysicsPlacer {
             stableHash ^= UInt64(byte)
             stableHash &*= 1099511628211
         }
-        var rng = SplitMix64(seed: stableHash ^ 0x51A7F00D)
+        var rng = SplitMix64(seed: stableHash ^ 0x51A7F00D ^ seedSalt)
         var currentCost = totalCost()
         var bestXS = xs, bestYS = ys, bestRots = rots
         var bestCost = currentCost
@@ -1761,6 +1772,22 @@ enum PCBStitchingEngine {
             fenceCandidates.append(PCBPointMM(x: edgeInset, y: y))
             fenceCandidates.append(PCBPointMM(x: next.widthMM - edgeInset, y: y))
             y += pitch
+        }
+
+        // 3. Mixed-Signal Analog/Switching Shield Via Picket Fence (isolates quiet analog front-end from switching/digital noise!)
+        let analogPts = next.placements.filter { cls.componentDomains[$0.componentID] == .sensitiveAnalog }
+        let switchPts = next.placements.filter { cls.componentDomains[$0.componentID] == .switchingEMI }
+        if !analogPts.isEmpty && !switchPts.isEmpty && !topo.hasIsolationBarrier {
+            let ax = analogPts.map(\.xMM).reduce(0, +) / Double(analogPts.count)
+            let sx = switchPts.map(\.xMM).reduce(0, +) / Double(switchPts.count)
+            if abs(sx - ax) >= 18.0 {
+                let fenceX = (ax + sx) * 0.5
+                var fy = edgeInset + 6.0
+                while fy <= next.heightMM - edgeInset - 6.0 {
+                    fenceCandidates.append(PCBPointMM(x: fenceX, y: fy))
+                    fy += 8.0
+                }
+            }
         }
 
         var gndSeq = 1

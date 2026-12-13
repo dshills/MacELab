@@ -156,6 +156,9 @@ struct PCBLayoutCanvasView: View {
                             drawCopperLayer(.backCopper, in: &context, geom: geom, netInfo: currentNetInfo)
                         }
                         if store.pcbLayout.stackup.hasDedicatedGroundPlane && visibility.innerPower {
+                            if !realisticPreview && !store.pcbLayout.powerZones.isEmpty {
+                                drawSplitPowerZones(in: &context, geom: geom)
+                            }
                             if store.pcbLayout.stackup == .sixLayer {
                                 drawCopperLayer(.innerPower4, in: &context, geom: geom, netInfo: currentNetInfo)
                                 drawCopperLayer(.innerSignal3, in: &context, geom: geom, netInfo: currentNetInfo)
@@ -1751,6 +1754,32 @@ struct PCBLayoutCanvasView: View {
 
     // MARK: - Thermal Camera, Copper Heatsink Islands, Subsystem Rooms, Matched Pairs & EMI Overlays
 
+    private func drawSplitPowerZones(in context: inout GraphicsContext, geom: PCBGeometry) {
+        let activeNet = highlightedNetID ?? routingNetID
+        for zone in store.pcbLayout.powerZones {
+            let tl = geom.mmToScreen(PCBPointMM(x: zone.xMM, y: zone.yMM))
+            let br = geom.mmToScreen(PCBPointMM(x: zone.xMM + zone.widthMM, y: zone.yMM + zone.heightMM))
+            let rect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+            guard rect.width > 10 && rect.height > 10 else { continue }
+            let isHit = activeNet == zone.netID
+            let base = zone.label.hasPrefix("−")
+                ? Color(red: 0.72, green: 0.44, blue: 0.98)
+                : Color(red: 0.98, green: 0.62, blue: 0.18)
+            let p = Path(roundedRect: rect, cornerRadius: 4)
+            context.fill(p, with: .color(base.opacity(isHit ? 0.16 : 0.055)))
+            context.stroke(p, with: .color(base.opacity(isHit ? 0.72 : 0.28)), style: StrokeStyle(lineWidth: isHit ? 1.4 : 0.9, dash: [4, 3]))
+            if viewMode == .emi || isHit {
+                context.draw(
+                    Text("\(zone.layer.rawValue) \(zone.label)")
+                        .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(base.opacity(0.85)),
+                    at: CGPoint(x: rect.maxX - 5, y: rect.maxY - 4),
+                    anchor: .bottomTrailing
+                )
+            }
+        }
+    }
+
     private func drawSubsystemRooms(in context: inout GraphicsContext, geom: PCBGeometry) {
         for room in store.pcbLayout.rooms {
             let tl = geom.mmToScreen(PCBPointMM(x: room.xMM, y: room.yMM))
@@ -2179,6 +2208,27 @@ struct PCBLayoutCanvasView: View {
                 }
             }
 
+            HStack(spacing: 12) {
+                metricChip("DFM Yield", value: "\(report.dfmReport.dfmYieldScore)/100")
+                metricChip("Est. 5 PCBs", value: String(format: "$%.0f", report.dfmReport.estimated5BoardCostUSD))
+                metricChip("Annular Ring", value: String(format: "%.2f mm", report.dfmReport.minAnnularRingMM))
+                metricChip("Acid Traps", value: "\(report.dfmReport.acuteAcidTrapCount)")
+            }
+
+            if let opt = store.pcbLayout.optimizationSummary {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10))
+                        .foregroundStyle(palette.accent)
+                    Text("Portfolio: \(opt.candidatesEvaluated) floorplan\(opt.candidatesEvaluated == 1 ? "" : "s") (\(opt.winningVariant)) · −\(opt.eliminatedVias) vias · \(opt.coupledDiffPairs) diff pair\(opt.coupledDiffPairs == 1 ? "" : "s")")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            stackupCrossSectionCard(stackup: store.pcbLayout.stackup, imp: report.impedanceSummary)
+
             Divider()
 
             if report.findings.isEmpty {
@@ -2257,6 +2307,63 @@ struct PCBLayoutCanvasView: View {
         }
         .padding(14)
         .frame(width: 390)
+    }
+
+    private func stackupCrossSectionCard(stackup: PCBStackup, imp: PCBImpedanceSummary) -> some View {
+        let layers: [(name: String, role: String, color: Color)] = {
+            switch stackup {
+            case .twoLayer:
+                return [
+                    ("F.Cu", "Signal + Power (35 µm)", Color(red: 0.94, green: 0.32, blue: 0.28)),
+                    ("B.Cu", "Solid GND Pour (35 µm)", Color(red: 0.26, green: 0.64, blue: 0.98))
+                ]
+            case .fourLayer:
+                return [
+                    ("F.Cu", "Signals H (35 µm)", Color(red: 0.94, green: 0.32, blue: 0.28)),
+                    ("In1.Cu", "Solid GND Plane", Color(red: 0.24, green: 0.84, blue: 0.62)),
+                    ("In2.Cu", "Split Power Zones", Color(red: 0.96, green: 0.68, blue: 0.20)),
+                    ("B.Cu", "Signals V / Back SMD", Color(red: 0.26, green: 0.64, blue: 0.98))
+                ]
+            case .sixLayer:
+                return [
+                    ("F.Cu", "Signals H (35 µm)", Color(red: 0.94, green: 0.32, blue: 0.28)),
+                    ("In1.Cu", "Solid GND Plane", Color(red: 0.24, green: 0.84, blue: 0.62)),
+                    ("In2.Cu", "Inner Signal H (Stripline)", Color(red: 0.96, green: 0.68, blue: 0.20)),
+                    ("In3.Cu", "Inner Signal V (Stripline)", Color(red: 0.72, green: 0.44, blue: 0.98)),
+                    ("In4.Cu", "Split Power Plane", Color(red: 0.98, green: 0.50, blue: 0.22)),
+                    ("B.Cu", "Signals V / Back SMD", Color(red: 0.26, green: 0.64, blue: 0.98))
+                ]
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text("STACKUP CROSS-SECTION (\(stackup.shortLabel) · 1.6 mm FR-4 εr=\(String(format: "%.1f", imp.erFR4)))")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format: "h=%.2fmm", imp.referenceHeightMM))
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Array(layers.enumerated()), id: \.offset) { _, ly in
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(ly.color)
+                        .frame(width: 26, height: 5)
+                    Text(ly.name)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .frame(width: 42, alignment: .leading)
+                    Text(ly.role)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+        }
+        .padding(7)
+        .background(palette.surfaceSubtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 0.8))
     }
 
     private func scoreBarRow(_ title: String, score: Int) -> some View {

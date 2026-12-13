@@ -162,7 +162,7 @@ enum PhysicalFootprintLibrary {
             if style == .smd {
                 return FootprintSpec(
                     id: "R_0805", name: "0805 SMD", style: .smd,
-                    bodyWidthMM: 2.8, bodyHeightMM: 1.5, artwork: .axialResistor,
+                    bodyWidthMM: 3.1, bodyHeightMM: 1.6, artwork: .axialResistor,
                     straddlesTrench: false, breadboardSpanCols: 3,
                     pads: [
                         FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true),
@@ -184,7 +184,7 @@ enum PhysicalFootprintLibrary {
             if style == .smd {
                 return FootprintSpec(
                     id: "C_0805", name: "0805 SMD", style: .smd,
-                    bodyWidthMM: 2.8, bodyHeightMM: 1.5, artwork: .ceramicCapacitor,
+                    bodyWidthMM: 3.1, bodyHeightMM: 1.6, artwork: .ceramicCapacitor,
                     straddlesTrench: false, breadboardSpanCols: 2,
                     pads: [
                         FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true),
@@ -206,7 +206,7 @@ enum PhysicalFootprintLibrary {
             if style == .smd {
                 return FootprintSpec(
                     id: "L_SMD_6x6", name: "SMD Shielded Inductor (6×6 mm)", style: .smd,
-                    bodyWidthMM: 6.2, bodyHeightMM: 6.2, artwork: .inductor,
+                    bodyWidthMM: 6.5, bodyHeightMM: 6.2, artwork: .inductor,
                     straddlesTrench: false, breadboardSpanCols: 3,
                     pads: [
                         FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -2.4, yMM: 0, drillMM: 0, padWidthMM: 1.5, padHeightMM: 2.6, isSquare: false, isSMD: true),
@@ -228,7 +228,7 @@ enum PhysicalFootprintLibrary {
             if style == .smd {
                 return FootprintSpec(
                     id: "LED_0805", name: "0805 SMD LED", style: .smd,
-                    bodyWidthMM: 2.6, bodyHeightMM: 1.5, artwork: .led,
+                    bodyWidthMM: 3.1, bodyHeightMM: 1.6, artwork: .led,
                     straddlesTrench: false, breadboardSpanCols: 1,
                     pads: [
                         FootprintPad(terminalName: terms.first(where: { $0 == "anode" }) ?? terms[safe: 0] ?? "anode", pinNumber: 1, xMM: -0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true),
@@ -250,7 +250,7 @@ enum PhysicalFootprintLibrary {
             if style == .smd {
                 return FootprintSpec(
                     id: "D_SMA_DO214AC", name: "SMA SMD Diode (DO-214AC)", style: .smd,
-                    bodyWidthMM: 5.2, bodyHeightMM: 2.8, artwork: .diode,
+                    bodyWidthMM: 5.7, bodyHeightMM: 2.8, artwork: .diode,
                     straddlesTrench: false, breadboardSpanCols: 2,
                     pads: [
                         FootprintPad(terminalName: terms.first(where: { $0 == "anode" }) ?? terms[safe: 0] ?? "anode", pinNumber: 1, xMM: -2.0, yMM: 0, drillMM: 0, padWidthMM: 1.5, padHeightMM: 1.8, isSquare: false, isSMD: true),
@@ -274,7 +274,7 @@ enum PhysicalFootprintLibrary {
                 if isPower {
                     return FootprintSpec(
                         id: "TO-252_DPAK", name: "DPAK SMD (TO-252)", style: .smd,
-                        bodyWidthMM: 6.8, bodyHeightMM: 6.6, artwork: .to220Power,
+                        bodyWidthMM: 6.8, bodyHeightMM: 8.0, artwork: .to220Power,
                         straddlesTrench: false, breadboardSpanCols: 3,
                         pads: [
                             FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -2.28, yMM: 2.8, drillMM: 0, padWidthMM: 1.3, padHeightMM: 2.1, isSquare: false, isSMD: true),
@@ -285,7 +285,7 @@ enum PhysicalFootprintLibrary {
                 }
                 return FootprintSpec(
                     id: "SOT-23", name: "SOT-23 SMD", style: .smd,
-                    bodyWidthMM: 3.1, bodyHeightMM: 2.6, artwork: .to92Transistor,
+                    bodyWidthMM: 3.1, bodyHeightMM: 3.3, artwork: .to92Transistor,
                     straddlesTrench: false, breadboardSpanCols: 2,
                     pads: [
                         FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -0.95, yMM: 1.1, drillMM: 0, padWidthMM: 0.8, padHeightMM: 0.9, isSquare: false, isSMD: true),
@@ -467,7 +467,7 @@ enum PhysicalFootprintLibrary {
         }
         return FootprintSpec(
             id: id, name: name, style: .smd,
-            bodyWidthMM: Double(half) * pitch + 1.2, bodyHeightMM: 3.9,
+            bodyWidthMM: Double(half) * pitch + 1.2, bodyHeightMM: 7.2,
             artwork: .dipIC, straddlesTrench: true, breadboardSpanCols: half, pads: pads
         )
     }
@@ -708,6 +708,25 @@ struct PCBSubsystemRoom: Codable, Identifiable, Equatable, Sendable {
     let memberIDs: [String]
 }
 
+/// Split copper pour polygon/zone assigned to a specific voltage rail on an inner power layer (In2.Cu on 4L / In4.Cu on 6L).
+struct PCBPowerZone: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let netID: String
+    let label: String
+    let layer: PCBLayer
+    let xMM: Double
+    let yMM: Double
+    let widthMM: Double
+    let heightMM: Double
+}
+
+struct PCBOptimizationSummary: Codable, Equatable, Sendable {
+    let candidatesEvaluated: Int
+    let winningVariant: String
+    let eliminatedVias: Int
+    let coupledDiffPairs: Int
+}
+
 struct PCBPointMM: Codable, Equatable, Hashable, Sendable {
     var x: Double
     var y: Double
@@ -838,7 +857,7 @@ struct PCBVia: Codable, Identifiable, Equatable, Sendable {
 struct PCBLayout: Codable, Equatable, Sendable {
     /// Incremented whenever the automated PCB placement/routing engine advances so stale auto-generated
     /// layouts saved by older builds upgrade automatically while preserving user-customized boards.
-    static let currentEngineVersion: Int = 6
+    static let currentEngineVersion: Int = 7
 
     var widthMM: Double = 80.0
     var heightMM: Double = 55.0
@@ -856,6 +875,8 @@ struct PCBLayout: Codable, Equatable, Sendable {
     var traces: [PCBTrace] = []
     var vias: [PCBVia] = []
     var rooms: [PCBSubsystemRoom] = []
+    var powerZones: [PCBPowerZone] = []
+    var optimizationSummary: PCBOptimizationSummary? = nil
     var circuitSignature: String = ""
     var engineVersion: Int = PCBLayout.currentEngineVersion
     var isUserCustomized: Bool = false
@@ -880,6 +901,8 @@ struct PCBLayout: Codable, Equatable, Sendable {
         traces = try c.decodeIfPresent([PCBTrace].self, forKey: .traces) ?? []
         vias = try c.decodeIfPresent([PCBVia].self, forKey: .vias) ?? []
         rooms = try c.decodeIfPresent([PCBSubsystemRoom].self, forKey: .rooms) ?? []
+        powerZones = try c.decodeIfPresent([PCBPowerZone].self, forKey: .powerZones) ?? []
+        optimizationSummary = try c.decodeIfPresent(PCBOptimizationSummary.self, forKey: .optimizationSummary)
         circuitSignature = try c.decodeIfPresent(String.self, forKey: .circuitSignature) ?? ""
         engineVersion = try c.decodeIfPresent(Int.self, forKey: .engineVersion) ?? 1
         isUserCustomized = try c.decodeIfPresent(Bool.self, forKey: .isUserCustomized) ?? false

@@ -53,7 +53,7 @@ enum PhysicalNetlistHelper {
                 if ra != rb { parent[ra] = rb }
             }
             var grouped: [String: [String]] = [:]
-            for t in parent.keys {
+            for t in parent.keys.sorted() {
                 grouped[find(t), default: []].append(t)
             }
             for (idx, (_, terms)) in grouped.sorted(by: { $0.key < $1.key }).enumerated() {
@@ -567,19 +567,113 @@ enum PCBAutoLayoutEngine {
         return layout
     }
 
-    /// Full 1-click Pro Auto-Layout pipeline:
-    /// Physics Domain Auto-Placement → EMI/Ground-Plane-Aware 2-Layer A* Auto-Routing → Thermal & Perimeter GND Via Stitching.
+    /// Full 1-click Pro Auto-Layout pipeline with Multi-Core Parallel Portfolio Optimization:
+    /// Evaluates multiple deterministic floorplan architectures concurrently across CPU cores, routes & stitches each,
+    /// and selects the Pareto-optimal winner (0 DRC → 0 airwires → highest Engineering Score → fewest signal vias → shortest copper).
     static func autoOptimize(
         from snapshot: WorkbenchSnapshot?,
         existing: PCBLayout? = nil,
         strategy: PCBLayoutStrategy = .balanced
     ) -> PCBLayout {
-        let placed = autoPlace(from: snapshot, existing: existing, strategy: strategy)
-        let routed = PCBAStarRouter.routeAll(layout: placed, snapshot: snapshot)
-        var stitched = PCBStitchingEngine.addThermalAndGroundVias(layout: routed, snapshot: snapshot, strategy: strategy)
-        stitched.engineVersion = PCBLayout.currentEngineVersion
-        stitched.isUserCustomized = false
-        return stitched
+        guard let snap = snapshot else {
+            return existing ?? PCBLayout()
+        }
+        let physCount = snap.components.filter { PhysicalFootprintLibrary.isPhysicalPart(kind: $0.kind) }.count
+        let variants: [(name: String, strategy: PCBLayoutStrategy, salt: UInt64)] = {
+            if physCount >= 10 && physCount <= 45 {
+                return [
+                    ("Balanced Primary", strategy, 0),
+                    ("EMI-Hardened", strategy == .balanced ? .ultraLowEMI : strategy, 0x9E37_79B9_7F4A_7C15),
+                    ("Tight Flow", strategy, 0x517C_C1B7_2722_0A95)
+                ]
+            } else if physCount > 45 {
+                return [
+                    ("Industrial Primary", strategy, 0),
+                    ("Industrial Alt", strategy, 0x9E37_79B9_7F4A_7C15)
+                ]
+            } else {
+                return [("Primary", strategy, 0)]
+            }
+        }()
+
+        struct CandidateResult: @unchecked Sendable {
+            let name: String
+            let layout: PCBLayout
+            let hardDRC: Int
+            let unrouted: Int
+            let overallScore: Int
+            let signalVias: Int
+            let copperMM: Double
+        }
+
+        func evaluate(_ v: (name: String, strategy: PCBLayoutStrategy, salt: UInt64)) -> CandidateResult {
+            let placed = PCBPhysicsPlacer.autoPlace(from: snap, existing: existing, strategy: v.strategy, seedSalt: v.salt)
+            let routed = PCBAStarRouter.routeAll(layout: placed, snapshot: snap)
+            var stitched = PCBStitchingEngine.addThermalAndGroundVias(layout: routed, snapshot: snap, strategy: v.strategy)
+            stitched.engineVersion = PCBLayout.currentEngineVersion
+            stitched.isUserCustomized = false
+            let drc = PCBDrcEngine.runDRC(layout: stitched, snapshot: snap)
+            let hardErr = drc.filter { $0.severity == "error" }.count
+            let unrouted = computeRatsnest(layout: stitched, snapshot: snap).count
+            let rep = PCBPhysicsAnalyzer.analyze(layout: stitched, snapshot: snap)
+            let sigVias = stitched.vias.filter { $0.purpose == .signal }.count
+            let cu = stitched.traces.reduce(0.0) { $0 + $1.lengthMM }
+            return CandidateResult(
+                name: v.name,
+                layout: stitched,
+                hardDRC: hardErr,
+                unrouted: unrouted,
+                overallScore: rep.overallScore,
+                signalVias: sigVias,
+                copperMM: cu
+            )
+        }
+
+        let results: [CandidateResult]
+        if variants.count == 1 {
+            results = [evaluate(variants[0])]
+        } else {
+            // Use dedicated 4 MB-stack worker threads so multi-core portfolio optimization never hits GCD's 512 KB Debug stack cap!
+            let lock = NSLock()
+            var slot = [CandidateResult?](repeating: nil, count: variants.count)
+            let group = DispatchGroup()
+            for idx in 0..<variants.count {
+                group.enter()
+                let variant = variants[idx]
+                let worker = Thread {
+                    let res = evaluate(variant)
+                    lock.lock()
+                    slot[idx] = res
+                    lock.unlock()
+                    group.leave()
+                }
+                worker.stackSize = 4 * 1024 * 1024
+                worker.qualityOfService = .userInitiated
+                worker.start()
+            }
+            group.wait()
+            results = slot.compactMap { $0 }
+        }
+
+        guard let winner = results.min(by: { a, b in
+            if a.hardDRC != b.hardDRC { return a.hardDRC < b.hardDRC }
+            if a.unrouted != b.unrouted { return a.unrouted < b.unrouted }
+            if a.overallScore != b.overallScore { return a.overallScore > b.overallScore }
+            if a.signalVias != b.signalVias { return a.signalVias < b.signalVias }
+            return a.copperMM < b.copperMM
+        }) else {
+            return existing ?? PCBLayout()
+        }
+
+        let prevSummary = winner.layout.optimizationSummary
+        var bestLayout = winner.layout
+        bestLayout.optimizationSummary = PCBOptimizationSummary(
+            candidatesEvaluated: variants.count,
+            winningVariant: winner.name,
+            eliminatedVias: prevSummary?.eliminatedVias ?? 0,
+            coupledDiffPairs: prevSummary?.coupledDiffPairs ?? 0
+        )
+        return bestLayout
     }
 
     static func snapToGrid(_ v: Double, grid: Double) -> Double {
@@ -698,7 +792,7 @@ enum PCBAutoLayoutEngine {
         for i in 0..<n {
             clusters[find(i), default: []].append(pads[i])
         }
-        return Array(clusters.values)
+        return clusters.keys.sorted().compactMap { clusters[$0] }
     }
 
     private static func traceTouches(trace: PCBTrace, point: PCBPointMM, tolerance: Double) -> Bool {
@@ -1237,6 +1331,16 @@ enum ManufacturingExporter {
             case .innerSignal3: in3Cu += block
             case .innerPower4:  in4Cu += block
             case .backCopper:   bCu += block
+            }
+        }
+
+        // Split Inner Power Plane Zone Outlines (In2.Cu on 4L / In4.Cu on 6L)
+        for pz in layout.powerZones {
+            let zBlock = "D10*\n\(fmtXY(pz.xMM, pz.yMM))D02*\n\(fmtXY(pz.xMM + pz.widthMM, pz.yMM))D01*\n\(fmtXY(pz.xMM + pz.widthMM, pz.yMM + pz.heightMM))D01*\n\(fmtXY(pz.xMM, pz.yMM + pz.heightMM))D01*\n\(fmtXY(pz.xMM, pz.yMM))D01*\n"
+            if pz.layer == .innerPower4 {
+                in4Cu += zBlock
+            } else {
+                in2Cu += zBlock
             }
         }
 

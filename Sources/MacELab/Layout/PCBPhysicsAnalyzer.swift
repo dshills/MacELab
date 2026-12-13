@@ -162,6 +162,18 @@ struct PCBImpedanceSummary: Equatable, Sendable {
     let erFR4: Double
 }
 
+struct PCBDFMReport: Equatable, Sendable {
+    let acuteAcidTrapCount: Int
+    let minAnnularRingMM: Double
+    let drillToDrillViolations: Int
+    let totalDrillCount: Int
+    let smdSideCount: Int
+    let boardAreaCM2: Double
+    let fabTier: String
+    let estimated5BoardCostUSD: Double
+    let dfmYieldScore: Int // 0..100
+}
+
 struct PCBPhysicsReport: Sendable {
     let archetype: PCBDesignArchetype
     let isolationBarrierXMM: Double?
@@ -202,6 +214,7 @@ struct PCBPhysicsReport: Sendable {
     let powerIntegrityMetrics: [PCBPowerIntegrityMetric]
     let diffPairSkews: [PCBDiffSkewMetric]
     let impedanceSummary: PCBImpedanceSummary
+    let dfmReport: PCBDFMReport
 
     static let empty = PCBPhysicsReport(
         archetype: .generalCircuit,
@@ -235,7 +248,8 @@ struct PCBPhysicsReport: Sendable {
         fanoutViaCount: 0,
         powerIntegrityMetrics: [],
         diffPairSkews: [],
-        impedanceSummary: PCBImpedanceSummary(outerMicrostripZ0Ohm: 50, innerStriplineZ0Ohm: nil, differentialZdiffOhm: 90, referenceHeightMM: 1.6, erFR4: 4.4)
+        impedanceSummary: PCBImpedanceSummary(outerMicrostripZ0Ohm: 50, innerStriplineZ0Ohm: nil, differentialZdiffOhm: 90, referenceHeightMM: 1.6, erFR4: 4.4),
+        dfmReport: PCBDFMReport(acuteAcidTrapCount: 0, minAnnularRingMM: 0.20, drillToDrillViolations: 0, totalDrillCount: 0, smdSideCount: 0, boardAreaCM2: 44, fabTier: "Standard Prototype", estimated5BoardCostUSD: 5, dfmYieldScore: 100)
     )
 }
 
@@ -1183,6 +1197,85 @@ enum PCBPhysicsAnalyzer {
             }
         }
 
+        // Fabrication-Grade DFM Audit (Acid Traps < 60°, Annular Rings, Drill-to-Drill Spacing & Fab Cost Estimate)
+        var acuteAcidTraps = 0
+        for tr in layout.traces where tr.points.count >= 3 {
+            for k in 1..<(tr.points.count - 1) {
+                let p0 = tr.points[k - 1], p1 = tr.points[k], p2 = tr.points[k + 1]
+                let v1x = p0.x - p1.x, v1y = p0.y - p1.y
+                let v2x = p2.x - p1.x, v2y = p2.y - p1.y
+                let l1 = hypot(v1x, v1y), l2 = hypot(v2x, v2y)
+                if l1 > 0.15 && l2 > 0.15 {
+                    let cosA = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                    if cosA > 0.52 { // Interior angle < ~58° -> acute acid-trap corner!
+                        acuteAcidTraps += 1
+                    }
+                }
+            }
+        }
+        var minAnnularRing = 0.45
+        var drillHoles: [(pt: PCBPointMM, r: Double)] = []
+        for pl in layout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            for pad in fp.pads where !pad.isSMD && pad.drillMM > 0 {
+                let pt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
+                let ring = (min(pad.padWidthMM, pad.padHeightMM) - pad.drillMM) * 0.5
+                minAnnularRing = min(minAnnularRing, ring)
+                drillHoles.append((pt, pad.drillMM * 0.5))
+            }
+        }
+        for via in layout.vias where via.drillMM > 0 {
+            let ring = (via.outerMM - via.drillMM) * 0.5
+            minAnnularRing = min(minAnnularRing, ring)
+            drillHoles.append((PCBPointMM(x: via.xMM, y: via.yMM), via.drillMM * 0.5))
+        }
+        var drillViolations = 0
+        for i in 0..<drillHoles.count {
+            let a = drillHoles[i]
+            for j in (i + 1)..<drillHoles.count {
+                let b = drillHoles[j]
+                if hypot(a.pt.x - b.pt.x, a.pt.y - b.pt.y) - (a.r + b.r) < 0.22 {
+                    drillViolations += 1
+                }
+            }
+        }
+        let hasFrontSMD = layout.placements.contains { $0.side == .front && $0.footprintStyle == .smd }
+        let hasBackSMD = layout.placements.contains { $0.side == .back && $0.footprintStyle == .smd }
+        let smdSides = (hasFrontSMD ? 1 : 0) + (hasBackSMD ? 1 : 0)
+        let areaCM2 = (layout.widthMM * layout.heightMM) / 100.0
+        let fabTier: String = {
+            if layout.stackup == .sixLayer || layout.designRules.minTraceWidthMM < 0.16 {
+                return "Industrial 6L Fine-Pitch"
+            } else if layout.stackup == .fourLayer || smdSides == 2 {
+                return "Pro 4-Layer / 2-Side SMT"
+            } else {
+                return "Standard 2-Layer Fab"
+            }
+        }()
+        let baseFab5USD: Double = {
+            switch layout.stackup {
+            case .twoLayer:  return max(5.0, 2.0 + areaCM2 * 0.065)
+            case .fourLayer: return max(14.0, 8.0 + areaCM2 * 0.14)
+            case .sixLayer:  return max(38.0, 24.0 + areaCM2 * 0.24)
+            }
+        }()
+        let smtAdderUSD = smdSides == 2 ? 16.0 : (smdSides == 1 ? 8.0 : 0.0)
+        let estCost5 = ((baseFab5USD + smtAdderUSD) * 2.0).rounded() / 2.0
+        var dfmPenalty = min(20, acuteAcidTraps * 4) + min(25, drillViolations * 8)
+        if minAnnularRing < 0.13 { dfmPenalty += 18 }
+        let dfmReport = PCBDFMReport(
+            acuteAcidTrapCount: acuteAcidTraps,
+            minAnnularRingMM: minAnnularRing,
+            drillToDrillViolations: drillViolations,
+            totalDrillCount: drillHoles.count,
+            smdSideCount: smdSides,
+            boardAreaCM2: areaCM2,
+            fabTier: fabTier,
+            estimated5BoardCostUSD: estCost5,
+            dfmYieldScore: max(0, 100 - dfmPenalty)
+        )
+
         // 6. Combine into 0..100 Engineering Sub-Scores & Overall Board Score
         let drc = PCBDrcEngine.runDRC(layout: layout, snapshot: snap)
         let drcErrors = drc.filter { $0.severity == "error" }.count
@@ -1226,7 +1319,8 @@ enum PCBPhysicsAnalyzer {
             fanoutViaCount: fanoutViaCount,
             powerIntegrityMetrics: piMetrics,
             diffPairSkews: diffSkews,
-            impedanceSummary: impedanceSummary
+            impedanceSummary: impedanceSummary,
+            dfmReport: dfmReport
         )
     }
 
@@ -1424,7 +1518,13 @@ enum PCBPhysicsAnalyzer {
         let imp = report.impedanceSummary
         let stripTxt = imp.innerStriplineZ0Ohm.map { String(format: " · Stripline %.0f Ω", $0) } ?? ""
         md += "- **Stackup Impedance (FR-4 εr=\(String(format: "%.1f", imp.erFR4)), h=\(String(format: "%.2f", imp.referenceHeightMM)) mm):** Microstrip **\(String(format: "%.0f", imp.outerMicrostripZ0Ohm)) Ω**\(stripTxt) · Diff **\(String(format: "%.0f", imp.differentialZdiffOhm)) Ω**\n"
-        md += "- **Design Rules:** Min Trace \(String(format: "%.2f", layout.designRules.minTraceWidthMM)) mm · Clearance \(String(format: "%.2f", layout.designRules.minClearanceMM)) mm · Edge Keepout \(String(format: "%.2f", layout.designRules.edgeClearanceMM)) mm · Teardrops \(layout.teardropsEnabled ? "On" : "Off")\n\n"
+        md += "- **Design Rules:** Min Trace \(String(format: "%.2f", layout.designRules.minTraceWidthMM)) mm · Clearance \(String(format: "%.2f", layout.designRules.minClearanceMM)) mm · Edge Keepout \(String(format: "%.2f", layout.designRules.edgeClearanceMM)) mm · Teardrops \(layout.teardropsEnabled ? "On" : "Off")\n"
+        let dfm = report.dfmReport
+        md += "- **DFM Manufacturing Audit:** Yield **\(dfm.dfmYieldScore)/100** · Tier *\(dfm.fabTier)* · Est. 5-Board Prototype **$\(String(format: "%.0f", dfm.estimated5BoardCostUSD))** · Min Annular Ring \(String(format: "%.2f mm", dfm.minAnnularRingMM)) · Acid Traps: \(dfm.acuteAcidTrapCount) · Drill Holes: \(dfm.totalDrillCount)\n"
+        if let opt = layout.optimizationSummary {
+            md += "- **Portfolio Optimizer:** Evaluated \(opt.candidatesEvaluated) floorplan\(opt.candidatesEvaluated == 1 ? "" : "s") (Winner: *\(opt.winningVariant)*) · Eliminated \(opt.eliminatedVias) redundant via\(opt.eliminatedVias == 1 ? "" : "s") · \(opt.coupledDiffPairs) coupled diff pair\(opt.coupledDiffPairs == 1 ? "" : "s")\n"
+        }
+        md += "\n"
 
         if !layout.rooms.isEmpty {
             md += "## Functional Subsystem Rooms\n"

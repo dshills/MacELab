@@ -505,6 +505,24 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 let gNode = SCNNode(geometry: gndPlane)
                 gNode.position = SCNVector3(0, thickness * 0.26, 0)
                 boardRoot.addChildNode(gNode)
+
+                // Split Multi-Rail Inner Power Plane Zones (In2.Cu on 4L / In4.Cu on 6L)
+                let pwrZ: CGFloat = layout.stackup == .sixLayer ? -thickness * 0.26 : -thickness * 0.22
+                for pz in layout.powerZones {
+                    let zw = max(0.2, CGFloat(pz.widthMM) * s)
+                    let zh = max(0.2, CGFloat(pz.heightMM) * s)
+                    let zBox = SCNBox(width: zw, height: 0.004, length: zh, chamferRadius: 0.01)
+                    let pMat = SCNMaterial()
+                    let isNeg = pz.label.hasPrefix("−")
+                    pMat.diffuse.contents = isNeg
+                        ? NSColor(red: 0.72, green: 0.44, blue: 0.98, alpha: 1.0)
+                        : NSColor(red: 0.98, green: 0.62, blue: 0.20, alpha: 1.0)
+                    pMat.transparency = 0.26
+                    zBox.materials = [pMat]
+                    let zNode = SCNNode(geometry: zBox)
+                    zNode.position = pos(pz.xMM + pz.widthMM * 0.5, pz.yMM + pz.heightMM * 0.5, z: pwrZ)
+                    boardRoot.addChildNode(zNode)
+                }
             }
 
             for tr in layout.traces where tr.points.count >= 2 && (tr.layer.isOuter || xRayMode) {
@@ -696,6 +714,13 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     icBox.materials = [icMat]
                     let icNode = SCNNode(geometry: icBox); icNode.position = SCNVector3(0, isSOIC ? 0.085 : 0.19, 0)
                     compNode.addChildNode(icNode)
+                    // Pin-1 laser orientation dot on top corner of IC package
+                    let dot = SCNCylinder(radius: isSOIC ? 0.032 : 0.052, height: 0.008)
+                    let dotMat = SCNMaterial(); dotMat.diffuse.contents = NSColor(white: 0.88, alpha: 1.0)
+                    dot.materials = [dotMat]
+                    let dn = SCNNode(geometry: dot)
+                    dn.position = SCNVector3(-CGFloat(fp.bodyWidthMM) * s * 0.36, (isSOIC ? 0.085 : 0.19) + icH * 0.5 + 0.004, CGFloat(fp.bodyHeightMM) * s * 0.28)
+                    compNode.addChildNode(dn)
                     if isSOIC {
                         for pad in fp.pads {
                             let lead = SCNBox(width: 0.045, height: 0.06, length: 0.10, chamferRadius: 0.005)
