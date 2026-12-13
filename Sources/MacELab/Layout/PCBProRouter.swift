@@ -52,7 +52,7 @@ enum PCB45Miter {
         pads.reserveCapacity(layout.placements.count * 3)
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             let isFront = pl.side == .front
             for pad in fp.pads {
                 let pt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
@@ -736,7 +736,7 @@ enum PCBAStarRouter {
         var allPadInfos: [RouterPadInfo] = []
         for pl in next.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             for pad in fp.pads {
                 let pt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                 let (padHW, padHH) = PhysicalNetlistHelper.padWorldHalfSize(pad: pad, placement: pl)
@@ -1620,7 +1620,7 @@ enum PCBAStarRouter {
 
         for pl in result.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             let targetLayer: PCBLayer = pl.side == .front ? .frontCopper : .backCopper
 
             for pad in fp.pads where pad.isSMD {
@@ -1923,7 +1923,7 @@ enum PCBAStarRouter {
             }
             for pl in layout.placements {
                 guard let comp = compsByID[pl.componentID] else { continue }
-                let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+                let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
                 for pad in fp.pads where netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"] == netID {
                     let pt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                     minX = min(minX, pt.x); maxX = max(maxX, pt.x)

@@ -549,7 +549,7 @@ enum PCBPhysicsAnalyzer {
             guard let comp = compsByID[pl.componentID] else { continue }
             let watts = cls.powerByComponentW[comp.id] ?? 0.01
             totalPowerW += watts
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
 
             let nearbyThermalVias = thermalVias.filter { hypot($0.xMM - pl.xMM, $0.yMM - pl.yMM) <= max(fp.bodyWidthMM, fp.bodyHeightMM) * 0.75 + 2.5 }.count
             let baseThetaJA: Double = {
@@ -614,7 +614,7 @@ enum PCBPhysicsAnalyzer {
         var padPtsByNet: [String: [PCBPointMM]] = [:]
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             for pad in fp.pads {
                 if let n = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"] {
                     padPtsByNet[n, default: []].append(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl))
@@ -918,7 +918,7 @@ enum PCBPhysicsAnalyzer {
             guard let comp = compsByID[pl.componentID],
                   let est = thermalEstimates[pl.componentID],
                   est.powerW >= 0.25 else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             let isRot = (abs(pl.rotationDeg) % 180) == 90
             let w = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) + 4.4
             let h = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) + 4.4
@@ -1244,7 +1244,7 @@ enum PCBPhysicsAnalyzer {
         var drillHoles: [(pt: PCBPointMM, r: Double)] = []
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             for pad in fp.pads where !pad.isSMD && pad.drillMM > 0 {
                 let pt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                 let ring = (min(pad.padWidthMM, pad.padHeightMM) - pad.drillMM) * 0.5

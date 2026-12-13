@@ -199,7 +199,7 @@ struct PCBNavigatorSidebarView: View {
             guard matchesFilter else { return false }
             if q.isEmpty { return true }
             let kind = comp?.kind.lowercased() ?? ""
-            let fpName = comp.map { PhysicalFootprintLibrary.footprint(for: $0, style: pl.footprintStyle).name.lowercased() } ?? ""
+            let fpName = comp.map { PhysicalFootprintLibrary.footprint(for: $0, placement: pl).name.lowercased() } ?? ""
             return pl.componentID.lowercased().contains(q) || kind.contains(q) || fpName.contains(q)
         }
 
@@ -208,7 +208,7 @@ struct PCBNavigatorSidebarView: View {
         } else {
             ForEach(filtered) { pl in
                 let comp = compsMap[pl.componentID]
-                let fp = comp.map { PhysicalFootprintLibrary.footprint(for: $0, style: pl.footprintStyle) }
+                let fp = comp.map { PhysicalFootprintLibrary.footprint(for: $0, placement: pl) }
                 let thermal = report.thermalEstimates[pl.componentID]
                 let isSelected = store.snapshot?.selected == pl.componentID
 

@@ -770,7 +770,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
             for pl in layout.placements {
                 guard let comp = compsByID[pl.componentID] else { continue }
-                let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+                let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
 
                 for pad in fp.pads {
                     let p = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
@@ -799,7 +799,14 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 switch fp.artwork {
                 case .axialResistor:
                     if pl.footprintStyle == .smd {
-                        _ = add(SCNBox(width: 0.22, height: 0.07, length: 0.13, chamferRadius: 0.01), mat: darkPlasticMat, at: SCNVector3(0, 0.035, 0), to: compNode)
+                        let bw = max(0.11, CGFloat(fp.bodyWidthMM) * s * 0.72)
+                        let bl = max(0.06, CGFloat(fp.bodyHeightMM) * s * 0.78)
+                        let bh = max(0.045, min(0.095, bw * 0.24))
+                        let capW = max(0.025, bw * 0.19)
+                        _ = add(SCNBox(width: bw, height: bh, length: bl, chamferRadius: 0.006), mat: darkPlasticMat, at: SCNVector3(0, bh * 0.5, 0), to: compNode)
+                        for ex in [-(bw * 0.5 - capW * 0.35), (bw * 0.5 - capW * 0.35)] {
+                            _ = add(SCNBox(width: capW, height: bh + 0.008, length: bl + 0.008, chamferRadius: 0.004), mat: silverMat, at: SCNVector3(ex, bh * 0.5, 0), to: compNode)
+                        }
                     } else {
                         let horiz = SCNVector3(0, 0, Float.pi / 2)
                         _ = add(SCNCylinder(radius: 0.115, height: 0.62), mat: tanResistorMat, at: SCNVector3(0, 0.16, 0), to: compNode, euler: horiz)
@@ -833,9 +840,26 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
                 case .radialCapacitor, .ceramicCapacitor:
                     if pl.footprintStyle == .smd {
-                        _ = add(SCNBox(width: 0.15, height: 0.085, length: 0.125, chamferRadius: 0.01), mat: smdCeramicMat, at: SCNVector3(0, 0.045, 0), to: compNode)
-                        for ex in [-0.095, 0.095] as [CGFloat] {
-                            _ = add(SCNBox(width: 0.045, height: 0.09, length: 0.13, chamferRadius: 0.008), mat: silverMat, at: SCNVector3(ex, 0.046, 0), to: compNode)
+                        if fp.id.hasPrefix("SMD_Elec") {
+                            // Authentic SMD Aluminum Electrolytic can on black polymer baseplate
+                            let canD = CGFloat(min(fp.bodyWidthMM, fp.bodyHeightMM)) * s * 0.86
+                            let canH: CGFloat = fp.id.contains("8x10") ? 0.92 : 0.54
+                            _ = add(SCNBox(width: canD * 1.06, height: 0.07, length: canD * 1.06, chamferRadius: 0.015), mat: darkPlasticMat, at: SCNVector3(0, 0.035, 0), to: compNode)
+                            let cyl = SCNCylinder(radius: canD * 0.48, height: canH)
+                            cyl.materials = [silverMat, silverMat, silverMat]
+                            let cn = SCNNode(geometry: cyl); cn.position = SCNVector3(0, 0.07 + canH * 0.5, 0)
+                            compNode.addChildNode(cn)
+                            // Black negative polarity stripe on top
+                            _ = add(SCNBox(width: canD * 0.32, height: 0.012, length: canD * 0.72, chamferRadius: 0.004), mat: darkPlasticMat, at: SCNVector3(canD * 0.24, 0.07 + canH + 0.005, 0), to: compNode)
+                        } else {
+                            let bw = max(0.11, CGFloat(fp.bodyWidthMM) * s * 0.68)
+                            let bl = max(0.06, CGFloat(fp.bodyHeightMM) * s * 0.76)
+                            let bh = max(0.055, min(0.12, bl * 0.72))
+                            let capW = max(0.028, bw * 0.22)
+                            _ = add(SCNBox(width: bw, height: bh, length: bl, chamferRadius: 0.008), mat: smdCeramicMat, at: SCNVector3(0, bh * 0.5, 0), to: compNode)
+                            for ex in [-(bw * 0.5), (bw * 0.5)] {
+                                _ = add(SCNBox(width: capW, height: bh + 0.008, length: bl + 0.008, chamferRadius: 0.006), mat: silverMat, at: SCNVector3(ex, bh * 0.5, 0), to: compNode)
+                            }
                         }
                     } else {
                         let isElec = (comp.value ?? 1e-6) >= 1e-6

@@ -6,6 +6,7 @@ import SwiftUI
 /// - Audit: Engineering Score breakdown, DFM yield & prototype cost, Power Integrity IR-drop, clickable DRC & physics findings
 struct PCBInspectorView: View {
     @ObservedObject var store: WorkbenchStore
+    @ObservedObject private var binStore = PartsBinStore.shared
     let palette: StudioPalette
 
     enum Tab: String, CaseIterable, Identifiable {
@@ -76,7 +77,8 @@ struct PCBInspectorView: View {
     @ViewBuilder
     private func partInspectorTab(report: PCBPhysicsReport, info: PhysicalNetInfo) -> some View {
         if let pl = selectedPlacement, let comp = selectedComponent {
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+            let assignedRP = store.assignedRealPart(for: comp.id, binStore: binStore)
             let thermal = report.thermalEstimates[pl.componentID]
             let domain = report.componentDomains[pl.componentID]
 
@@ -115,6 +117,39 @@ struct PCBInspectorView: View {
                             .foregroundStyle(palette.accent)
                     }
                 }
+
+                // Assigned Real SMD Part status & quick picker trigger
+                HStack(spacing: 6) {
+                    if let rp = assignedRP {
+                        let qty = binStore.quantityInBin(partID: rp.id)
+                        Text(rp.mpn)
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(palette.accent)
+                        Text(qty > 0 ? "Bin: \(qty)" : "To Order")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background((qty > 0 ? palette.positive : palette.warning).opacity(0.16), in: Capsule())
+                            .foregroundStyle(qty > 0 ? palette.positive : palette.warning)
+                        Spacer()
+                        Button("Swap…") {
+                            store.activeModal = .partsBin(assigningToComponentID: comp.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    } else {
+                        Text("Generic footprint")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Assign SMD Part…") {
+                            store.activeModal = .partsBin(assigningToComponentID: comp.id)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(.top, 2)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -283,6 +318,40 @@ struct PCBInspectorView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                Divider()
+
+                // 1-Click Bin-Aware Auto-Assign Real SMD Parts
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        sectionTitle("REAL SMD PARTS")
+                        Spacer()
+                        Text("\(store.assignedRealParts.count)/\(store.pcbLayout.placements.count) assigned")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.accent)
+                    }
+                    HStack(spacing: 6) {
+                        Button {
+                            Task { _ = await store.autoAssignRealParts(preferSMD: true) }
+                        } label: {
+                            Label("Auto-Assign SMD Parts", systemImage: "wand.and.stars")
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button {
+                            store.activeModal = .partsBin()
+                        } label: {
+                            Image(systemName: "shippingbox.fill")
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Open My Parts Bin")
+                    }
+                }
             }
             .padding(10)
             .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))

@@ -1207,7 +1207,7 @@ enum PCBAutoLayoutEngine {
         termToPt.reserveCapacity(layout.placements.count * 3)
         for (id, pl) in placementsByID {
             guard let comp = compsByID[id] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             for pad in fp.pads {
                 termToPt["\(id).\(pad.terminalName)"] = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
             }
@@ -1391,7 +1391,7 @@ enum PCBDrcEngine {
 
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             let isRotated90 = (abs(pl.rotationDeg) % 180) == 90
             let w = isRotated90 ? fp.bodyHeightMM : fp.bodyWidthMM
             let h = isRotated90 ? fp.bodyWidthMM : fp.bodyHeightMM
@@ -1480,7 +1480,7 @@ enum PCBDrcEngine {
         var padHits = 0
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             for pad in fp.pads {
                 let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]
                 let padPt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
@@ -1784,7 +1784,7 @@ enum ManufacturingExporter {
         // Component Pads, Drills & Silkscreen Courtyards
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
 
             // Silkscreen body rectangle (on component's mounted side)
             let isRot = (abs(pl.rotationDeg) % 180) == 90
@@ -2041,7 +2041,7 @@ enum ManufacturingExporter {
         let compsByID = Dictionary(uniqueKeysWithValues: (snapshot?.components ?? []).map { ($0.id, $0) })
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             let isRot = (abs(pl.rotationDeg) % 180) == 90
             let bw = CGFloat(isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * ptPerMM
             let bh = CGFloat(isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * ptPerMM

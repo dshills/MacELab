@@ -1410,7 +1410,7 @@ struct PCBLayoutCanvasView: View {
         let compsByID = store.pcbAnalysis.componentsByID
         for pl in store.pcbLayout.placements.reversed() {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             let isRot = (abs(pl.rotationDeg) % 180) == 90
             let w = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5 + 1.8
             let h = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5 + 1.8
@@ -1428,7 +1428,7 @@ struct PCBLayoutCanvasView: View {
         var best: (point: PCBPointMM, netID: String?, dist: Double)?
         for pl in store.pcbLayout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             for pad in fp.pads {
                 let p = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                 let d = hypot(ptMM.x - p.x, ptMM.y - p.y)
@@ -1603,7 +1603,7 @@ struct PCBLayoutCanvasView: View {
             if draggingPartID == pl.componentID, let prev = dragPreviewMM {
                 effective.xMM = prev.x; effective.yMM = prev.y
             }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: effective.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: effective)
             for pad in fp.pads {
                 let touchesBack = !pad.isSMD || effective.side == .back
                 guard touchesBack else { continue }
@@ -2116,7 +2116,7 @@ struct PCBLayoutCanvasView: View {
         for pl in store.pcbLayout.placements {
             guard let comp = compsByID[pl.componentID],
                   let domain = report.componentDomains[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             let isRot = (abs(pl.rotationDeg) % 180) == 90
             let bw = CGFloat(isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * geom.pxPerMM
             let bh = CGFloat(isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * geom.pxPerMM
@@ -2461,7 +2461,7 @@ struct PCBLayoutCanvasView: View {
 
             let isBack = effective.side == .back
             let showSilk = isBack ? visibility.backSilk : visibility.frontSilk
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: effective.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: effective)
             let isSelected = store.snapshot?.selected == comp.id || store.selectedIDs.contains(comp.id)
             let isCrossHovered = store.effectiveHoveredComponentID == comp.id
             let center = geom.mmToScreen(PCBPointMM(x: effective.xMM, y: effective.yMM))

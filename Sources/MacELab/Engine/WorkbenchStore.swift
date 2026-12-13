@@ -2020,6 +2020,36 @@ final class WorkbenchStore: ObservableObject {
         notify("Reset \(cid) to generic part")
     }
 
+    @discardableResult
+    func autoAssignRealParts(preferSMD: Bool = true, syncSolver: Bool = true, binStore: PartsBinStore? = nil) async -> RealPartAutoAssignReport {
+        let activeBin = binStore ?? PartsBinStore.shared
+        let binQty = Dictionary(uniqueKeysWithValues: activeBin.binEntries.map { ($0.key, $0.value.quantityOnHand) })
+        let report = RealPartAutoAssigner.autoAssign(
+            snapshot: snapshot,
+            netInfo: pcbAnalysis.netInfo,
+            allParts: activeBin.allParts,
+            binQuantities: binQty,
+            preferSMD: preferSMD
+        )
+        for (cid, part) in report.assignments {
+            assignedRealParts[cid] = part.id
+            if let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == cid }) {
+                pcbLayout.placements[idx].footprintStyle = part.packageCode.mountingStyle
+                pcbLayout.placements[idx].realPartID = part.id
+            }
+        }
+        savePhysicalLayouts()
+
+        // Push live solver parameters for assigned active parts (BJTs, Op-Amps) & lossy passives
+        if syncSolver {
+            for (cid, part) in report.assignments where part.simulation.bipolar != nil || part.simulation.opamp != nil {
+                await assignRealPart(part, toComponentID: cid, syncSolver: true)
+            }
+        }
+        notify(report.summaryText)
+        return report
+    }
+
     func autoBuildBreadboard() {
         breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
         breadboardActiveStepIndex = 0

@@ -2738,4 +2738,57 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(updatedTL.device?["opamp_dynamics"]?["gain_bandwidth_hz"]?.doubleValue, 1_000_000.0)
         XCTAssertEqual(updatedTL.device?["opamp_dynamics"]?["slew_v_per_s"]?.doubleValue, 10_000_000.0)
     }
+
+    @MainActor
+    func testBinAwareAutoAssignRealSMDPartsAndFootprintResolution() async throws {
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-autoassign-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        // Stock an isolated My Parts Bin with SMD 0805 Resistors + SMD Semiconductors + Power Pack
+        let bin = PartsBinStore(dataDirectory: tmpDir)
+        for kitID in ["kit-0805-resistors", "kit-0805-caps", "kit-smd-semis", "kit-smd-power-audio"] {
+            if let kit = CuratedRealPartLibrary.starterKits.first(where: { $0.id == kitID }) {
+                bin.applyStarterKit(kit)
+            }
+        }
+
+        // Load full 41-part Class-AB Power Amplifier and run 1-click Bin-Aware SMD Auto-Assign!
+        _ = await store.runCommand("example.load", params: ["id": .string("full-class-ab"), "discard_changes": .bool(true)])
+        let report = await store.autoAssignRealParts(preferSMD: true, syncSolver: false, binStore: bin)
+
+        XCTAssertGreaterThanOrEqual(report.assignedCount, 30, "Class-AB amp should auto-assign 30+ real SMD parts")
+        XCTAssertGreaterThan(report.fromBinCount, 25, "Auto-Assign should prefer parts already stocked in My Parts Bin")
+        XCTAssertTrue(report.assignments.values.allSatisfy(\.isSMD), "SMD-first Auto-Assign should pick SMD parts across the board")
+
+        // Verify PCB placements now resolve exact real SMD footprints (0805/1206/2512/SOT-23/DPAK)
+        let assignedPlacements = store.pcbLayout.placements.filter { $0.realPartID != nil }
+        XCTAssertGreaterThanOrEqual(assignedPlacements.count, 30)
+        for pl in assignedPlacements {
+            if let comp = store.snapshot?.components.first(where: { $0.id == pl.componentID }) {
+                let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+                XCTAssertEqual(fp.style, .smd, "\(comp.id) should resolve to an SMD footprint")
+            }
+        }
+
+        // Verify distinct SMD packages actually produce distinct IPC pad geometries (0805 vs 2512 vs SOT-223 vs DPAK)
+        let rComp = try XCTUnwrap(store.snapshot?.components.first(where: { $0.kind == "resistor" }))
+        let fp0805 = PhysicalFootprintLibrary.footprint(for: rComp, realPart: try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-r-0805-1k"]))
+        let fp2512 = PhysicalFootprintLibrary.footprint(for: rComp, realPart: try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-r-2512-1k"]))
+        XCTAssertLessThan(fp0805.bodyWidthMM, fp2512.bodyWidthMM, "2512 1W SMD resistor must be physically larger than 0805")
+    }
 }
