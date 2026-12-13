@@ -2878,4 +2878,71 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(jlcCPL.contains("R1,15.000mm,28.000mm,Top,90"))
         XCTAssertTrue(jlcCPL.contains("Q1,32.000mm,18.000mm,Bottom,0"))
     }
+
+    @MainActor
+    func testSMDAssemblyTopMarkingsPlanAndInteractiveHTMLExport() throws {
+        // 1. Authentic EIA 3/4-digit SMD resistor markings & JEDEC semiconductor laser codes
+        XCTAssertEqual(SMDTopMarkingDecoder.resistorEIA3Digit(ohms: 10_000), "103")
+        XCTAssertEqual(SMDTopMarkingDecoder.resistorEIA4Digit(ohms: 10_000), "1002")
+        XCTAssertEqual(SMDTopMarkingDecoder.resistorEIA3Digit(ohms: 4_700), "472")
+        XCTAssertEqual(SMDTopMarkingDecoder.resistorEIA3Digit(ohms: 0.47), "R47")
+        XCTAssertEqual(SMDTopMarkingDecoder.inductorCode(henries: 10e-6), "100")
+
+        let q1 = ComponentModel(
+            id: "Q1", kind: "npn", name: "NPN", terminals: ["base", "collector", "emitter"],
+            position: ELabPoint(x: 0, y: 0), value: nil, unit: nil, model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let r1 = ComponentModel(
+            id: "R1", kind: "resistor", name: "Resistor", terminals: ["a", "b"],
+            position: ELabPoint(x: 40, y: 0), value: 10_000, unit: "Ω", model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let r2 = ComponentModel(
+            id: "R2", kind: "resistor", name: "Resistor", terminals: ["a", "b"],
+            position: ELabPoint(x: 80, y: 0), value: 10_000, unit: "Ω", model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let mmbt = try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-bjt-mmbt3904"])
+        XCTAssertEqual(SMDTopMarkingDecoder.topMarking(for: q1, realPart: mmbt, packageCode: .sot23), "1AM")
+
+        // 2. SMD Assembly Plan groups identical parts in smallest-to-tallest soldering order (0805 resistors before SOT-23)
+        let snap = WorkbenchSnapshot(
+            document: DocumentState(dirty: false, generation: 1),
+            commandRevision: 1, revision: 1,
+            components: [q1, r1, r2], wires: [], status: "ready", paused: false, canUndo: false, canRedo: false
+        )
+        var pcb = PCBLayout()
+        pcb.widthMM = 50; pcb.heightMM = 35
+        pcb.placements = [
+            PCBPlacement(componentID: "Q1", xMM: 25, yMM: 18, rotationDeg: 0, footprintStyle: .smd, side: .front, realPartID: "smd-bjt-mmbt3904"),
+            PCBPlacement(componentID: "R1", xMM: 12, yMM: 12, rotationDeg: 0, footprintStyle: .smd, side: .front, realPartID: "smd-r-0805-10k"),
+            PCBPlacement(componentID: "R2", xMM: 18, yMM: 12, rotationDeg: 0, footprintStyle: .smd, side: .front, realPartID: "smd-r-0805-10k")
+        ]
+        let plan = SMDAssemblyPlanBuilder.build(
+            snapshot: snap, pcb: pcb,
+            assignedRealParts: ["Q1": "smd-bjt-mmbt3904", "R1": "smd-r-0805-10k", "R2": "smd-r-0805-10k"],
+            side: .front
+        )
+        XCTAssertEqual(plan.groups.count, 2)
+        XCTAssertEqual(plan.groups[0].componentIDs, ["R1", "R2"], "0805 resistors should come before SOT-23 transistors in soldering order")
+        XCTAssertTrue(plan.groups[0].topMarking.contains("103"))
+        XCTAssertEqual(plan.groups[1].topMarking, "1AM")
+
+        // 3. Standalone Interactive HTML iBOM export contains SVG board, markings, designators & localStorage state
+        let html = SMDAssemblyHTMLExporter.generateHTML(
+            title: "TestBoard", pcb: pcb, snapshot: snap,
+            assignedRealParts: ["Q1": "smd-bjt-mmbt3904", "R1": "smd-r-0805-10k", "R2": "smd-r-0805-10k"]
+        )
+        XCTAssertTrue(html.contains("<svg id=\"board\""))
+        XCTAssertTrue(html.contains("1AM"))
+        XCTAssertTrue(html.contains("data-id=\"R1\""))
+        XCTAssertTrue(html.contains("localStorage"))
+    }
 }

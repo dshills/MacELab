@@ -201,6 +201,9 @@ final class WorkbenchStore: ObservableObject {
     @Published var dmmEnabled = false
     @Published var showCircuitExplainer = false
     @Published var assignedRealParts: [String: String] = [:] // componentID -> RealPartSpec.id
+    @Published var smdAssemblyMode = false
+    @Published var smdAssemblyHighlightedIDs: Set<String> = []
+    @Published var smdAssembledPartIDs: Set<String> = []
     @Published var dmmMode: DMMMode = .voltsDC
     @Published var dmmArmedProbe: DMMProbeColor = .red
     @Published var dmmRedProbe: DMMProbeTarget? = nil

@@ -101,7 +101,13 @@ struct PCBLayoutCanvasView: View {
         VStack(spacing: 0) {
             pcbToolbar
 
-            GeometryReader { geo in
+            HStack(spacing: 0) {
+                if store.smdAssemblyMode {
+                    SMDAssemblyGuideDrawer(store: store, palette: palette)
+                        .transition(.move(edge: .leading))
+                }
+
+                GeometryReader { geo in
                 let geom = PCBGeometry(
                     canvasSize: geo.size,
                     boardW: store.pcbLayout.widthMM,
@@ -324,6 +330,7 @@ struct PCBLayoutCanvasView: View {
                 }
             }
             .clipped()
+            }
         }
         .onAppear {
             highlightedNetID = store.highlightedNetID
@@ -598,7 +605,25 @@ struct PCBLayoutCanvasView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .background(palette.accent, in: RoundedRectangle(cornerRadius: 6.5))
 
-                // 5. Unified Board Popover (Layers + Stackup + GND Pour + Rules) & Export Menu
+                // 5. Assemble SMD Guide Toggle + Unified Board Popover + Export Menu
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.smdAssemblyMode.toggle()
+                        if !store.smdAssemblyMode {
+                            store.smdAssemblyHighlightedIDs.removeAll()
+                        }
+                    }
+                } label: {
+                    Label(compactTools ? "iBOM" : "Assemble", systemImage: "wrench.and.screwdriver.fill")
+                        .font(.system(size: 11, weight: store.smdAssemblyMode ? .bold : .medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .tint(store.smdAssemblyMode ? palette.accent : nil)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+                .help("Interactive SMD Assembly Guide (iBOM): top markings, soldering order & multi-pad highlight")
+
                 Button {
                     showBoardSetupPopover = true
                 } label: {
@@ -2464,13 +2489,23 @@ struct PCBLayoutCanvasView: View {
             let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: effective)
             let isSelected = store.snapshot?.selected == comp.id || store.selectedIDs.contains(comp.id)
             let isCrossHovered = store.effectiveHoveredComponentID == comp.id
+            let isAssemblyHL = store.smdAssemblyMode && store.smdAssemblyHighlightedIDs.contains(comp.id)
+            let isAssemblyDone = store.smdAssemblyMode && store.smdAssembledPartIDs.contains(comp.id)
             let center = geom.mmToScreen(PCBPointMM(x: effective.xMM, y: effective.yMM))
             let isRot = (abs(effective.rotationDeg) % 180) == 90
             let bw = CGFloat(isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * geom.pxPerMM
             let bh = CGFloat(isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * geom.pxPerMM
             let bodyRect = CGRect(x: center.x - bw * 0.5, y: center.y - bh * 0.5, width: bw, height: bh)
 
-            if isCrossHovered && !isSelected {
+            if isAssemblyHL {
+                let haloRect = bodyRect.insetBy(dx: -6.0, dy: -6.0)
+                context.fill(Path(roundedRect: haloRect, cornerRadius: 6), with: .color(Color.cyan.opacity(0.28)))
+                context.stroke(Path(roundedRect: haloRect, cornerRadius: 6), with: .color(Color.cyan), style: StrokeStyle(lineWidth: 2.6))
+            } else if isAssemblyDone {
+                let haloRect = bodyRect.insetBy(dx: -3.5, dy: -3.5)
+                context.fill(Path(roundedRect: haloRect, cornerRadius: 5), with: .color(Color.green.opacity(0.22)))
+                context.stroke(Path(roundedRect: haloRect, cornerRadius: 5), with: .color(Color.green.opacity(0.85)), style: StrokeStyle(lineWidth: 1.6))
+            } else if isCrossHovered && !isSelected {
                 let haloRect = bodyRect.insetBy(dx: -4.5, dy: -4.5)
                 context.fill(Path(roundedRect: haloRect, cornerRadius: 5), with: .color(palette.accent.opacity(0.16)))
                 context.stroke(Path(roundedRect: haloRect, cornerRadius: 5), with: .color(palette.accent.opacity(0.92)), style: StrokeStyle(lineWidth: 2.0))
