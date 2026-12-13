@@ -84,7 +84,7 @@ struct SchematicCanvasView: View {
     var body: some View {
         VStack(spacing: 0) {
             canvasToolbar
-            if (store.snapshot?.sheets?.isEmpty == false) || (store.snapshot?.example != nil) {
+            if (store.snapshot?.sheets?.count ?? 0) > 1 {
                 secondaryBar
             }
 

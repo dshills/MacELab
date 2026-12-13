@@ -170,6 +170,9 @@ final class WorkbenchStore: ObservableObject {
     @Published var showSidebar = true
     @Published var showInspector = true
     @Published var showInstruments = true
+    @Published var isFocusMode = false
+    private var instrumentsPreferredInSchematic = true
+    private var preFocusPaneState: (sidebar: Bool, inspector: Bool, instruments: Bool)? = nil
     @Published var instrumentHeight: CGFloat = 270
     @Published var largeSchematicLabels = false
     @Published var highContrastSchematic = false
@@ -2364,6 +2367,7 @@ final class WorkbenchStore: ObservableObject {
 
     /// Switches the primary canvas mode while preventing identical duplicate split panes.
     func setPrimaryCanvasMode(_ mode: WorkspaceCanvasMode) {
+        let wasSchematic = canvasMode == .schematic
         if mode == .pcb || mode == .pcb3D || mode == .breadboard {
             syncPhysicalLayoutsIfNeeded()
         }
@@ -2371,6 +2375,38 @@ final class WorkbenchStore: ObservableObject {
             splitSecondaryMode = canvasMode
         }
         canvasMode = mode
+
+        // Auto-collapse Oscilloscope bay in physical views (Breadboard / PCB / 3D) to maximize canvas space
+        if !isFocusMode {
+            if wasSchematic && mode != .schematic {
+                instrumentsPreferredInSchematic = showInstruments
+                showInstruments = false
+            } else if !wasSchematic && mode == .schematic {
+                showInstruments = instrumentsPreferredInSchematic
+            }
+        }
+    }
+
+    func toggleFocusMode() {
+        if isFocusMode {
+            if let prev = preFocusPaneState {
+                showSidebar = prev.sidebar
+                showInspector = prev.inspector
+                showInstruments = prev.instruments
+            } else {
+                showSidebar = true
+                showInspector = true
+                showInstruments = (canvasMode == .schematic)
+            }
+            preFocusPaneState = nil
+            isFocusMode = false
+        } else {
+            preFocusPaneState = (showSidebar, showInspector, showInstruments)
+            showSidebar = false
+            showInspector = false
+            showInstruments = false
+            isFocusMode = true
+        }
     }
 
     /// Opens or closes Side-by-Side Split View with an intelligent companion pane

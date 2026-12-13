@@ -403,6 +403,10 @@ private struct MacELabCommands: Commands {
                 .keyboardShortcut("2", modifiers: [.command, .option])
             Button("Toggle Instrument Bay") { store?.showInstruments.toggle() }
                 .keyboardShortcut("3", modifiers: [.command, .option])
+            Button(store?.isFocusMode == true ? "Exit Focus Canvas" : "Focus Canvas Mode") {
+                store?.toggleFocusMode()
+            }
+            .keyboardShortcut(".", modifiers: .command)
             Button(store?.showLiveTelemetryBadges == true ? "Hide Live Telemetry Badges" : "Show Live Telemetry Badges") {
                 store?.showLiveTelemetryBadges.toggle()
             }
