@@ -662,10 +662,17 @@ struct BreadboardCanvasView: View {
 
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: .tht)
             let isSelected = store.snapshot?.selected == comp.id || store.selectedIDs.contains(comp.id)
+            let isCrossHovered = store.effectiveHoveredComponentID == comp.id
             let pinPoints = effectivePl.pinHoles.values.map { geom.point(for: $0) }
             guard let minX = pinPoints.map(\.x).min(), let maxX = pinPoints.map(\.x).max(),
                   let minY = pinPoints.map(\.y).min(), let maxY = pinPoints.map(\.y).max() else { continue }
             let center = CGPoint(x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5)
+
+            if isCrossHovered && !isSelected {
+                let haloRect = CGRect(x: minX - 10, y: minY - 10, width: max(20, maxX - minX + 20), height: max(20, maxY - minY + 20))
+                context.fill(Path(roundedRect: haloRect, cornerRadius: 8), with: .color(palette.accent.opacity(0.18)))
+                context.stroke(Path(roundedRect: haloRect, cornerRadius: 8), with: .color(palette.accent), style: StrokeStyle(lineWidth: 2.0))
+            }
 
             // Draw metallic leads first
             for pt in pinPoints {

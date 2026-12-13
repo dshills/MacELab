@@ -21,7 +21,12 @@ struct PCB3DCanvasView: View {
     @State private var autoSpin = false
     @State private var thermalMode = false
     @State private var xRayMode = false
+    @State private var currentFlowMode = false
     @State private var showFinishPopover = false
+
+    private var netInfo: PhysicalNetInfo {
+        PhysicalNetlistHelper.buildNetInfo(from: store.snapshot)
+    }
 
     private var physicsReport: PCBPhysicsReport {
         PCBPhysicsAnalyzer.analyze(layout: store.pcbLayout, snapshot: store.snapshot)
@@ -61,10 +66,17 @@ struct PCB3DCanvasView: View {
                         thermalGrid: report.thermalGrid,
                         thermalMode: thermalMode,
                         xRayMode: xRayMode,
+                        currentFlowMode: currentFlowMode,
+                        netPeakCurrentA: netInfo.netPeakCurrentA,
+                        selectedPartID: store.snapshot?.selected,
+                        hoveredPartID: store.effectiveHoveredComponentID,
                         cameraPreset: cameraPreset,
                         cameraRequestToken: cameraRequestToken,
                         autoSpin: autoSpin,
-                        stageBackgroundColor: NSColor(palette.canvasBackground)
+                        stageBackgroundColor: NSColor(palette.canvasBackground),
+                        onSelectPart: { partID in
+                            store.selectObject(partID)
+                        }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -216,6 +228,27 @@ struct PCB3DCanvasView: View {
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
+                // Animated 3D Current Flow Pulses toggle
+                Button {
+                    currentFlowMode.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 10))
+                        Text("Flow")
+                            .font(.system(size: 11, weight: currentFlowMode ? .semibold : .medium))
+                            .lineLimit(1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(currentFlowMode ? palette.currentCue.opacity(0.24) : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(currentFlowMode ? palette.currentCue.opacity(0.7) : palette.borderSubtle, lineWidth: 1))
+                    .foregroundStyle(currentFlowMode ? palette.currentCue : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Animate glowing current pulses traveling through copper traces (and inner layers in X-Ray mode)")
+
                 // 3. Compact Board Finish & Turntable Popover
                 Button {
                     showFinishPopover = true
@@ -348,26 +381,40 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
     let thermalGrid: PCBThermalGrid
     let thermalMode: Bool
     let xRayMode: Bool
+    let currentFlowMode: Bool
+    let netPeakCurrentA: [String: Double]
+    let selectedPartID: String?
+    let hoveredPartID: String?
     let cameraPreset: PCB3DCanvasView.CameraPreset
     let cameraRequestToken: Int
     let autoSpin: Bool
     let stageBackgroundColor: NSColor
+    let onSelectPart: (String) -> Void
 
-    final class Coordinator {
+    final class Coordinator: NSObject {
         let scene = SCNScene()
         let boardRoot = SCNNode()
         let cameraNode = SCNNode()
+        let haloNode = SCNNode()
+        let currentFlowRoot = SCNNode()
 
         // Retained materials updated in place for instant zero-rebuild updates
         let maskMat = SCNMaterial()
         let copperTopMat = SCNMaterial()
         let copperBotMat = SCNMaterial()
+        let haloMat = SCNMaterial()
         var ledMaterials: [String: SCNMaterial] = [:]
+        var partBounds: [String: (pos: SCNVector3, radius: CGFloat, isBack: Bool)] = [:]
+
+        weak var scnView: SCNView?
+        var onSelectPart: ((String) -> Void)?
 
         // Diff tracking keys
         var lastGeometrySignature: String = ""
         var lastCircuitSignature: String = ""
         var lastBoardDimsKey: String = ""
+        var lastCurrentFlowKey: String = ""
+        var lastHaloKey: String = ""
         var lastMask: SolderMaskFinish?
         var lastThermalMode: Bool?
         var lastXRayMode: Bool?
@@ -376,8 +423,15 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         var lastAutoSpin: Bool = false
         var lastBoardMaxDim: CGFloat = 8.0
 
-        init() {
+        override init() {
+            super.init()
             scene.rootNode.addChildNode(boardRoot)
+            boardRoot.addChildNode(currentFlowRoot)
+
+            haloMat.diffuse.contents = NSColor(red: 0.25, green: 0.90, blue: 0.96, alpha: 0.95)
+            haloMat.emission.contents = NSColor(red: 0.25, green: 0.90, blue: 0.96, alpha: 0.85)
+            haloNode.isHidden = true
+            boardRoot.addChildNode(haloNode)
 
             // Studio 3-point lighting
             let ambient = SCNNode()
@@ -530,10 +584,13 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             guard sig != lastGeometrySignature else { return }
             lastGeometrySignature = sig
 
-            for child in boardRoot.childNodes {
+            for child in boardRoot.childNodes where child !== haloNode && child !== currentFlowRoot {
                 child.removeFromParentNode()
             }
             ledMaterials.removeAll()
+            partBounds.removeAll()
+            lastCurrentFlowKey = ""
+            lastHaloKey = ""
 
             let s: CGFloat = 0.1 // 1 SceneKit unit = 10 mm
             let bw = CGFloat(layout.widthMM) * s
@@ -690,6 +747,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 }
 
                 let compNode = SCNNode()
+                compNode.name = "part:\(pl.componentID)"
                 let rad = Float(Double(pl.rotationDeg) * .pi / 180.0)
                 if pl.side == .back {
                     compNode.position = pos(pl.xMM, pl.yMM, z: -thickness * 0.5)
@@ -699,6 +757,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     compNode.position = pos(pl.xMM, pl.yMM, z: thickness * 0.5)
                     compNode.eulerAngles = SCNVector3(0, -rad, 0)
                 }
+                let haloR = max(0.32, CGFloat(max(fp.bodyWidthMM, fp.bodyHeightMM)) * s * 0.62)
+                partBounds[pl.componentID] = (pos: compNode.position, radius: haloR, isBack: pl.side == .back)
 
                 switch fp.artwork {
                 case .axialResistor:
@@ -930,6 +990,114 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 boardRoot.addChildNode(compNode)
             }
         }
+
+        /// Updates the glowing cross-probe ring around the selected or hovered 3D component in place (zero rebuild).
+        func updateCrossProbeHalo(selectedPartID: String?, hoveredPartID: String?) {
+            let targetID = hoveredPartID ?? selectedPartID
+            let isHover = hoveredPartID != nil
+            let key = "\(targetID ?? ""):\(isHover)"
+            guard key != lastHaloKey else { return }
+            lastHaloKey = key
+
+            guard let id = targetID, let b = partBounds[id] else {
+                haloNode.isHidden = true
+                return
+            }
+            let ring = SCNTorus(ringRadius: b.radius, pipeRadius: 0.026)
+            haloMat.diffuse.contents = isHover
+                ? NSColor(red: 1.00, green: 0.72, blue: 0.24, alpha: 0.96)
+                : NSColor(red: 0.24, green: 0.90, blue: 0.96, alpha: 0.96)
+            haloMat.emission.contents = haloMat.diffuse.contents
+            ring.materials = [haloMat]
+            haloNode.geometry = ring
+            haloNode.position = SCNVector3(b.pos.x, b.pos.y + (b.isBack ? -0.05 : 0.05), b.pos.z)
+            haloNode.isHidden = false
+        }
+
+        /// Spawns or clears GPU-animated glowing charge beads traveling along copper traces.
+        func updateCurrentFlow(layout: PCBLayout, enabled: Bool, xRayMode: Bool, netPeakCurrentA: [String: Double]) {
+            let key = enabled ? "\(lastGeometrySignature)-\(xRayMode)" : "off"
+            guard key != lastCurrentFlowKey else { return }
+            lastCurrentFlowKey = key
+
+            for child in currentFlowRoot.childNodes {
+                child.removeAllActions()
+                child.removeFromParentNode()
+            }
+            guard enabled else { return }
+
+            let s: CGFloat = 0.1
+            let bw = CGFloat(layout.widthMM) * s
+            let bh = CGFloat(layout.heightMM) * s
+            let thickness: CGFloat = 1.6 * s
+            let halfW = bw * 0.5
+            let halfH = bh * 0.5
+            let topZ = thickness * 0.5 + 0.022
+            let botZ = -(thickness * 0.5 + 0.022)
+
+            let pulseMat = SCNMaterial()
+            pulseMat.diffuse.contents = NSColor(red: 1.00, green: 0.78, blue: 0.22, alpha: 1.0)
+            pulseMat.emission.contents = NSColor(red: 1.00, green: 0.68, blue: 0.16, alpha: 1.0)
+            let beadGeom = SCNSphere(radius: 0.044)
+            beadGeom.materials = [pulseMat]
+
+            let visibleTraces = layout.traces.filter { $0.points.count >= 2 && ($0.layer.isOuter || xRayMode) }
+            // Cap animated traces to 90 highest-current/longest traces for crisp 60 FPS even on 121-part boards
+            let ranked = visibleTraces.sorted {
+                let ia = netPeakCurrentA[$0.netID] ?? 0
+                let ib = netPeakCurrentA[$1.netID] ?? 0
+                if abs(ia - ib) > 1e-4 { return ia > ib }
+                return $0.lengthMM > $1.lengthMM
+            }.prefix(90)
+
+            for tr in ranked {
+                let z: CGFloat = {
+                    switch tr.layer {
+                    case .frontCopper:  return topZ
+                    case .backCopper:   return botZ
+                    case .innerGround:  return thickness * 0.26
+                    case .innerPower:   return layout.stackup == .sixLayer ? thickness * 0.08 : -thickness * 0.22
+                    case .innerSignal3: return -thickness * 0.08
+                    case .innerPower4:  return -thickness * 0.26
+                    }
+                }()
+                let pts = tr.points.map { SCNVector3(CGFloat($0.x) * s - halfW, z, CGFloat($0.y) * s - halfH) }
+                guard pts.count >= 2 else { continue }
+                let currA = netPeakCurrentA[tr.netID] ?? 0.015
+                let speedMMPerSec = max(12.0, min(65.0, 16.0 + currA * 180.0))
+
+                var actions: [SCNAction] = []
+                for i in 0..<(pts.count - 1) {
+                    let a = tr.points[i], b = tr.points[i + 1]
+                    let distMM = hypot(b.x - a.x, b.y - a.y)
+                    let dur = max(0.06, distMM / speedMMPerSec)
+                    actions.append(SCNAction.move(to: pts[i + 1], duration: dur))
+                }
+                actions.append(SCNAction.move(to: pts[0], duration: 0))
+
+                let bead = SCNNode(geometry: beadGeom)
+                bead.position = pts[0]
+                bead.runAction(SCNAction.repeatForever(SCNAction.sequence(actions)))
+                currentFlowRoot.addChildNode(bead)
+            }
+        }
+
+        @objc func handleClick(_ recognizer: NSClickGestureRecognizer) {
+            guard let view = scnView else { return }
+            let pt = recognizer.location(in: view)
+            let hits = view.hitTest(pt, options: [.searchMode: SCNHitTestSearchMode.all.rawValue])
+            for hit in hits {
+                var cursor: SCNNode? = hit.node
+                while let node = cursor {
+                    if let name = node.name, name.hasPrefix("part:") {
+                        let partID = String(name.dropFirst(5))
+                        onSelectPart?(partID)
+                        return
+                    }
+                    cursor = node.parent
+                }
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator {
@@ -939,6 +1107,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
     func makeNSView(context: Context) -> SCNView {
         let view = SCNView()
         let coord = context.coordinator
+        coord.scnView = view
+        coord.onSelectPart = onSelectPart
         view.scene = coord.scene
         view.pointOfView = coord.cameraNode
         view.allowsCameraControl = true
@@ -953,8 +1123,14 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         view.isPlaying = true
         view.backgroundColor = stageBackgroundColor
 
+        let click = NSClickGestureRecognizer(target: coord, action: #selector(Coordinator.handleClick(_:)))
+        click.numberOfClicksRequired = 1
+        view.addGestureRecognizer(click)
+
         coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)
         coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness, xRayMode: xRayMode)
+        coord.updateCrossProbeHalo(selectedPartID: selectedPartID, hoveredPartID: hoveredPartID)
+        coord.updateCurrentFlow(layout: layout, enabled: currentFlowMode, xRayMode: xRayMode, netPeakCurrentA: netPeakCurrentA)
         coord.lastCircuitSignature = layout.circuitSignature
         coord.lastBoardDimsKey = "\(Int(layout.widthMM.rounded()))x\(Int(layout.heightMM.rounded()))"
         coord.applyCameraPreset(cameraPreset, animated: false, in: view)
@@ -965,12 +1141,15 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
     func updateNSView(_ nsView: SCNView, context: Context) {
         let coord = context.coordinator
+        coord.onSelectPart = onSelectPart
         nsView.backgroundColor = stageBackgroundColor
 
         // Incremental updates ONLY — never replaces nsView.scene or resets user camera orbit on live simulation polls!
         coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)
         coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness, xRayMode: xRayMode)
         coord.updateLEDs(ledBrightness)
+        coord.updateCrossProbeHalo(selectedPartID: selectedPartID, hoveredPartID: hoveredPartID)
+        coord.updateCurrentFlow(layout: layout, enabled: currentFlowMode, xRayMode: xRayMode, netPeakCurrentA: netPeakCurrentA)
         coord.applyAutoSpin(autoSpin)
 
         let dimsKey = "\(Int(layout.widthMM.rounded()))x\(Int(layout.heightMM.rounded()))"

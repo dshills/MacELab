@@ -2440,5 +2440,20 @@ final class MacELabTests: XCTestCase {
         store.toggleSplitView()
         XCTAssertFalse(store.isSplitViewActive)
         XCTAssertNil(store.splitSecondaryMode)
+
+        // Verify cross-probing & live net telemetry helpers (#3)
+        store.hoveredCanvasObjectID = "R1"
+        XCTAssertEqual(store.effectiveHoveredComponentID, "R1")
+        store.hoveredScopeProbeID = "v:D1"
+        XCTAssertEqual(store.effectiveHoveredComponentID, "D1", "Scope trace hover takes priority for cross-probing")
+        store.hoveredScopeProbeID = nil
+        store.hoveredCanvasObjectID = nil
+        XCTAssertNil(store.effectiveHoveredComponentID)
+
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: store.snapshot)
+        if let gnd = netInfo.groundNetID {
+            let gndTel = store.liveNetTelemetry(netID: gnd, netInfo: netInfo)
+            XCTAssertEqual(gndTel.voltageV ?? 99, 0.0, accuracy: 0.01, "Ground net live telemetry should report 0 V")
+        }
     }
 }

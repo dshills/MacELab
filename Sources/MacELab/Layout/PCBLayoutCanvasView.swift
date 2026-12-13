@@ -191,9 +191,17 @@ struct PCBLayoutCanvasView: View {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let pt):
-                            hoverMM = geom.screenToMM(pt)
+                            let mm = geom.screenToMM(pt)
+                            hoverMM = mm
+                            let hitPart = hitTestFootprint(at: mm)?.componentID
+                            if store.hoveredCanvasObjectID != hitPart {
+                                store.hoveredCanvasObjectID = hitPart
+                            }
                         case .ended:
                             hoverMM = nil
+                            if store.hoveredCanvasObjectID != nil {
+                                store.hoveredCanvasObjectID = nil
+                            }
                         }
                     }
                     .gesture(pcbDragGesture(geom: geom))
@@ -276,16 +284,28 @@ struct PCBLayoutCanvasView: View {
                             .padding(.bottom, 4)
                         }
 
-                        // Bottom HUD: coordinates & hints left, route/trace/measure actions & zoom pill right
+                        // Bottom HUD: live electrical probe telemetry / coordinates left, route/trace/measure actions & zoom pill right
                         HStack(alignment: .bottom, spacing: 8) {
                             HStack(spacing: 10) {
-                                Text(statusHintText)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                if let probeText = liveHoverProbeSummary(netInfo: currentNetInfo, report: currentPhysics) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "waveform.path.ecg")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(palette.accent)
+                                        Text(probeText)
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                    }
+                                } else {
+                                    Text(statusHintText)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
                                 if let h = hoverMM {
-                                    Text(String(format: "X %.2f mm · Y %.2f mm", h.x, h.y))
-                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    Text(String(format: "X %.1f · Y %.1f mm", h.x, h.y))
+                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
                                         .foregroundStyle(palette.accent)
                                 }
                             }
@@ -987,6 +1007,38 @@ struct PCBLayoutCanvasView: View {
         }
     }
 
+    private func liveHoverProbeSummary(netInfo: PhysicalNetInfo, report: PCBPhysicsReport) -> String? {
+        guard let h = hoverMM else { return nil }
+        // 1. Pad hover (most specific)
+        if let padHit = hitTestPad(at: h, radiusMM: 1.8), let net = padHit.netID {
+            let tel = store.liveNetTelemetry(netID: net, netInfo: netInfo)
+            var parts = ["Pad [\(net)]"]
+            if let v = tel.voltageV { parts.append(EngineeringFormat.value(v, unit: "V")) }
+            if let i = tel.currentA, i >= 1e-6 { parts.append(EngineeringFormat.value(i, unit: "A")) }
+            return parts.joined(separator: " · ")
+        }
+        // 2. Copper trace hover
+        if let tr = hitTestTrace(at: h) {
+            let tel = store.liveNetTelemetry(netID: tr.netID, netInfo: netInfo)
+            var parts = ["Net \(tr.netID) (\(tr.layer.rawValue) \(String(format: "%.2f", tr.widthMM))mm)"]
+            if let v = tel.voltageV { parts.append(EngineeringFormat.value(v, unit: "V")) }
+            if let i = tel.currentA, i >= 1e-6 { parts.append(EngineeringFormat.value(i, unit: "A")) }
+            return parts.joined(separator: " · ")
+        }
+        // 3. Footprint body hover
+        if let pl = hitTestFootprint(at: h) {
+            let summary = store.liveSummary(forPartID: pl.componentID)
+            var parts = [pl.componentID]
+            if let v = summary.voltage { parts.append(v) }
+            if let i = summary.current { parts.append(i) }
+            if let est = report.thermalEstimates[pl.componentID], est.estimatedTempC >= 30 {
+                parts.append("\(Int(est.estimatedTempC.rounded())) °C")
+            }
+            return parts.count > 1 ? parts.joined(separator: " · ") : "\(pl.componentID) (\(pl.side.rawValue) · \(pl.footprintStyle == .smd ? "SMD" : "THT"))"
+        }
+        return nil
+    }
+
     // MARK: - Floating Context HUDs
 
     private func selectedPartQuickBar(_ pl: PCBPlacement) -> some View {
@@ -1024,6 +1076,16 @@ struct PCBLayoutCanvasView: View {
             .buttonStyle(.bordered)
             .controlSize(.mini)
             .help("Move component between Front (Top) and Back (Bottom) of board")
+
+            Button {
+                store.pinComponentToScope(pl.componentID)
+            } label: {
+                Label("Scope", systemImage: "waveform.path.ecg")
+                    .font(.system(size: 10.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .help("Pin \(pl.componentID) voltage & current to Oscilloscope")
 
             Picker("Package", selection: Binding(
                 get: { pl.footprintStyle },
@@ -2538,11 +2600,18 @@ struct PCBLayoutCanvasView: View {
             let showSilk = isBack ? visibility.backSilk : visibility.frontSilk
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: effective.footprintStyle)
             let isSelected = store.snapshot?.selected == comp.id || store.selectedIDs.contains(comp.id)
+            let isCrossHovered = store.effectiveHoveredComponentID == comp.id
             let center = geom.mmToScreen(PCBPointMM(x: effective.xMM, y: effective.yMM))
             let isRot = (abs(effective.rotationDeg) % 180) == 90
             let bw = CGFloat(isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * geom.pxPerMM
             let bh = CGFloat(isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * geom.pxPerMM
             let bodyRect = CGRect(x: center.x - bw * 0.5, y: center.y - bh * 0.5, width: bw, height: bh)
+
+            if isCrossHovered && !isSelected {
+                let haloRect = bodyRect.insetBy(dx: -4.5, dy: -4.5)
+                context.fill(Path(roundedRect: haloRect, cornerRadius: 5), with: .color(palette.accent.opacity(0.16)))
+                context.stroke(Path(roundedRect: haloRect, cornerRadius: 5), with: .color(palette.accent.opacity(0.92)), style: StrokeStyle(lineWidth: 2.0))
+            }
 
             let silkColor: Color = isSelected
                 ? palette.selectionGlow

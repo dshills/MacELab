@@ -639,6 +639,78 @@ final class WorkbenchStore: ObservableObject {
         return chain.reversed()
     }
 
+    /// Resolves the hovered component ID from any panel (Schematic, Breadboard, PCB, or Scope trace hover).
+    var effectiveHoveredComponentID: String? {
+        if let probeComp = componentID(forProbeID: hoveredScopeProbeID), !probeComp.isEmpty {
+            return probeComp
+        }
+        if let obj = hoveredCanvasObjectID, !obj.isEmpty {
+            if snapshot?.components.contains(where: { $0.id == obj }) == true {
+                return obj
+            }
+            if let wire = snapshot?.wires.first(where: { $0.id == obj }) {
+                return String(wire.from.split(separator: ".").first ?? "")
+            }
+        }
+        return nil
+    }
+
+    /// Reads live voltage and current telemetry for a PCB net from active simulation wires and net peaks.
+    func liveNetTelemetry(netID: String, netInfo: PhysicalNetInfo) -> (voltageV: Double?, currentA: Double?) {
+        var voltage: Double?
+        var current: Double? = netInfo.netPeakCurrentA[netID]
+        if let displayWires = snapshot?.display?.wires {
+            for w in displayWires {
+                let fromNet = w.from.flatMap { netInfo.terminalToNet[$0] }
+                let toNet = w.to.flatMap { netInfo.terminalToNet[$0] }
+                if fromNet == netID || toNet == netID {
+                    if voltage == nil, let v = w.voltage, v.isFinite {
+                        voltage = v
+                    }
+                    if let c = w.current, c.isFinite {
+                        current = max(current ?? 0, abs(c))
+                    }
+                }
+            }
+        }
+        if netID == netInfo.groundNetID && voltage == nil {
+            voltage = 0.0
+        }
+        return (voltage, current)
+    }
+
+    /// Pins a component's voltage (and current, if available) directly to the Oscilloscope traces.
+    func pinComponentToScope(_ componentID: String) {
+        guard !componentID.isEmpty else { return }
+        if isViewingLocalIndustrialPCB {
+            notify("Live oscilloscope probing is available on live-simulated circuits.", isError: false)
+            return
+        }
+        let available = Set((snapshot?.scope?.available ?? []).map(\.id))
+        var selected = snapshot?.scope?.selected ?? []
+        var added: [String] = []
+        let candidates = ["v:\(componentID)", "i:\(componentID)"]
+        for probe in candidates {
+            if (available.isEmpty || available.contains(probe)) && !selected.contains(probe) {
+                selected.append(probe)
+                added.append(probe)
+            }
+        }
+        guard !added.isEmpty else {
+            notify("\(componentID) is already pinned on the Scope")
+            return
+        }
+        showInstruments = true
+        instrumentTab = .scope
+        Task {
+            await runCommand(
+                "scope.probes.set",
+                params: ["ids": .array(selected.map { .string($0) })],
+                toastMessage: "Pinned \(componentID) to Oscilloscope"
+            )
+        }
+    }
+
     /// Returns the component ID associated with a Scope probe ID (e.g. "v:C1" or "v:R1.1" -> "C1" / "R1").
     func componentID(forProbeID probeID: String?) -> String? {
         guard let probeID, !probeID.isEmpty else { return nil }
