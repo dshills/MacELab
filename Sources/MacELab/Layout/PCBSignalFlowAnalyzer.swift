@@ -177,6 +177,21 @@ enum PCBSignalFlowAnalyzer {
             if let p = pNet, p != gndNet { posRails.insert(p) }
             if let n = nNet, n != gndNet, pNet == gndNet { negRails.insert(n) }
         }
+        // Propagate supply rails 1 hop across low-ohm series feed/ferrite/inrush resistors (≤ 22 Ω) feeding ≥ 2 loads!
+        for comp in physical where comp.kind == "resistor" && (comp.value ?? 1000) <= 22 {
+            let nets = allNetsOf(comp)
+            guard nets.count == 2 else { continue }
+            if posRails.contains(nets[0]) && nets[1] != gndNet && peerComponents(on: nets[1], excluding: comp.id).count >= 2 {
+                posRails.insert(nets[1])
+            } else if posRails.contains(nets[1]) && nets[0] != gndNet && peerComponents(on: nets[0], excluding: comp.id).count >= 2 {
+                posRails.insert(nets[0])
+            }
+            if negRails.contains(nets[0]) && nets[1] != gndNet && peerComponents(on: nets[1], excluding: comp.id).count >= 2 {
+                negRails.insert(nets[1])
+            } else if negRails.contains(nets[1]) && nets[0] != gndNet && peerComponents(on: nets[0], excluding: comp.id).count >= 2 {
+                negRails.insert(nets[0])
+            }
+        }
         for comp in physical where comp.kind == "linear-regulator" || comp.kind == "ldo-regulator" {
             if let outN = netOf(comp.id, "out") ?? netOf(comp.id, "output"), outN != gndNet {
                 posRails.insert(outN)
@@ -423,6 +438,16 @@ enum PCBSignalFlowAnalyzer {
                     if let cd = catchDiode {
                         smpsHotLoopIDs.insert(cd.id)
                         tightBindings.append(PCBTightBinding(partID: cd.id, anchorID: switchPeer?.id ?? ind.id, maxDistMM: 11.5, weight: 9.0, reason: "Tight SMPS freewheeling current loop"))
+                    }
+                    // Bind any SW-node RC EMI snubber parts tightly to the switch node too!
+                    for peer in peers where peer.kind == "resistor" && peer.id != cand.senseR?.id {
+                        if let farN = allNetsOf(peer).first(where: { $0 != cand.net }),
+                           let snubCap = peerComponents(on: farN, excluding: peer.id).first(where: { $0.kind == "capacitor" }) {
+                            smpsHotLoopIDs.insert(peer.id)
+                            smpsHotLoopIDs.insert(snubCap.id)
+                            tightBindings.append(PCBTightBinding(partID: peer.id, anchorID: switchPeer?.id ?? ind.id, maxDistMM: 11.5, weight: 8.8, reason: "Compact SMPS switch-node snubber"))
+                            tightBindings.append(PCBTightBinding(partID: snubCap.id, anchorID: peer.id, maxDistMM: 10.5, weight: 8.0, reason: "Compact SMPS snubber RC pair"))
+                        }
                     }
                     // Output filter capacitor on the far side of the inductor
                     let directNets = allNetsOf(ind)

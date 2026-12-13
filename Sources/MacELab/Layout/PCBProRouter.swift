@@ -187,16 +187,19 @@ enum PCBAStarRouter {
         }
 
         // Pass 1: Physics-priority routing with bend penalty, bus-corridor bias, EMI 3W repulsion & strong B.Cu ground-plane preservation
-        var best = runSinglePass(layout: clean, airwires: ordered, snap: snap, netInfo: netInfo, cls: cls, topo: topo, maxExpansions: 65_000, groundPenalty: 1.15)
+        var best = runSinglePass(layout: clean, airwires: ordered, snap: snap, netInfo: netInfo, cls: cls, topo: topo, maxExpansions: 65_000, groundPenalty: 1.15, passViaCost: viaCost)
         if best.fallbackIDs.isEmpty {
             return smoothTraces(best.layout, snapshot: snap, topo: topo)
         }
 
-        // Pass 2 & Pass 3: Multi-Pass Rip-Up & Reroute — promote congested wires first & widen search budget
+        // Pass 2..4: Multi-Pass Rip-Up & Reroute — promote congested wires first & progressively relax layer/via cost
         var currentOrder = ordered
-        for passIdx in 2...3 {
+        for passIdx in 2...4 {
             let promoted = currentOrder.filter { best.fallbackIDs.contains($0.id) }
                 + currentOrder.filter { !best.fallbackIDs.contains($0.id) }
+            let expBudget = passIdx == 2 ? 95_000 : (passIdx == 3 ? 130_000 : 185_000)
+            let gndPen: Float = passIdx == 2 ? 0.55 : (passIdx == 3 ? 0.15 : 0.0)
+            let vCost: Float = passIdx == 4 ? 4.5 : viaCost
             let cand = runSinglePass(
                 layout: clean,
                 airwires: promoted,
@@ -204,8 +207,9 @@ enum PCBAStarRouter {
                 netInfo: netInfo,
                 cls: cls,
                 topo: topo,
-                maxExpansions: passIdx == 2 ? 95_000 : 120_000,
-                groundPenalty: passIdx == 2 ? 0.55 : 0.15
+                maxExpansions: expBudget,
+                groundPenalty: gndPen,
+                passViaCost: vCost
             )
             if cand.fallbackIDs.count < best.fallbackIDs.count
                 || (cand.fallbackIDs.count == best.fallbackIDs.count && cand.layout.vias.count < best.layout.vias.count) {
@@ -225,7 +229,8 @@ enum PCBAStarRouter {
         cls: PCBPhysicsAnalyzer.CircuitClassification,
         topo: PCBTopologyPlan,
         maxExpansions: Int,
-        groundPenalty: Float
+        groundPenalty: Float,
+        passViaCost: Float
     ) -> (layout: PCBLayout, fallbackIDs: Set<String>) {
         var next = layout
         next.traces = []
@@ -546,7 +551,7 @@ enum PCBAStarRouter {
                 let vst = otherLayer * layerSize + cy * gw + cx
                 let viaCellOwner = useWideGrid ? wideOwner[vst] : owner[vst]
                 if viaCellOwner == 0 || viaCellOwner == nid {
-                    let candG = curG + viaCost
+                    let candG = curG + passViaCost
                     if visitEpoch[vst] != epoch || candG < gScore[vst] {
                         visitEpoch[vst] = epoch
                         gScore[vst] = candG

@@ -433,7 +433,7 @@ enum PCBPhysicsPlacer {
                 // Decoupling capacitor proximity
                 if let parentIdx = p.decouplingParentIdx {
                     let d = hypot(xs[i] - xs[parentIdx], ys[i] - ys[parentIdx])
-                    if d > 7.5 { cost += (d - 7.5) * 9.0 * emiWeight }
+                    if d > 7.5 { cost += (d - 7.5) * 14.0 * emiWeight }
                 }
             }
 
@@ -501,7 +501,7 @@ enum PCBPhysicsPlacer {
                 let avgY = ledBankIndices.map { ys[$0] }.reduce(0, +) / Double(ledBankIndices.count)
                 for k in 0..<ledBankIndices.count {
                     let idx = ledBankIndices[k]
-                    cost += abs(ys[idx] - avgY) * 18.0
+                    cost += abs(ys[idx] - avgY) * 32.0
                     if k + 1 < ledBankIndices.count {
                         let nextIdx = ledBankIndices[k + 1]
                         if xs[nextIdx] < xs[idx] + 5.0 {
@@ -836,29 +836,44 @@ enum PCBPhysicsPlacer {
         }
 
         // 4. Snap front-panel LED bit bank & operator control row onto exact horizontal rows
-        for row in [ledBankIndices, controlRowIndices] where row.count >= 2 {
+        for (rowIdx, row) in [ledBankIndices, controlRowIndices].enumerated() where row.count >= 2 {
             let avgY = PCBAutoLayoutEngine.snapToGrid(row.map { ys[$0] }.reduce(0, +) / Double(row.count), grid: 1.27)
+            let edgeFallbackY = rowIdx == 0 ? 10.16 : (midY * 2.0 - 10.16)
             let ignoreSet = Set(row)
-            var candidates: [(idx: Int, x: Double, y: Double)] = []
-            var ok = true
-            for idx in row {
-                let c = clampFn(xs[idx], avgY, idx, rots[idx])
-                if !isSpotFree(idx, x: c.0, y: c.1, ignoring: ignoreSet) { ok = false; break }
-                candidates.append((idx, c.0, c.1))
-            }
-            if ok {
-                // Verify no pair within the snapped row overlaps each other
-                for a in 0..<candidates.count {
-                    for b in (a + 1)..<candidates.count {
-                        let ca = candidates[a], cb = candidates[b]
-                        let reqX = halfSizeFn(ca.idx, rots[ca.idx]).hw + halfSizeFn(cb.idx, rots[cb.idx]).hw + clearanceGap * 0.8
-                        if abs(ca.x - cb.x) < reqX { ok = false; break }
+            // Try avgY first, then crisp top/bottom front-panel row Y, then per-LED individual Y snap
+            var snappedAll = false
+            for targetY in [avgY, edgeFallbackY] {
+                var candidates: [(idx: Int, x: Double, y: Double)] = []
+                var ok = true
+                for idx in row {
+                    let c = clampFn(xs[idx], targetY, idx, rots[idx])
+                    if !isSpotFree(idx, x: c.0, y: c.1, ignoring: ignoreSet) { ok = false; break }
+                    candidates.append((idx, c.0, c.1))
+                }
+                if ok {
+                    for a in 0..<candidates.count {
+                        for b in (a + 1)..<candidates.count {
+                            let ca = candidates[a], cb = candidates[b]
+                            let reqX = halfSizeFn(ca.idx, rots[ca.idx]).hw + halfSizeFn(cb.idx, rots[cb.idx]).hw + clearanceGap * 0.8
+                            if abs(ca.x - cb.x) < reqX { ok = false; break }
+                        }
+                        if !ok { break }
                     }
-                    if !ok { break }
+                }
+                if ok {
+                    for c in candidates { xs[c.idx] = c.x; ys[c.idx] = c.y }
+                    snappedAll = true
+                    break
                 }
             }
-            if ok {
-                for c in candidates { xs[c.idx] = c.x; ys[c.idx] = c.y }
+            if !snappedAll {
+                // Even if one spot was busy, snap every LED that CAN fit cleanly onto avgY
+                for idx in row {
+                    let c = clampFn(xs[idx], avgY, idx, rots[idx])
+                    if isSpotFree(idx, x: c.0, y: c.1, ignoring: [idx]) {
+                        xs[idx] = c.0; ys[idx] = c.1
+                    }
+                }
             }
         }
     }

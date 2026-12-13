@@ -1637,4 +1637,100 @@ final class MacELabTests: XCTestCase {
             }
         }
     }
+
+    /// Stress-Test Benchmark for the 5 Complex Multi-Stage Pro Examples (21–31 physical parts each):
+    ///   1. `isolated-dual-psu`     (.isolatedPower      — 24 parts, Primary|Moat|Secondary, dual cascaded regulators)
+    ///   2. `pro-buck-smps`         (.switchingSMPS      — 21 parts, SW snubber + dual-stage Pi LC filter + feedback divider)
+    ///   3. `pro-hbridge-motor`     (.motorHBridge       — 25 parts, 4-MOSFET symmetric H + 4 Schottky flybacks + DC motor)
+    ///   4. `pro-tia-sensor`        (.precisionAnalog    — 23 parts, ±5 V 3-stage photodiode TIA + active LPF + comparator)
+    ///   5. `pro-digital-telemetry` (.digitalMixedSignal — 31 parts, 555 clock + decade counter + 4-LED bank + BCD + 7-seg)
+    @MainActor
+    func testFiveComplexPCBStressExamples() async throws {
+        let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-stress5-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        let stressCases: [(id: String, archetype: PCBDesignArchetype, expectMoat: Bool, minScore: Int)] = [
+            ("isolated-dual-psu", .isolatedPower, true, 85),
+            ("pro-buck-smps", .switchingSMPS, false, 85),
+            ("pro-hbridge-motor", .motorHBridge, false, 85),
+            ("pro-tia-sensor", .precisionAnalog, false, 85),
+            ("pro-digital-telemetry", .digitalMixedSignal, false, 85)
+        ]
+
+        for c in stressCases {
+            _ = await store.runCommand("example.load", params: ["id": .string(c.id), "discard_changes": .bool(true)])
+            store.autoOptimizePCB(strategy: .balanced)
+
+            let layout = store.pcbLayout
+            let netInfo = PhysicalNetlistHelper.buildNetInfo(from: store.snapshot)
+            let topo = PCBSignalFlowAnalyzer.analyze(snapshot: store.snapshot, netInfo: netInfo)
+            let report = PCBPhysicsAnalyzer.analyze(layout: layout, snapshot: store.snapshot)
+            let drc = PCBDrcEngine.runDRC(layout: layout, snapshot: store.snapshot)
+            let unrouted = PCBAutoLayoutEngine.computeRatsnest(layout: layout, snapshot: store.snapshot)
+            let hardErrors = drc.filter { $0.severity == "error" }
+            let plByID = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.componentID, $0) })
+
+            let sigVias = layout.vias.filter { $0.purpose == .signal }.count
+            let totalCuMM = layout.traces.reduce(0.0) { $0 + $1.lengthMM }
+            let avgVerts = Double(layout.traces.map(\.points.count).reduce(0, +)) / Double(max(1, layout.traces.count))
+            print(String(
+                format: "[STRESS-5 %-21s] %-16s | %2d parts | %.0fx%.0f mm | Score %3d/100 (T:%d EMI:%d GND:%d Flow:%d DRC:%d) | %2d traces (avg %.1f v, %.0f mm Cu) | %2d sig vias | Findings: %@",
+                (c.id as NSString).utf8String!,
+                (topo.archetype.shortLabel as NSString).utf8String!,
+                layout.placements.count,
+                layout.widthMM, layout.heightMM,
+                report.overallScore, report.thermalScore, report.emiScore, report.groundIntegrityScore, report.signalFlowScore, report.manufacturabilityScore,
+                layout.traces.count, avgVerts, totalCuMM, sigVias,
+                report.findings.map(\.code).joined(separator: ",")
+            ))
+
+            XCTAssertEqual(topo.archetype, c.archetype, "\(c.id) should be detected as \(c.archetype.rawValue), got \(topo.archetype.rawValue)")
+            XCTAssertGreaterThanOrEqual(layout.placements.count, 20, "\(c.id) should be a complex 20+ part PCB")
+            XCTAssertTrue(hardErrors.isEmpty, "\(c.id) must have 0 hard DRC errors, got: \(hardErrors.map(\.title))")
+            XCTAssertTrue(unrouted.isEmpty, "\(c.id) must have 0 unrouted airwires")
+            XCTAssertGreaterThanOrEqual(report.overallScore, c.minScore, "\(c.id) Engineering Score should be ≥ \(c.minScore), got \(report.overallScore)")
+
+            if c.expectMoat {
+                let midX = try XCTUnwrap(report.isolationBarrierXMM)
+                XCTAssertFalse(report.findings.contains(where: { $0.code == "isolation-creepage-breach" }))
+                for pid in topo.primarySideIDs {
+                    if let pl = plByID[pid] { XCTAssertLessThan(pl.xMM, midX - 2.5, "\(c.id) primary \(pid) crossed moat") }
+                }
+                for sid in topo.secondarySideIDs {
+                    if let pl = plByID[sid] { XCTAssertGreaterThan(pl.xMM, midX + 2.5, "\(c.id) secondary \(sid) crossed moat") }
+                }
+            }
+            if c.id == "pro-buck-smps" {
+                XCTAssertNotNil(topo.switchNodeNetID)
+                XCTAssertGreaterThanOrEqual(topo.magneticInductorIDs.count, 2, "Pi-filter buck must detect both L1 & L2 magnetic inductors")
+            }
+            if c.id == "pro-hbridge-motor" {
+                XCTAssertEqual(topo.complementaryPairs.count, 2, "4-MOSFET motor drive must detect both half-bridge legs")
+            }
+            if c.id == "pro-tia-sensor" {
+                XCTAssertGreaterThanOrEqual(topo.highZCriticalNets.count, 2, "3-stage TIA must detect high-Z summing nodes for both U1 & U2")
+            }
+            if c.id == "pro-digital-telemetry" {
+                XCTAssertEqual(topo.alignedLEDBankIDs.count, 4, "Digital telemetry must detect 4-bit LED bank D0..D3")
+                let ys = topo.alignedLEDBankIDs.compactMap { plByID[$0]?.yMM }
+                if let minY = ys.min(), let maxY = ys.max() {
+                    XCTAssertLessThanOrEqual(maxY - minY, 6.0, "Digital telemetry front-panel 4-LED bank must align horizontally")
+                }
+            }
+        }
+    }
 }

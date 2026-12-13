@@ -323,23 +323,34 @@ enum PCBPhysicsAnalyzer {
             }
         }
 
-        // Second pass: classify capacitors as local decoupling when connected between a supply rail and GND
+        // Second pass: classify capacitors as local decoupling when connected between a supply rail and GND,
+        // matching multiple bypass caps 1-to-1 to distinct parent ICs on that rail by schematic proximity!
         let activeICs = snap.components.filter {
             ["timer555", "timer-555", "pwm-controller", "opamp", "comparator", "linear-regulator", "ldo-regulator", "hbridge",
              "binary-counter", "decade-counter", "bcd-decoder", "shift-register", "d-flipflop", "jk-flipflop", "t-flipflop",
              "counter", "d-flip-flop", "nmos", "pmos", "npn", "pnp"].contains($0.kind)
         }
+        var assignedICCount: [String: Int] = [:]
         for comp in snap.components where comp.kind == "capacitor" {
             let nets = comp.terminals.compactMap { netInfo.terminalToNet["\(comp.id).\($0)"] }
             let touchesGnd = netInfo.groundNetID.map { nets.contains($0) } ?? false
             let railNet = nets.first(where: { powerRailNets.contains($0) })
             if touchesGnd, let rail = railNet {
                 domains[comp.id] = .decoupling
-                // Find the active IC / regulator sharing this supply rail
-                if let parent = activeICs.first(where: { ic in
+                let candidates = activeICs.filter { ic in
                     ic.terminals.contains { t in netInfo.terminalToNet["\(ic.id).\(t)"] == rail }
+                }
+                // Prefer an IC on the same rail with fewer bypass caps already assigned, breaking ties by schematic proximity!
+                if let parent = candidates.min(by: { a, b in
+                    let ca = assignedICCount[a.id, default: 0]
+                    let cb = assignedICCount[b.id, default: 0]
+                    if ca != cb { return ca < cb }
+                    let da = hypot(a.position.x - comp.position.x, a.position.y - comp.position.y)
+                    let db = hypot(b.position.x - comp.position.x, b.position.y - comp.position.y)
+                    return da < db
                 }) {
                     decouplingParents[comp.id] = parent.id
+                    assignedICCount[parent.id, default: 0] += 1
                 }
             } else {
                 // Coupling or timing capacitor inherits neighbor domain (analog vs switching)
