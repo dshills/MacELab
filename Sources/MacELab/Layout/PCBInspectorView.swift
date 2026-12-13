@@ -17,6 +17,10 @@ struct PCBInspectorView: View {
     }
 
     @State private var selectedTab: Tab = .part
+    @State private var showThermalSection = false
+    @State private var showPinsSection = false
+    @State private var showDFMSection = false
+    @State private var showPISection = false
 
     private var netInfo: PhysicalNetInfo { store.pcbAnalysis.netInfo }
     private var physicsReport: PCBPhysicsReport { store.pcbAnalysis.physicsReport }
@@ -69,6 +73,11 @@ struct PCBInspectorView: View {
             if newSel != nil && selectedTab != .part {
                 selectedTab = .part
             }
+            if let id = newSel, let t = physicsReport.thermalEstimates[id] {
+                showThermalSection = t.estimatedTempC >= 55
+            } else {
+                showThermalSection = false
+            }
         }
     }
 
@@ -82,7 +91,7 @@ struct PCBInspectorView: View {
             let thermal = report.thermalEstimates[pl.componentID]
             let domain = report.componentDomains[pl.componentID]
 
-            // Component Header Card
+            // 1. Compact Component Header (no heavy border card)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(comp.id)
@@ -97,7 +106,7 @@ struct PCBInspectorView: View {
                         store.focusPCBPart(comp.id)
                     } label: {
                         Image(systemName: "scope")
-                            .font(.system(size: 12))
+                            .font(.system(size: 11.5))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
@@ -118,15 +127,14 @@ struct PCBInspectorView: View {
                     }
                 }
 
-                // Assigned Real SMD Part status & quick picker trigger
                 HStack(spacing: 6) {
                     if let rp = assignedRP {
                         let qty = binStore.quantityInBin(partID: rp.id)
                         Text(rp.mpn)
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(palette.accent)
-                        Text(qty > 0 ? "Bin: \(qty)" : "To Order")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        Text(qty > 0 ? "Bin \(qty)" : "Order")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background((qty > 0 ? palette.positive : palette.warning).opacity(0.16), in: Capsule())
@@ -140,23 +148,20 @@ struct PCBInspectorView: View {
                     } else {
                         Text("Generic footprint")
                             .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.tertiary)
                         Spacer()
-                        Button("Assign SMD Part…") {
+                        Button("Assign SMD…") {
                             store.activeModal = .partsBin(assigningToComponentID: comp.id)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .controlSize(.mini)
                     }
                 }
-                .padding(.top, 2)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
 
-            // Geometry & Placement Controls
+            Divider().opacity(0.6)
+
+            // 2. Geometry & Placement Controls (hairline-separated)
             VStack(alignment: .leading, spacing: 9) {
                 sectionTitle("PLACEMENT & PACKAGE")
 
@@ -245,66 +250,85 @@ struct PCBInspectorView: View {
                     .controlSize(.small)
                 }
             }
-            .padding(10)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
 
-            // Thermal & Power Telemetry
+            // 3. Progressive Disclosure: Thermal & Power Telemetry
             if let thermal {
-                VStack(alignment: .leading, spacing: 7) {
-                    sectionTitle("THERMAL & POWER")
-                    HStack(spacing: 8) {
-                        metricBox(
-                            label: "Temp",
-                            value: "\(Int(thermal.estimatedTempC.rounded())) °C",
-                            tint: thermal.estimatedTempC >= 60 ? palette.danger : (thermal.estimatedTempC >= 42 ? palette.warning : palette.positive)
-                        )
-                        metricBox(
-                            label: "Power",
-                            value: EngineeringFormat.value(thermal.powerW, unit: "W"),
-                            tint: palette.accent
-                        )
+                let tempTone: Color = thermal.estimatedTempC >= 60 ? palette.danger : (thermal.estimatedTempC >= 42 ? palette.warning : palette.positive)
+                Divider().opacity(0.6)
+                DisclosureGroup(isExpanded: $showThermalSection) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 8) {
+                            metricBox(
+                                label: "Temp",
+                                value: "\(Int(thermal.estimatedTempC.rounded())) °C",
+                                tint: tempTone
+                            )
+                            metricBox(
+                                label: "Power",
+                                value: EngineeringFormat.value(thermal.powerW, unit: "W"),
+                                tint: palette.accent
+                            )
+                        }
+                        keyValRow("Thermal Resistance θJA", "\(Int(thermal.thetaJA.rounded())) °C/W")
+                        keyValRow("Stitched Thermal Vias", "\(thermal.thermalViaCount)")
                     }
-                    keyValRow("Thermal Resistance θJA", "\(Int(thermal.thetaJA.rounded())) °C/W")
-                    keyValRow("Stitched Thermal Vias", "\(thermal.thermalViaCount)")
+                    .padding(.top, 6)
+                } label: {
+                    HStack {
+                        Text("Thermal & Power")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text("\(Int(thermal.estimatedTempC.rounded())) °C · \(EngineeringFormat.value(thermal.powerW, unit: "W"))")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(tempTone)
+                    }
                 }
-                .padding(10)
-                .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
             }
 
-            // Pin-to-Net Connections
-            VStack(alignment: .leading, spacing: 6) {
-                sectionTitle("PIN CONNECTIONS (\(comp.terminals.count))")
-                ForEach(comp.terminals, id: \.self) { term in
-                    let ref = "\(comp.id).\(term)"
-                    let net = info.terminalToNet[ref]
-                    let isHl = net != nil && store.highlightedNetID == net
-                    Button {
-                        if let net {
-                            store.highlightedNetID = isHl ? nil : net
+            // 4. Progressive Disclosure: Pin-to-Net Connections
+            Divider().opacity(0.6)
+            DisclosureGroup(isExpanded: $showPinsSection) {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(comp.terminals, id: \.self) { term in
+                        let ref = "\(comp.id).\(term)"
+                        let net = info.terminalToNet[ref]
+                        let isHl = net != nil && store.highlightedNetID == net
+                        Button {
+                            if let net {
+                                store.highlightedNetID = isHl ? nil : net
+                            }
+                        } label: {
+                            HStack {
+                                Text(term)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(net ?? "Unconnected")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(net == nil ? Color.secondary.opacity(0.65) : (isHl ? palette.accent : .primary))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(isHl ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
                         }
-                    } label: {
-                        HStack {
-                            Text(term)
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(net ?? "Unconnected")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(net == nil ? Color.secondary.opacity(0.65) : (isHl ? palette.accent : .primary))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(isHl ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+                        .buttonStyle(.plain)
+                        .disabled(net == nil)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(net == nil)
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack {
+                    Text("Pin Connections")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text("\(comp.terminals.count) pins")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
                 }
             }
-            .padding(10)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
         } else {
             // No part selected — show clean board overview
             VStack(alignment: .leading, spacing: 8) {
@@ -427,46 +451,69 @@ struct PCBInspectorView: View {
         .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
         .overlay(RoundedRectangle(cornerRadius: 9).stroke(tone.opacity(0.45), lineWidth: 1))
 
-        // DFM & Prototype Cost Estimate
+        // DFM & Prototype Cost Estimate (collapsible with 1-line summary)
         let dfm = report.dfmReport
-        VStack(alignment: .leading, spacing: 6) {
-            sectionTitle("DFM & PROTOTYPE COST")
-            keyValRow("Fab Tier", dfm.fabTier, mono: false)
-            keyValRow("Board Area · Drills", String(format: "%.1f cm² · %d holes", dfm.boardAreaCM2, dfm.totalDrillCount))
-            keyValRow("Min Annular Ring", String(format: "%.2f mm", dfm.minAnnularRingMM))
-            keyValRow("Est. 5-Board Prototype", String(format: "$%.0f USD", dfm.estimated5BoardCostUSD), valueColor: palette.positive)
-        }
-        .padding(10)
-        .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
-
-        // Power Integrity IR-Drop
-        if !report.powerIntegrityMetrics.isEmpty {
+        Divider().opacity(0.6)
+        DisclosureGroup(isExpanded: $showDFMSection) {
             VStack(alignment: .leading, spacing: 6) {
-                sectionTitle("POWER INTEGRITY (IR-DROP)")
-                ForEach(report.powerIntegrityMetrics.prefix(5)) { pi in
-                    Button {
-                        store.highlightedNetID = (store.highlightedNetID == pi.netID) ? nil : pi.netID
-                    } label: {
-                        HStack {
-                            Text(pi.netID)
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Text(String(format: "%.1f mV · %.0f mΩ", pi.voltageDropMV, pi.resistanceOhm * 1000))
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(pi.voltageDropMV > 50 ? palette.warning : .secondary)
+                keyValRow("Fab Tier", dfm.fabTier, mono: false)
+                keyValRow("Board Area · Drills", String(format: "%.1f cm² · %d holes", dfm.boardAreaCM2, dfm.totalDrillCount))
+                keyValRow("Min Annular Ring", String(format: "%.2f mm", dfm.minAnnularRingMM))
+                keyValRow("Est. 5-Board Prototype", String(format: "$%.0f USD", dfm.estimated5BoardCostUSD), valueColor: palette.positive)
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack {
+                Text("DFM & Cost")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text(String(format: "$%.0f · Yield %d", dfm.estimated5BoardCostUSD, dfm.dfmYieldScore))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.positive)
+            }
+        }
+
+        // Power Integrity IR-Drop (collapsible with worst-drop summary)
+        if !report.powerIntegrityMetrics.isEmpty {
+            let maxDrop = report.powerIntegrityMetrics.map(\.voltageDropMV).max() ?? 0
+            Divider().opacity(0.6)
+            DisclosureGroup(isExpanded: $showPISection) {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(report.powerIntegrityMetrics.prefix(5)) { pi in
+                        Button {
+                            store.highlightedNetID = (store.highlightedNetID == pi.netID) ? nil : pi.netID
+                        } label: {
+                            HStack {
+                                Text(pi.netID)
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text(String(format: "%.1f mV · %.0f mΩ", pi.voltageDropMV, pi.resistanceOhm * 1000))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(pi.voltageDropMV > 50 ? palette.warning : .secondary)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(store.highlightedNetID == pi.netID ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 5))
                         }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(store.highlightedNetID == pi.netID ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 5))
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack {
+                    Text("Power Integrity")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(String(format: "Max %.1f mV", maxDrop))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(maxDrop > 50 ? palette.warning : .secondary)
                 }
             }
-            .padding(10)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
         }
 
         // Datasheet Thermal, Derating & Physics Findings (with 1-Click Package Step-Up)

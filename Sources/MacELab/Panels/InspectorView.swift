@@ -79,17 +79,29 @@ private struct InspectTabContent: View {
     @State private var idealPulseDuty = ""
     @State private var photodiodeUW: Double = 20
 
+    // Progressive disclosure states (calm defaults; safety auto-expands on WARM/OVERLOAD)
+    @State private var showRealPartSection = false
+    @State private var showSafetySection = false
+    @State private var showMeasurementsSection = false
+    @State private var showAdvancedSection = false
+
     var body: some View {
         if let comp = store.selectedComponent {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 11) {
                 if store.isModeVisible(.breadboard),
                    let bbPl = store.breadboardLayout.placements.first(where: { $0.componentID == comp.id }) {
                     breadboardPartCard(comp: comp, placement: bbPl)
                 }
                 componentInspector(comp)
             }
-            .onAppear { syncFields(for: comp) }
-            .onChange(of: comp.id) { _, _ in syncFields(for: comp) }
+            .onAppear {
+                syncFields(for: comp)
+                updateAutoDisclosure(for: comp)
+            }
+            .onChange(of: comp.id) { _, _ in
+                syncFields(for: comp)
+                updateAutoDisclosure(for: comp)
+            }
             .onChange(of: comp.value) { _, _ in
                 if syncedComponentID == comp.id { syncFields(for: comp) }
             }
@@ -100,31 +112,28 @@ private struct InspectTabContent: View {
         }
     }
 
-    @ViewBuilder
-    private func realPartAssignmentCard(_ comp: ComponentModel) -> some View {
-        let assigned = store.assignedRealPart(for: comp.id, binStore: binStore)
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("REAL PHYSICAL PART")
-                    .font(.system(size: 10, weight: .bold))
-                    .tracking(0.6)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if let rp = assigned {
-                    let qty = binStore.quantityInBin(partID: rp.id)
-                    Text(qty > 0 ? "In Bin: \(qty)" : "Not in Bin")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background((qty > 0 ? palette.positive : palette.warning).opacity(0.18), in: Capsule())
-                        .foregroundStyle(qty > 0 ? palette.positive : palette.warning)
-                }
-            }
+    private func updateAutoDisclosure(for comp: ComponentModel) {
+        if PhysicalFootprintLibrary.isPhysicalPart(kind: comp.kind) {
+            let rp = store.assignedRealPart(for: comp.id, binStore: binStore)
+            let report = ComponentSafetyAdvisor.evaluate(
+                component: comp,
+                snapshot: store.snapshot,
+                netInfo: store.pcbAnalysis.netInfo,
+                realPart: rp
+            )
+            showSafetySection = report.worstSeverity != "safe"
+        } else {
+            showSafetySection = false
+        }
+    }
 
+    @ViewBuilder
+    private func realPartDisclosureContent(_ comp: ComponentModel, assigned: RealPartSpec?) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
             if let rp = assigned {
                 HStack(spacing: 6) {
                     Text(rp.mpn)
-                        .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .lineLimit(1)
                     Text(rp.packageCode.rawValue)
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -177,27 +186,22 @@ private struct InspectTabContent: View {
                     .controlSize(.small)
                 }
             } else {
-                HStack {
-                    Text("Generic \(comp.name) · no SMD MPN assigned")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                }
+                Text("No physical SMD part assigned yet. Pick a real datasheet part from your Parts Bin.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Button {
                     store.activeModal = .partsBin(assigningToComponentID: comp.id)
                 } label: {
                     Label("Choose Real SMD Part…", systemImage: "shippingbox.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
             }
         }
-        .padding(10)
-        .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(assigned != nil ? palette.accent.opacity(0.35) : palette.borderSubtle, lineWidth: 1))
+        .padding(.top, 6)
     }
 
     @ViewBuilder
@@ -327,72 +331,79 @@ private struct InspectTabContent: View {
 
     @ViewBuilder
     private func componentInspector(_ comp: ComponentModel) -> some View {
-        // Header badge
-        HStack(spacing: 12) {
+        // 1. Compact Header + Inline Icon Action Bar
+        HStack(spacing: 10) {
             MiniSymbolView(
                 paths: store.selectedScenePart?.paths ?? store.catalog?.symbols[comp.kind] ?? [],
                 strokeColor: palette.accent,
                 lineWidth: 2.0
             )
-            .frame(width: 46, height: 38)
-            .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 9))
+            .frame(width: 40, height: 34)
+            .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 8))
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(comp.id)
-                    .font(.system(size: 16, weight: .bold, design: .rounded))
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
                 Text(comp.name)
-                    .font(.system(size: 12))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            Spacer()
-            Button {
-                store.selectObject("")
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.tertiary)
+            Spacer(minLength: 4)
+
+            HStack(spacing: 2) {
+                inspectorIconAction("rotate.right", help: "Rotate 90° (⌘R)") { store.rotateSelected() }
+                inspectorIconAction("plus.square.on.square", help: "Duplicate") { store.duplicateSelected() }
+                inspectorIconAction("trash", help: "Delete Component", tint: palette.danger) { store.deleteSelected() }
+                inspectorIconAction("xmark", help: "Deselect") { store.selectObject("") }
             }
-            .buttonStyle(.plain)
-            .help("Deselect")
         }
 
-        // Live Readings Cards
+        // 2. Compact 1-Line Live Electrical Readout Strip
         let readings = store.snapshot?.measurementInspection?.readings ?? []
         let vReading = readings.first(where: { $0.probe.id == "v:\(comp.id)" }) ?? readings.first(where: { $0.probe.unit == "V" })
         let iReading = readings.first(where: { $0.probe.id == "i:\(comp.id)" }) ?? readings.first(where: { $0.probe.unit == "A" })
 
         if vReading != nil || iReading != nil {
-            VStack(alignment: .leading, spacing: 6) {
-                sectionHeader("Live Readings")
-                HStack(spacing: 8) {
-                    readingCard(
-                        title: "Voltage",
-                        value: vReading?.display ?? EngineeringFormat.value(vReading?.value, unit: "V"),
-                        subtitle: vReading?.state?.capitalized ?? "Sample"
-                    )
-                    readingCard(
-                        title: "Current",
-                        value: iReading?.display ?? EngineeringFormat.value(iReading?.value, unit: "A"),
-                        subtitle: iReading?.state?.capitalized ?? "Sample"
-                    )
+            HStack(spacing: 12) {
+                if let v = vReading {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("VOLTAGE")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.tertiary)
+                        Text(v.display ?? EngineeringFormat.value(v.value, unit: "V"))
+                            .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.accent)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if vReading != nil && iReading != nil {
+                    Rectangle().fill(palette.borderSubtle).frame(width: 1, height: 24)
+                }
+                if let i = iReading {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("CURRENT")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.tertiary)
+                        Text(i.display ?? EngineeringFormat.value(i.value, unit: "A"))
+                            .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
         }
 
-        // Quick Action Grid
-        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-            actionButton("Rotate", icon: "rotate.right") { store.rotateSelected() }
-            actionButton("Duplicate", icon: "plus.square.on.square") { store.duplicateSelected() }
-            if comp.unit != nil && !(comp.unit?.isEmpty ?? true) && comp.block == nil {
-                actionButton("Compare…", icon: "chart.line.uptrend.xyaxis") {
-                    store.activeModal = .compareChange(partID: comp.id)
-                }
-            }
-            actionButton("Delete", icon: "trash", isDestructive: true) { store.deleteSelected() }
-        }
-
-        // Value Editor
+        // 3. Primary Value / Net Label / Interactive Controls
         if let unit = comp.unit, !unit.isEmpty, comp.block == nil {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 sectionHeader("Value (\(unit))")
                 HStack(spacing: 6) {
                     TextField("e.g. 1 kΩ, 4.7 µF", text: $valueText)
@@ -407,9 +418,8 @@ private struct InspectTabContent: View {
             }
         }
 
-        // Net label editor (uses component.set with {id, value})
         if comp.kind == "net-label" {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 sectionHeader("Net Label")
                 HStack(spacing: 6) {
                     TextField("Signal name", text: $labelText)
@@ -427,10 +437,8 @@ private struct InspectTabContent: View {
             }
         }
 
-        // Interactive Live Controls
+        // Interactive Live Controls & Waveform Editors
         liveControlsSection(for: comp)
-
-        // Sine & Pulse Waveform Editors
         if comp.kind == "sine-source" {
             sineEditor(for: comp)
         } else if comp.kind == "finite-pulse-source" {
@@ -439,138 +447,264 @@ private struct InspectTabContent: View {
             idealPulseEditor(for: comp)
         }
 
-        // Capacitor / Inductor Startup Value (uses {id, value} string)
-        if comp.kind == "capacitor" || comp.kind == "inductor" {
-            VStack(alignment: .leading, spacing: 6) {
-                sectionHeader(comp.kind == "capacitor" ? "Initial Charge Voltage" : "Initial Current")
-                HStack(spacing: 6) {
-                    TextField(comp.kind == "capacitor" ? "default or e.g. 3 V" : "default or e.g. 10 mA", text: $initialValText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        .onSubmit { applyStartupCondition(comp) }
-                    Button("Apply") { applyStartupCondition(comp) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-            }
-        }
-
-        // Real SMD / Physical Part Assignment Card + Package Pinout & Live Safety Ratings
+        // 4. Progressive Disclosure: Real Physical Part + Pinout & Safety
         if PhysicalFootprintLibrary.isPhysicalPart(kind: comp.kind) {
-            realPartAssignmentCard(comp)
-
-            ComponentPinoutAndSafetyCard(
+            let assigned = store.assignedRealPart(for: comp.id, binStore: binStore)
+            let safetyReport = ComponentSafetyAdvisor.evaluate(
                 component: comp,
                 snapshot: store.snapshot,
                 netInfo: store.pcbAnalysis.netInfo,
-                realPart: store.assignedRealPart(for: comp.id, binStore: binStore),
-                palette: palette
+                realPart: assigned
             )
-        }
+            let safetyTone: Color = {
+                switch safetyReport.worstSeverity {
+                case "overload": return palette.danger
+                case "caution":  return palette.warning
+                default:         return palette.positive
+                }
+            }()
+            let safetyBadge: String = {
+                switch safetyReport.worstSeverity {
+                case "overload": return "OVERLOAD"
+                case "caution":  return "WARM"
+                default:         return "SAFE"
+                }
+            }()
 
-        if let configCmd = modelConfigCommand(for: comp.kind) {
-            VStack(alignment: .leading, spacing: 6) {
-                sectionHeader("Device Model")
-                Button {
-                    store.activeModal = .commandPalette(initialCommandID: configCmd)
-                } label: {
-                    HStack {
-                        Label("Configure \(comp.name) Parameters…", systemImage: "slider.horizontal.3")
-                            .font(.system(size: 12, weight: .medium))
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
+            Divider().opacity(0.6)
+
+            DisclosureGroup(isExpanded: $showRealPartSection) {
+                realPartDisclosureContent(comp, assigned: assigned)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Real SMD Part")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if let rp = assigned {
+                        let qty = binStore.quantityInBin(partID: rp.id)
+                        Text("\(rp.mpn)")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(palette.accent)
+                            .lineLimit(1)
+                        Text(qty > 0 ? "Bin \(qty)" : "Order")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background((qty > 0 ? palette.positive : palette.warning).opacity(0.16), in: Capsule())
+                            .foregroundStyle(qty > 0 ? palette.positive : palette.warning)
+                    } else {
+                        Text("Generic")
+                            .font(.system(size: 10.5))
                             .foregroundStyle(.tertiary)
                     }
-                    .padding(9)
-                    .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
                 }
-                .buttonStyle(.plain)
+            }
+
+            Divider().opacity(0.6)
+
+            DisclosureGroup(isExpanded: $showSafetySection) {
+                ComponentPinoutAndSafetyCard(
+                    component: comp,
+                    snapshot: store.snapshot,
+                    netInfo: store.pcbAnalysis.netInfo,
+                    realPart: assigned,
+                    palette: palette
+                )
+                .padding(.top, 6)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Pinout & Safety")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(safetyBadge)
+                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(safetyTone.opacity(0.16), in: Capsule())
+                        .foregroundStyle(safetyTone)
+                }
             }
         }
 
-        // Plot a Measurement section
+        // 5. Progressive Disclosure: Plot a Measurement
         let probes = (store.snapshot?.scope?.available ?? []).filter { $0.id.contains(comp.id) }
         if !probes.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                sectionHeader("Plot a Measurement")
-                ForEach(probes.prefix(8)) { probe in
-                    let isSelected = store.activeScope?.selected?.contains(probe.id) == true
-                    HStack(spacing: 6) {
+            let activeCount = probes.filter { store.activeScope?.selected?.contains($0.id) == true }.count
+            Divider().opacity(0.6)
+            DisclosureGroup(isExpanded: $showMeasurementsSection) {
+                VStack(spacing: 5) {
+                    ForEach(probes.prefix(8)) { probe in
+                        let isSelected = store.activeScope?.selected?.contains(probe.id) == true
+                        HStack(spacing: 6) {
+                            Button {
+                                store.toggleProbe(probe.id)
+                            } label: {
+                                HStack {
+                                    Text(probe.label)
+                                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "plus.circle")
+                                        .foregroundStyle(isSelected ? palette.accent : .secondary)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(isSelected ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Task {
+                                    await store.runCommand("measurement.pin.add", params: [
+                                        "id": .string(probe.id),
+                                        "position": .object([
+                                            "x": .number((comp.position.x + 70).rounded()),
+                                            "y": .number((comp.position.y - 30).rounded())
+                                        ])
+                                    ], toastMessage: "Pinned \(probe.label)")
+                                }
+                            } label: {
+                                Image(systemName: "pin")
+                                    .font(.system(size: 10.5))
+                                    .frame(width: 24, height: 26)
+                                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Pin reading directly onto schematic")
+                        }
+                    }
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack {
+                    Text("Plot on Scope")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(activeCount > 0 ? "\(activeCount) plotted" : "\(probes.count) available")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(activeCount > 0 ? AnyShapeStyle(palette.accent) : AnyShapeStyle(.tertiary))
+                }
+            }
+        }
+
+        // 6. Progressive Disclosure: Advanced, What-If Compare & Startup Conditions
+        let hasCompare = comp.unit != nil && !(comp.unit?.isEmpty ?? true) && comp.block == nil
+        let hasStartup = comp.kind == "capacitor" || comp.kind == "inductor"
+        let configCmd = modelConfigCommand(for: comp.kind)
+        let hasModelInfo = !(comp.model ?? "").isEmpty
+
+        if hasCompare || hasStartup || configCmd != nil || !readings.isEmpty || hasModelInfo {
+            Divider().opacity(0.6)
+            DisclosureGroup(isExpanded: $showAdvancedSection) {
+                VStack(alignment: .leading, spacing: 9) {
+                    if hasCompare {
                         Button {
-                            store.toggleProbe(probe.id)
+                            store.activeModal = .compareChange(partID: comp.id)
                         } label: {
                             HStack {
-                                Text(probe.label)
-                                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                                    .lineLimit(1)
+                                Label("Compare Value Change (What-If)…", systemImage: "chart.line.uptrend.xyaxis")
+                                    .font(.system(size: 11.5, weight: .medium))
                                 Spacer()
-                                Image(systemName: isSelected ? "checkmark.circle.fill" : "plus.circle")
-                                    .foregroundStyle(isSelected ? palette.accent : .secondary)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
                             }
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 7)
-                            .background(isSelected ? palette.accentSoft : palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(isSelected ? palette.accent.opacity(0.5) : palette.borderSubtle, lineWidth: 1))
+                            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                         }
                         .buttonStyle(.plain)
+                    }
 
+                    if let configCmd {
                         Button {
-                            Task {
-                                await store.runCommand("measurement.pin.add", params: [
-                                    "id": .string(probe.id),
-                                    "position": .object([
-                                        "x": .number((comp.position.x + 70).rounded()),
-                                        "y": .number((comp.position.y - 30).rounded())
-                                    ])
-                                ], toastMessage: "Pinned \(probe.label)")
-                            }
+                            store.activeModal = .commandPalette(initialCommandID: configCmd)
                         } label: {
-                            Image(systemName: "pin")
-                                .font(.system(size: 11))
-                                .frame(width: 26, height: 28)
-                                .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
-                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
+                            HStack {
+                                Label("Configure \(comp.name) Model…", systemImage: "slider.horizontal.3")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                         }
                         .buttonStyle(.plain)
-                        .help("Pin reading directly onto schematic")
                     }
-                }
-            }
-        }
 
-        // All accepted component readings
-        if !readings.isEmpty {
-            DisclosureGroup("All Accepted Readings (\(readings.count))") {
-                VStack(spacing: 4) {
-                    ForEach(readings) { item in
-                        HStack {
-                            Text(item.probe.label)
-                                .font(.system(size: 11))
+                    if hasStartup {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(comp.kind == "capacitor" ? "Initial Charge Voltage" : "Initial Current")
+                                .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer()
-                            Text(item.display ?? EngineeringFormat.value(item.value, unit: item.probe.unit))
-                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            HStack(spacing: 6) {
+                                TextField(comp.kind == "capacitor" ? "default or 3 V" : "default or 10 mA", text: $initialValText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .onSubmit { applyStartupCondition(comp) }
+                                Button("Apply") { applyStartupCondition(comp) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
                         }
-                        .padding(.vertical, 2)
+                    }
+
+                    if !readings.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("ALL READINGS (\(readings.count))")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.tertiary)
+                            ForEach(readings) { item in
+                                HStack {
+                                    Text(item.probe.label)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(item.display ?? EngineeringFormat.value(item.value, unit: item.probe.unit))
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                }
+                            }
+                        }
+                    }
+
+                    if let model = comp.model, !model.isEmpty {
+                        Text("Model: \(model)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
                     }
                 }
-                .padding(.top, 4)
+                .padding(.top, 6)
+            } label: {
+                HStack {
+                    Text("Advanced & What-If")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(hasCompare ? "Compare · Model" : "Model · Readings")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
             }
-            .font(.system(size: 12, weight: .medium))
         }
+    }
 
-        // Model info
-        if let model = comp.model, !model.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                sectionHeader("Model Identity")
-                Text(model)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
+    private func inspectorIconAction(_ icon: String, help: String, tint: Color? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(tint ?? .secondary)
+                .frame(width: 24, height: 24)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
         }
+        .buttonStyle(.plain)
+        .help(help)
     }
 
     @ViewBuilder
@@ -815,8 +949,8 @@ private struct InspectTabContent: View {
     }
 
     private var circuitOverviewInspector: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Circuit summary card
+        VStack(alignment: .leading, spacing: 12) {
+            // Compact Circuit Summary Strip
             VStack(alignment: .leading, spacing: 8) {
                 sectionHeader("Circuit Overview")
                 HStack(spacing: 8) {
@@ -832,45 +966,50 @@ private struct InspectTabContent: View {
                     )
                 }
                 if let analysis = store.snapshot?.analysis {
-                    HStack {
+                    HStack(spacing: 6) {
                         Image(systemName: "cpu")
+                            .font(.system(size: 11))
                             .foregroundStyle(palette.accent)
                         Text(analysis)
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
                         Spacer()
                     }
-                    .padding(8)
-                    .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 }
 
-                // Interactive Stage-by-Stage Explainer & Guided What-If Labs launch card
+                // Subtle hairline row to open Stage-by-Stage Explainer & What-If Labs
                 Button {
                     store.showCircuitExplainer = true
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkles")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(palette.accent)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("Explain This Circuit & What-If Labs")
+                            Text("Explain Circuit & What-If Labs")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(.primary)
-                            Text("Step through stages & run 1-click before/after experiments")
+                            Text("Guided stages & 1-click experiments")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.tertiary)
                     }
-                    .padding(9)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(palette.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.accent.opacity(0.35), lineWidth: 1))
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 }
                 .buttonStyle(.plain)
             }
+
+            Divider().opacity(0.6)
 
             // Diagnostics / Circuit Checks
             let checks = store.snapshot?.diagnosticPresentation?.items ?? []
