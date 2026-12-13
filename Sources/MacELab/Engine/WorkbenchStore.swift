@@ -48,6 +48,7 @@ enum ActiveSheetModal: Identifiable, Equatable {
     case smartBOM
     case labReport
     case partsBin(assigningToComponentID: String? = nil)
+    case shopDrawing
 
     var id: String {
         switch self {
@@ -67,6 +68,7 @@ enum ActiveSheetModal: Identifiable, Equatable {
         case .smartBOM: return "smartbom"
         case .labReport: return "labreport"
         case .partsBin(let cid): return "partsbin-\(cid ?? "all")"
+        case .shopDrawing: return "shopdrawing"
         }
     }
 }

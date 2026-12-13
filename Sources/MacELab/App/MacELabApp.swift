@@ -381,6 +381,8 @@ private struct MacELabCommands: Commands {
                 store?.stitchPCBVias()
             }
             Divider()
+            Button("Shop Drawing Studio…") { store?.activeModal = .shopDrawing }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
             Button("Smart Bill of Materials…") { store?.activeModal = .smartBOM }
                 .keyboardShortcut("b", modifiers: [.command, .option])
             Divider()

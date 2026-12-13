@@ -465,6 +465,12 @@ struct MainWorkbenchView: View {
                 Divider()
                 Menu("Share & Export") {
                     Button {
+                        store.activeModal = .shopDrawing
+                    } label: {
+                        Label("Shop Drawing Studio (PDF / SVG / DXF)…", systemImage: "doc.text.magnifyingglass")
+                    }
+                    Divider()
+                    Button {
                         store.shareArtifact(kind: "png", defaultFilename: "\(store.documentTitle).png")
                     } label: {
                         Label("Schematic PNG…", systemImage: "photo")
@@ -685,6 +691,15 @@ struct MainWorkbenchView: View {
             ) {
                 showToolsPopover = false
                 store.activeModal = .partsBin()
+            }
+            toolsPopoverRow(
+                title: "Shop Drawing Studio",
+                subtitle: "Dimensioned Fab, Assembly/BOM & Schematic (PDF/SVG/DXF)",
+                icon: "doc.text.magnifyingglass",
+                badge: nil
+            ) {
+                showToolsPopover = false
+                store.activeModal = .shopDrawing
             }
             toolsPopoverRow(
                 title: "Smart BOM & JLCPCB Export",
@@ -954,6 +969,8 @@ struct MainWorkbenchView: View {
             LabReportSheet(store: store)
         case .partsBin(let cid):
             PartsBinManagerSheet(store: store, assigningToComponentID: cid)
+        case .shopDrawing:
+            PCBShopDrawingSheet(store: store)
         }
     }
 }

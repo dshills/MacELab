@@ -1,0 +1,1955 @@
+import Foundation
+import CoreGraphics
+import CoreText
+import AppKit
+
+// MARK: - Shop Drawing Configuration Models
+
+enum PCBDrawingPaper: String, CaseIterable, Identifiable, Codable, Sendable {
+    case a3 = "A3"
+    case a4 = "A4"
+    case letter = "Letter"
+    case tabloid = "Tabloid"
+
+    var id: String { rawValue }
+
+    /// Landscape physical page size in millimeters.
+    var sizeMM: CGSize {
+        switch self {
+        case .a3:      return CGSize(width: 420.0, height: 297.0)
+        case .a4:      return CGSize(width: 297.0, height: 210.0)
+        case .letter:  return CGSize(width: 279.4, height: 215.9)
+        case .tabloid: return CGSize(width: 431.8, height: 279.4)
+        }
+    }
+
+    var sizePoints: CGSize {
+        let k = PCBDrawingVectorPage.pointsPerMillimeter
+        return CGSize(width: sizeMM.width * k, height: sizeMM.height * k)
+    }
+
+    var displayLabel: String {
+        switch self {
+        case .a3:      return "A3 landscape (420 × 297 mm)"
+        case .a4:      return "A4 landscape (297 × 210 mm)"
+        case .letter:  return "Letter landscape (11 × 8.5 in)"
+        case .tabloid: return "Tabloid landscape (17 × 11 in)"
+        }
+    }
+}
+
+enum PCBDrawingScale: String, CaseIterable, Identifiable, Codable, Sendable {
+    case automatic = "Automatic"
+    case twoToOne = "2:1"
+    case oneToOne = "1:1"
+    case oneToTwo = "1:2"
+
+    var id: String { rawValue }
+
+    var fixedRatio: Double? {
+        switch self {
+        case .automatic: return nil
+        case .twoToOne:  return 2.0
+        case .oneToOne:  return 1.0
+        case .oneToTwo:  return 0.5
+        }
+    }
+}
+
+enum PCBDrawingSheetKind: String, CaseIterable, Identifiable, Codable, Sendable {
+    case fabrication = "Fabrication"
+    case assembly = "Assembly"
+    case schematic = "Schematic"
+
+    var id: String { rawValue }
+
+    var sheetNumber: Int {
+        switch self {
+        case .fabrication: return 1
+        case .assembly:    return 2
+        case .schematic:   return 3
+        }
+    }
+
+    var eyebrowTitle: String {
+        switch self {
+        case .fabrication: return "PCB FABRICATION DRAWING"
+        case .assembly:    return "PCB ASSEMBLY & BOM DRAWING"
+        case .schematic:   return "ENGINEERING SCHEMATIC BLUEPRINT"
+        }
+    }
+}
+
+struct PCBDrawingTitleBlock: Codable, Equatable, Sendable {
+    var partNumber: String = "PCB-001"
+    var revision: String = "A"
+    var designer: String = "MacELab Studio"
+    var surfaceFinish: String = "ENIG (Immersion Gold)"
+    var ipcClass: String = "IPC-6012 Class 2"
+    var customNotes: String = ""
+}
+
+struct PCBDrawingOptions: Codable, Equatable, Sendable {
+    var paper: PCBDrawingPaper = .a3
+    var scale: PCBDrawingScale = .automatic
+    var activeSheet: PCBDrawingSheetKind = .fabrication
+    var showCenterMarks: Bool = true
+    var showMountingDimensions: Bool = true
+    var showCopperGhost: Bool = true
+    var showPin1Markers: Bool = true
+    var showRefDes: Bool = true
+    var showTopMarkings: Bool = false
+    var showDetailView: Bool = false
+    var detailMagnification: Int = 2
+    var detailCenterXFrac: Double = 0.50
+    var detailCenterYFrac: Double = 0.50
+    var titleBlock: PCBDrawingTitleBlock = PCBDrawingTitleBlock()
+}
+
+// MARK: - Drill & BOM Derived Summaries
+
+enum PCBDrillSymbolKind: Int, CaseIterable, Sendable {
+    case plus = 0
+    case cross = 1
+    case circle = 2
+    case triangle = 3
+    case diamond = 4
+    case square = 5
+    case star = 6
+
+    var glyphLabel: String {
+        switch self {
+        case .plus:     return "+"
+        case .cross:    return "×"
+        case .circle:   return "○"
+        case .triangle: return "△"
+        case .diamond:  return "◇"
+        case .square:   return "□"
+        case .star:     return "✳"
+        }
+    }
+}
+
+struct PCBDrillTableEntry: Identifiable, Equatable, Sendable {
+    let id: String
+    let symbol: PCBDrillSymbolKind
+    let diameterMM: Double
+    let plated: Bool
+    let count: Int
+    let toleranceMM: Double
+    let role: String
+    let locationsMM: [PCBPointMM]
+}
+
+struct PCBAssemblyBOMRow: Identifiable, Equatable, Sendable {
+    let id: String
+    let itemNumber: Int
+    let quantity: Int
+    let designators: [String]
+    let partName: String
+    let valueText: String
+    let packageName: String
+    let lcscCode: String
+    let isSMD: Bool
+}
+
+// MARK: - Unified Typed Vector Page (Shared Source for PDF, SVG & DXF)
+
+struct PCBDrawingVectorPage: Sendable {
+    static let pointsPerMillimeter: CGFloat = 72.0 / 25.4
+
+    enum Layer: String, CaseIterable, Sendable {
+        case sheet = "SHEET"
+        case outline = "OUTLINE"
+        case copper = "COPPER"
+        case drill = "DRILL"
+        case silkscreen = "SILKSCREEN"
+        case center = "CENTER"
+        case dimensions = "DIMENSIONS"
+        case detail = "DETAIL"
+        case notes = "NOTES"
+    }
+
+    struct StrokeStyleSpec: Sendable {
+        let r: CGFloat
+        let g: CGFloat
+        let b: CGFloat
+        let a: CGFloat
+        let width: CGFloat
+        let dash: [CGFloat]
+    }
+
+    struct FillColorSpec: Sendable {
+        let r: CGFloat
+        let g: CGFloat
+        let b: CGFloat
+        let a: CGFloat
+    }
+
+    struct TextItem: Sendable {
+        let value: String
+        let origin: CGPoint
+        let rotationRad: CGFloat
+        let fontName: String
+        let fontSize: CGFloat
+        let alignment: NSTextAlignment
+        let color: FillColorSpec
+    }
+
+    enum Primitive: Sendable {
+        case stroke([CGPoint], closed: Bool, style: StrokeStyleSpec)
+        case circleStroke(center: CGPoint, radius: CGFloat, style: StrokeStyleSpec)
+        case circleFill(center: CGPoint, radius: CGFloat, color: FillColorSpec)
+        case rectFill(CGRect, color: FillColorSpec)
+        case polyFill([CGPoint], color: FillColorSpec)
+        case text(TextItem)
+    }
+
+    struct Item: Sendable {
+        let layer: Layer
+        let primitive: Primitive
+    }
+
+    let sheetKind: PCBDrawingSheetKind
+    let bounds: CGRect
+    let computedScaleRatio: Double
+    let items: [Item]
+}
+
+struct PCBShopDrawingResult: Sendable {
+    let pdfData: Data
+    let vectorPages: [PCBDrawingVectorPage]
+    let drillTable: [PCBDrillTableEntry]
+    let bomRows: [PCBAssemblyBOMRow]
+    let scaleLabel: String
+    let warnings: [String]
+}
+
+// MARK: - Dual-Output Vector Canvas (Simultaneous CoreGraphics PDF + Vector Capture)
+
+private final class PCBDrawingCanvas {
+    private let ctx: CGContext
+    private let capture: Bool
+    private var currentLayer: PCBDrawingVectorPage.Layer = .sheet
+    private(set) var items: [PCBDrawingVectorPage.Item] = []
+
+    init(ctx: CGContext, capture: Bool) {
+        self.ctx = ctx
+        self.capture = capture
+    }
+
+    func withLayer(_ layer: PCBDrawingVectorPage.Layer, _ body: () -> Void) {
+        let prev = currentLayer
+        currentLayer = layer
+        body()
+        currentLayer = prev
+    }
+
+    func fillRect(_ rect: CGRect, color: PCBDrawingVectorPage.FillColorSpec) {
+        ctx.saveGState()
+        ctx.setFillColor(red: color.r, green: color.g, blue: color.b, alpha: color.a)
+        ctx.fill(rect)
+        ctx.restoreGState()
+        if capture {
+            items.append(.init(layer: currentLayer, primitive: .rectFill(rect, color: color)))
+        }
+    }
+
+    func strokeRect(_ rect: CGRect, style: PCBDrawingVectorPage.StrokeStyleSpec) {
+        let pts = [
+            CGPoint(x: rect.minX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.maxY),
+            CGPoint(x: rect.minX, y: rect.maxY)
+        ]
+        strokePolyline(pts, closed: true, style: style)
+    }
+
+    func strokeRoundedRect(_ rect: CGRect, cornerRadius: CGFloat, style: PCBDrawingVectorPage.StrokeStyleSpec) {
+        let r = max(0, min(cornerRadius, min(rect.width, rect.height) * 0.5))
+        guard r > 0.5 else {
+            strokeRect(rect, style: style)
+            return
+        }
+        var pts: [CGPoint] = []
+        let segs = 6
+        let corners: [(cx: CGFloat, cy: CGFloat, start: CGFloat, end: CGFloat)] = [
+            (rect.maxX - r, rect.minY + r, -.pi / 2, 0),
+            (rect.maxX - r, rect.maxY - r, 0, .pi / 2),
+            (rect.minX + r, rect.maxY - r, .pi / 2, .pi),
+            (rect.minX + r, rect.minY + r, .pi, 1.5 * .pi)
+        ]
+        for c in corners {
+            for i in 0...segs {
+                let a = c.start + (c.end - c.start) * CGFloat(i) / CGFloat(segs)
+                pts.append(CGPoint(x: c.cx + r * cos(a), y: c.cy + r * sin(a)))
+            }
+        }
+        strokePolyline(pts, closed: true, style: style)
+    }
+
+    func strokeLine(_ a: CGPoint, _ b: CGPoint, style: PCBDrawingVectorPage.StrokeStyleSpec) {
+        strokePolyline([a, b], closed: false, style: style)
+    }
+
+    func strokePolyline(_ pts: [CGPoint], closed: Bool, style: PCBDrawingVectorPage.StrokeStyleSpec) {
+        guard pts.count >= 2 else { return }
+        ctx.saveGState()
+        ctx.setStrokeColor(red: style.r, green: style.g, blue: style.b, alpha: style.a)
+        ctx.setLineWidth(style.width)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        if !style.dash.isEmpty {
+            ctx.setLineDash(phase: 0, lengths: style.dash)
+        }
+        ctx.beginPath()
+        ctx.move(to: pts[0])
+        for p in pts.dropFirst() { ctx.addLine(to: p) }
+        if closed { ctx.closePath() }
+        ctx.strokePath()
+        ctx.restoreGState()
+        if capture {
+            items.append(.init(layer: currentLayer, primitive: .stroke(pts, closed: closed, style: style)))
+        }
+    }
+
+    func fillPolygon(_ pts: [CGPoint], color: PCBDrawingVectorPage.FillColorSpec) {
+        guard pts.count >= 3 else { return }
+        ctx.saveGState()
+        ctx.setFillColor(red: color.r, green: color.g, blue: color.b, alpha: color.a)
+        ctx.beginPath()
+        ctx.move(to: pts[0])
+        for p in pts.dropFirst() { ctx.addLine(to: p) }
+        ctx.closePath()
+        ctx.fillPath()
+        ctx.restoreGState()
+        if capture {
+            items.append(.init(layer: currentLayer, primitive: .polyFill(pts, color: color)))
+        }
+    }
+
+    func strokeCircle(center: CGPoint, radius: CGFloat, style: PCBDrawingVectorPage.StrokeStyleSpec) {
+        guard radius > 0.05 else { return }
+        ctx.saveGState()
+        ctx.setStrokeColor(red: style.r, green: style.g, blue: style.b, alpha: style.a)
+        ctx.setLineWidth(style.width)
+        if !style.dash.isEmpty {
+            ctx.setLineDash(phase: 0, lengths: style.dash)
+        }
+        ctx.strokeEllipse(in: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+        ctx.restoreGState()
+        if capture {
+            items.append(.init(layer: currentLayer, primitive: .circleStroke(center: center, radius: radius, style: style)))
+        }
+    }
+
+    func fillCircle(center: CGPoint, radius: CGFloat, color: PCBDrawingVectorPage.FillColorSpec) {
+        guard radius > 0.05 else { return }
+        ctx.saveGState()
+        ctx.setFillColor(red: color.r, green: color.g, blue: color.b, alpha: color.a)
+        ctx.fillEllipse(in: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+        ctx.restoreGState()
+        if capture {
+            items.append(.init(layer: currentLayer, primitive: .circleFill(center: center, radius: radius, color: color)))
+        }
+    }
+
+    func drawText(
+        _ value: String,
+        at origin: CGPoint,
+        size: CGFloat,
+        bold: Bool = false,
+        mono: Bool = false,
+        alignment: NSTextAlignment = .left,
+        rotationRad: CGFloat = 0,
+        color: PCBDrawingVectorPage.FillColorSpec
+    ) {
+        guard !value.isEmpty else { return }
+        let fontName: String = {
+            if mono { return bold ? "Menlo-Bold" : "Menlo-Regular" }
+            return bold ? "HelveticaNeue-Bold" : "HelveticaNeue"
+        }()
+        let font = CTFontCreateWithName(fontName as CFString, size, nil)
+        let cgColor = CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: [color.r, color.g, color.b, color.a])!
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): cgColor
+        ]
+        let attrStr = NSAttributedString(string: value, attributes: attrs)
+        let line = CTLineCreateWithAttributedString(attrStr)
+        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+
+        let dx: CGFloat = {
+            switch alignment {
+            case .center: return -width * 0.5
+            case .right:  return -width
+            default:      return 0
+            }
+        }()
+
+        ctx.saveGState()
+        ctx.translateBy(x: origin.x, y: origin.y)
+        if abs(rotationRad) > 0.0001 {
+            ctx.rotate(by: rotationRad)
+        }
+        ctx.textMatrix = .identity
+        ctx.textPosition = CGPoint(x: dx, y: 0)
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
+
+        if capture {
+            items.append(.init(
+                layer: currentLayer,
+                primitive: .text(.init(
+                    value: value,
+                    origin: origin,
+                    rotationRad: rotationRad,
+                    fontName: fontName,
+                    fontSize: size,
+                    alignment: alignment,
+                    color: color
+                ))
+            ))
+        }
+    }
+
+    func drawArrowhead(tip: CGPoint, dirX: CGFloat, dirY: CGFloat, length: CGFloat = 6.2, halfWidth: CGFloat = 1.9, color: PCBDrawingVectorPage.FillColorSpec) {
+        let bx = tip.x - dirX * length
+        let by = tip.y - dirY * length
+        let nx = -dirY * halfWidth
+        let ny = dirX * halfWidth
+        fillPolygon([tip, CGPoint(x: bx + nx, y: by + ny), CGPoint(x: bx - nx, y: by - ny)], color: color)
+    }
+
+    /// Horizontal engineering dimension with extension lines, arrowed span, and centered numeric readout.
+    func drawHorizontalDimension(
+        x1: CGFloat, x2: CGFloat,
+        featureY: CGFloat, dimY: CGFloat,
+        label: String,
+        lineStyle: PCBDrawingVectorPage.StrokeStyleSpec,
+        textColor: PCBDrawingVectorPage.FillColorSpec
+    ) {
+        let lo = min(x1, x2), hi = max(x1, x2)
+        let extSign: CGFloat = dimY >= featureY ? 1 : -1
+        let gap: CGFloat = 3.0 * extSign
+        let overshoot: CGFloat = 4.0 * extSign
+
+        strokeLine(CGPoint(x: lo, y: featureY + gap), CGPoint(x: lo, y: dimY + overshoot), style: lineStyle)
+        strokeLine(CGPoint(x: hi, y: featureY + gap), CGPoint(x: hi, y: dimY + overshoot), style: lineStyle)
+        strokeLine(CGPoint(x: lo, y: dimY), CGPoint(x: hi, y: dimY), style: lineStyle)
+
+        let arrowColor = PCBDrawingVectorPage.FillColorSpec(r: lineStyle.r, g: lineStyle.g, b: lineStyle.b, a: lineStyle.a)
+        drawArrowhead(tip: CGPoint(x: lo, y: dimY), dirX: -1, dirY: 0, color: arrowColor)
+        drawArrowhead(tip: CGPoint(x: hi, y: dimY), dirX: 1, dirY: 0, color: arrowColor)
+
+        let midX = (lo + hi) * 0.5
+        let labelW = CGFloat(label.count) * 4.6 + 8
+        fillRect(CGRect(x: midX - labelW * 0.5, y: dimY - 4.5, width: labelW, height: 10), color: .init(r: 1, g: 1, b: 1, a: 1))
+        drawText(label, at: CGPoint(x: midX, y: dimY - 3.0), size: 7.5, bold: false, mono: false, alignment: .center, color: textColor)
+    }
+
+    /// Vertical engineering dimension with extension lines, arrowed span, and rotated centered numeric readout.
+    func drawVerticalDimension(
+        y1: CGFloat, y2: CGFloat,
+        featureX: CGFloat, dimX: CGFloat,
+        label: String,
+        lineStyle: PCBDrawingVectorPage.StrokeStyleSpec,
+        textColor: PCBDrawingVectorPage.FillColorSpec
+    ) {
+        let lo = min(y1, y2), hi = max(y1, y2)
+        let extSign: CGFloat = dimX >= featureX ? 1 : -1
+        let gap: CGFloat = 3.0 * extSign
+        let overshoot: CGFloat = 4.0 * extSign
+
+        strokeLine(CGPoint(x: featureX + gap, y: lo), CGPoint(x: dimX + overshoot, y: lo), style: lineStyle)
+        strokeLine(CGPoint(x: featureX + gap, y: hi), CGPoint(x: dimX + overshoot, y: hi), style: lineStyle)
+        strokeLine(CGPoint(x: dimX, y: lo), CGPoint(x: dimX, y: hi), style: lineStyle)
+
+        let arrowColor = PCBDrawingVectorPage.FillColorSpec(r: lineStyle.r, g: lineStyle.g, b: lineStyle.b, a: lineStyle.a)
+        drawArrowhead(tip: CGPoint(x: dimX, y: lo), dirX: 0, dirY: -1, color: arrowColor)
+        drawArrowhead(tip: CGPoint(x: dimX, y: hi), dirX: 0, dirY: 1, color: arrowColor)
+
+        let midY = (lo + hi) * 0.5
+        let labelW = CGFloat(label.count) * 4.6 + 8
+        fillRect(CGRect(x: dimX - 5.5, y: midY - labelW * 0.5, width: 11, height: labelW), color: .init(r: 1, g: 1, b: 1, a: 1))
+        drawText(label, at: CGPoint(x: dimX + 2.8, y: midY), size: 7.5, bold: false, mono: false, alignment: .center, rotationRad: .pi / 2, color: textColor)
+    }
+
+    /// Draws one of the unique engineering drill chart symbols at `center`.
+    func drawDrillSymbol(_ kind: PCBDrillSymbolKind, at center: CGPoint, radius r: CGFloat, style: PCBDrawingVectorPage.StrokeStyleSpec) {
+        switch kind {
+        case .plus:
+            strokeLine(CGPoint(x: center.x - r, y: center.y), CGPoint(x: center.x + r, y: center.y), style: style)
+            strokeLine(CGPoint(x: center.x, y: center.y - r), CGPoint(x: center.x, y: center.y + r), style: style)
+        case .cross:
+            let d = r * 0.78
+            strokeLine(CGPoint(x: center.x - d, y: center.y - d), CGPoint(x: center.x + d, y: center.y + d), style: style)
+            strokeLine(CGPoint(x: center.x - d, y: center.y + d), CGPoint(x: center.x + d, y: center.y - d), style: style)
+        case .circle:
+            strokeCircle(center: center, radius: r * 0.85, style: style)
+        case .triangle:
+            let pts = [
+                CGPoint(x: center.x, y: center.y + r),
+                CGPoint(x: center.x - r * 0.88, y: center.y - r * 0.65),
+                CGPoint(x: center.x + r * 0.88, y: center.y - r * 0.65)
+            ]
+            strokePolyline(pts, closed: true, style: style)
+        case .diamond:
+            let pts = [
+                CGPoint(x: center.x, y: center.y + r),
+                CGPoint(x: center.x + r, y: center.y),
+                CGPoint(x: center.x, y: center.y - r),
+                CGPoint(x: center.x - r, y: center.y)
+            ]
+            strokePolyline(pts, closed: true, style: style)
+        case .square:
+            strokeRect(CGRect(x: center.x - r * 0.78, y: center.y - r * 0.78, width: r * 1.56, height: r * 1.56), style: style)
+        case .star:
+            drawDrillSymbol(.plus, at: center, radius: r, style: style)
+            drawDrillSymbol(.cross, at: center, radius: r * 0.85, style: style)
+        }
+    }
+}
+
+// MARK: - Shop Drawing Blueprint Palette (MacCad Engineering Sheet Aesthetic)
+
+private enum BlueprintColors {
+    static let paperWhite  = PCBDrawingVectorPage.FillColorSpec(r: 1.00, g: 1.00, b: 1.00, a: 1.0)
+    static let inkPrimary  = PCBDrawingVectorPage.FillColorSpec(r: 0.09, g: 0.14, b: 0.21, a: 1.0) // #172436
+    static let inkMuted    = PCBDrawingVectorPage.FillColorSpec(r: 0.36, g: 0.43, b: 0.52, a: 1.0) // #5C6E85
+    static let blueprint   = PCBDrawingVectorPage.FillColorSpec(r: 0.11, g: 0.28, b: 0.47, a: 1.0) // #1C4778
+    static let accentBlue  = PCBDrawingVectorPage.FillColorSpec(r: 0.08, g: 0.39, b: 0.66, a: 1.0) // #1463A8
+    static let tintFill    = PCBDrawingVectorPage.FillColorSpec(r: 0.95, g: 0.97, b: 0.99, a: 1.0) // #F2F7FC
+    static let padFill     = PCBDrawingVectorPage.FillColorSpec(r: 0.86, g: 0.90, b: 0.95, a: 1.0)
+    static let copperFront = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.76, g: 0.32, b: 0.30, a: 0.34, width: 0.7, dash: [])
+    static let copperBack  = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.22, g: 0.48, b: 0.78, a: 0.30, width: 0.7, dash: [])
+    static let copperInner = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.78, g: 0.56, b: 0.18, a: 0.28, width: 0.6, dash: [])
+
+    static let outlineHeavy = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.10, g: 0.22, b: 0.38, a: 1.0, width: 1.45, dash: [])
+    static let outlineMed   = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.13, g: 0.27, b: 0.44, a: 1.0, width: 0.90, dash: [])
+    static let hairline     = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.78, g: 0.83, b: 0.89, a: 1.0, width: 0.65, dash: [])
+    static let frameBorder  = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.64, g: 0.71, b: 0.79, a: 1.0, width: 0.85, dash: [])
+    static let dimLine      = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.25, g: 0.38, b: 0.54, a: 1.0, width: 0.65, dash: [])
+    static let centerMark   = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.15, g: 0.40, b: 0.66, a: 0.85, width: 0.55, dash: [4, 2, 1.2, 2])
+    static let detailRing   = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.08, g: 0.39, b: 0.66, a: 0.90, width: 0.85, dash: [4, 2.5])
+    static let drillSym     = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.10, g: 0.28, b: 0.52, a: 1.0, width: 0.70, dash: [])
+}
+
+// MARK: - PCB Shop Drawing Engine
+
+enum PCBShopDrawingEngine {
+
+    // MARK: - Drill Table & Assembly BOM Extraction
+
+    static func buildDrillTable(layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> [PCBDrillTableEntry] {
+        struct Key: Hashable {
+            let diaTenths: Int
+            let plated: Bool
+            let role: String
+        }
+        var buckets: [Key: (dia: Double, pts: [PCBPointMM])] = [:]
+
+        // 1. Mounting holes (Ø3.20 mm NPTH standard M3 clearance)
+        for pt in layout.mountingHoleCenters {
+            let k = Key(diaTenths: 320, plated: false, role: "M3 Mounting")
+            var cur = buckets[k] ?? (3.20, [])
+            cur.pts.append(pt)
+            buckets[k] = cur
+        }
+
+        // 2. Plated Vias
+        for via in layout.vias {
+            let d = (via.drillMM * 100).rounded() / 100
+            let role: String = {
+                switch via.purpose {
+                case .thermal:   return "Thermal Via"
+                case .gndStitch: return "GND Stitch Via"
+                case .fanout:    return "SMD Fanout Via"
+                case .signal:    return "Signal Via"
+                }
+            }()
+            let k = Key(diaTenths: Int((d * 100).rounded()), plated: true, role: role)
+            var cur = buckets[k] ?? (d, [])
+            cur.pts.append(PCBPointMM(x: via.xMM, y: via.yMM))
+            buckets[k] = cur
+        }
+
+        // 3. Through-hole component pad drills
+        let compsByID = Dictionary(uniqueKeysWithValues: (snapshot?.components ?? []).map { ($0.id, $0) })
+        for pl in layout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+            for pad in fp.pads where !pad.isSMD && pad.drillMM > 0.05 {
+                let d = (pad.drillMM * 100).rounded() / 100
+                let k = Key(diaTenths: Int((d * 100).rounded()), plated: true, role: "Component Lead")
+                var cur = buckets[k] ?? (d, [])
+                cur.pts.append(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl))
+                buckets[k] = cur
+            }
+        }
+
+        let sortedKeys = buckets.keys.sorted { a, b in
+            if a.plated != b.plated { return a.plated && !b.plated }
+            if a.diaTenths != b.diaTenths { return a.diaTenths < b.diaTenths }
+            return a.role < b.role
+        }
+
+        return sortedKeys.enumerated().map { idx, key in
+            let entry = buckets[key]!
+            let sym = PCBDrillSymbolKind(rawValue: idx % PCBDrillSymbolKind.allCases.count) ?? .plus
+            return PCBDrillTableEntry(
+                id: "\(key.plated ? "PTH" : "NPTH")-\(key.diaTenths)-\(key.role)",
+                symbol: sym,
+                diameterMM: entry.dia,
+                plated: key.plated,
+                count: entry.pts.count,
+                toleranceMM: key.plated ? 0.08 : 0.10,
+                role: key.role,
+                locationsMM: entry.pts
+            )
+        }
+    }
+
+    static func buildAssemblyBOM(
+        layout: PCBLayout,
+        snapshot: WorkbenchSnapshot?,
+        assignedRealParts: [String: RealPartSpec]
+    ) -> [PCBAssemblyBOMRow] {
+        let compsByID = Dictionary(uniqueKeysWithValues: (snapshot?.components ?? []).map { ($0.id, $0) })
+        struct GroupKey: Hashable {
+            let name: String
+            let value: String
+            let pkg: String
+            let lcsc: String
+            let isSMD: Bool
+        }
+        var grouped: [GroupKey: [String]] = [:]
+
+        for pl in layout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let rp = assignedRealParts[comp.id]
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+            let partName = rp?.mpn ?? comp.name
+            let valText: String = {
+                if let v = rp?.valueDisplay { return v }
+                if let val = comp.value, let u = comp.unit { return EngineeringFormat.value(val, unit: u) }
+                return comp.model ?? "—"
+            }()
+            let pkg = rp?.packageCode.rawValue ?? fp.name
+            let lcsc = rp?.lcscCode ?? "—"
+            let isSMD = (rp?.isSMD ?? (pl.footprintStyle == .smd))
+            let gk = GroupKey(name: partName, value: valText, pkg: pkg, lcsc: lcsc, isSMD: isSMD)
+            grouped[gk, default: []].append(comp.id)
+        }
+
+        let sorted = grouped.sorted { a, b in
+            if a.value.count != b.value.count { return a.value.count > b.value.count }
+            return (a.value.first ?? "") < (b.value.first ?? "")
+        }
+
+        return sorted.enumerated().map { idx, pair in
+            let refs = pair.value.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            return PCBAssemblyBOMRow(
+                id: "bom-\(idx + 1)",
+                itemNumber: idx + 1,
+                quantity: refs.count,
+                designators: refs,
+                partName: pair.key.name,
+                valueText: pair.key.value,
+                packageName: pair.key.pkg,
+                lcscCode: pair.key.lcsc,
+                isSMD: pair.key.isSMD
+            )
+        }
+    }
+
+    // MARK: - Render Drawing Set (Single Sheet or Full 3-Sheet PDF + Vector Pages)
+
+    static func render(
+        options: PCBDrawingOptions,
+        sheets: [PCBDrawingSheetKind]? = nil,
+        documentTitle: String,
+        layout: PCBLayout,
+        snapshot: WorkbenchSnapshot?,
+        scene: SceneModel? = nil,
+        physics: PCBPhysicsReport,
+        assignedRealParts: [String: RealPartSpec]
+    ) -> PCBShopDrawingResult {
+        let sheetsToRender = sheets ?? [options.activeSheet]
+        let pageSize = options.paper.sizePoints
+        var mediaBox = CGRect(origin: .zero, size: pageSize)
+
+        let drillTable = buildDrillTable(layout: layout, snapshot: snapshot)
+        let bomRows = buildAssemblyBOM(layout: layout, snapshot: snapshot, assignedRealParts: assignedRealParts)
+
+        let pdfData = NSMutableData()
+        guard let consumer = CGDataConsumer(data: pdfData as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            return PCBShopDrawingResult(
+                pdfData: Data(),
+                vectorPages: [],
+                drillTable: drillTable,
+                bomRows: bomRows,
+                scaleLabel: "1:1",
+                warnings: ["Unable to initialize PDF drawing context."]
+            )
+        }
+
+        var pages: [PCBDrawingVectorPage] = []
+        var warnings: [String] = []
+        var lastScaleLabel = "Automatic"
+
+        for (pageIndex, sheet) in sheetsToRender.enumerated() {
+            ctx.beginPDFPage(nil)
+            let canvas = PCBDrawingCanvas(ctx: ctx, capture: true)
+
+            let scaleRatio = drawSheet(
+                sheet,
+                sheetIndex: sheetsToRender.count > 1 ? (pageIndex + 1) : sheet.sheetNumber,
+                totalSheets: sheetsToRender.count > 1 ? sheetsToRender.count : PCBDrawingSheetKind.allCases.count,
+                in: mediaBox,
+                canvas: canvas,
+                options: options,
+                documentTitle: documentTitle,
+                layout: layout,
+                snapshot: snapshot,
+                scene: scene,
+                physics: physics,
+                drillTable: drillTable,
+                bomRows: bomRows,
+                assignedRealParts: assignedRealParts,
+                warnings: &warnings
+            )
+            lastScaleLabel = formatScaleLabel(scaleRatio)
+
+            ctx.endPDFPage()
+            pages.append(PCBDrawingVectorPage(
+                sheetKind: sheet,
+                bounds: mediaBox,
+                computedScaleRatio: scaleRatio,
+                items: canvas.items
+            ))
+        }
+
+        ctx.closePDF()
+        return PCBShopDrawingResult(
+            pdfData: pdfData as Data,
+            vectorPages: pages,
+            drillTable: drillTable,
+            bomRows: bomRows,
+            scaleLabel: lastScaleLabel,
+            warnings: warnings
+        )
+    }
+
+    static func formatScaleLabel(_ ratio: Double) -> String {
+        if abs(ratio - 1.0) < 0.02 { return "1:1" }
+        if ratio > 1.0 {
+            if abs(ratio - ratio.rounded()) < 0.05 { return "\(Int(ratio.rounded())):1" }
+            return String(format: "%.2f:1", ratio)
+        } else {
+            let inv = 1.0 / max(0.01, ratio)
+            if abs(inv - inv.rounded()) < 0.05 { return "1:\(Int(inv.rounded()))" }
+            return String(format: "1:%.2f", inv)
+        }
+    }
+
+    // MARK: - Sheet Frame & Layout Geometry
+
+    private static func drawSheet(
+        _ kind: PCBDrawingSheetKind,
+        sheetIndex: Int,
+        totalSheets: Int,
+        in page: CGRect,
+        canvas: PCBDrawingCanvas,
+        options: PCBDrawingOptions,
+        documentTitle: String,
+        layout: PCBLayout,
+        snapshot: WorkbenchSnapshot?,
+        scene: SceneModel?,
+        physics: PCBPhysicsReport,
+        drillTable: [PCBDrillTableEntry],
+        bomRows: [PCBAssemblyBOMRow],
+        assignedRealParts: [String: RealPartSpec],
+        warnings: inout [String]
+    ) -> Double {
+        let margin: CGFloat = 28
+        let content = page.insetBy(dx: margin, dy: margin)
+
+        // Pure crisp white sheet background
+        canvas.withLayer(.sheet) {
+            canvas.fillRect(page, color: BlueprintColors.paperWhite)
+
+            // Outer ANSI/ISO subtle drawing border & zone ticks (A-D, 1-6)
+            let borderRect = page.insetBy(dx: 16, dy: 16)
+            canvas.strokeRect(borderRect, style: BlueprintColors.frameBorder)
+            let cols = ["1", "2", "3", "4", "5", "6"]
+            for i in 0..<cols.count {
+                let x = borderRect.minX + borderRect.width * (CGFloat(i) + 0.5) / CGFloat(cols.count)
+                canvas.drawText(cols[i], at: CGPoint(x: x, y: borderRect.maxY + 4), size: 6.5, bold: true, alignment: .center, color: BlueprintColors.inkMuted)
+                canvas.drawText(cols[i], at: CGPoint(x: x, y: borderRect.minY - 10), size: 6.5, bold: true, alignment: .center, color: BlueprintColors.inkMuted)
+            }
+            let rows = ["D", "C", "B", "A"]
+            for i in 0..<rows.count {
+                let y = borderRect.minY + borderRect.height * (CGFloat(i) + 0.5) / CGFloat(rows.count)
+                canvas.drawText(rows[i], at: CGPoint(x: borderRect.minX - 9, y: y - 2.5), size: 6.5, bold: true, alignment: .center, color: BlueprintColors.inkMuted)
+                canvas.drawText(rows[i], at: CGPoint(x: borderRect.maxX + 9, y: y - 2.5), size: 6.5, bold: true, alignment: .center, color: BlueprintColors.inkMuted)
+            }
+        }
+
+        // Top Header Band (MacCad Shop Drawing typography!)
+        let headerH: CGFloat = 46
+        let headerBottomY = content.maxY - headerH
+        canvas.withLayer(.notes) {
+            canvas.drawText(
+                kind.eyebrowTitle,
+                at: CGPoint(x: content.minX, y: content.maxY - 10),
+                size: 8.5,
+                bold: true,
+                color: BlueprintColors.accentBlue
+            )
+            canvas.drawText(
+                documentTitle,
+                at: CGPoint(x: content.minX, y: content.maxY - 30),
+                size: 19,
+                bold: true,
+                color: BlueprintColors.inkPrimary
+            )
+
+            // Right header metadata
+            let revText = "REV \(options.titleBlock.revision.isEmpty ? "A" : options.titleBlock.revision) · \(layout.stackup.shortLabel.uppercased())"
+            canvas.drawText(
+                revText,
+                at: CGPoint(x: content.maxX, y: content.maxY - 11),
+                size: 8.5,
+                bold: true,
+                alignment: .right,
+                color: BlueprintColors.inkMuted
+            )
+            canvas.drawText(
+                "\(options.paper.rawValue) landscape · Sheet \(sheetIndex) of \(totalSheets)",
+                at: CGPoint(x: content.maxX, y: content.maxY - 24),
+                size: 8.5,
+                alignment: .right,
+                color: BlueprintColors.inkMuted
+            )
+            canvas.strokeLine(
+                CGPoint(x: content.minX, y: headerBottomY),
+                CGPoint(x: content.maxX, y: headerBottomY),
+                style: BlueprintColors.hairline
+            )
+        }
+
+        // Main Workspace Area & Footer Band
+        let footerH: CGFloat = 22
+        let bodyRect = CGRect(
+            x: content.minX,
+            y: content.minY + footerH + 6,
+            width: content.width,
+            height: max(120, headerBottomY - (content.minY + footerH + 6) - 12)
+        )
+
+        let rightColW = min(295, max(225, bodyRect.width * 0.295))
+        let colGap: CGFloat = 14
+        let leftRect = CGRect(x: bodyRect.minX, y: bodyRect.minY, width: bodyRect.width - rightColW - colGap, height: bodyRect.height)
+        let rightRect = CGRect(x: leftRect.maxX + colGap, y: bodyRect.minY, width: rightColW, height: bodyRect.height)
+
+        let scaleRatio: Double
+        switch kind {
+        case .fabrication:
+            scaleRatio = drawFabricationSheet(
+                leftRect: leftRect,
+                rightRect: rightRect,
+                canvas: canvas,
+                options: options,
+                layout: layout,
+                physics: physics,
+                drillTable: drillTable,
+                warnings: &warnings
+            )
+        case .assembly:
+            scaleRatio = drawAssemblySheet(
+                leftRect: leftRect,
+                rightRect: rightRect,
+                canvas: canvas,
+                options: options,
+                layout: layout,
+                snapshot: snapshot,
+                bomRows: bomRows,
+                assignedRealParts: assignedRealParts,
+                warnings: &warnings
+            )
+        case .schematic:
+            scaleRatio = drawSchematicSheet(
+                leftRect: leftRect,
+                rightRect: rightRect,
+                canvas: canvas,
+                options: options,
+                layout: layout,
+                snapshot: snapshot,
+                scene: scene
+            )
+        }
+
+        // Bottom Footer Line (MacCad style)
+        canvas.withLayer(.notes) {
+            let fy = content.minY + footerH
+            canvas.strokeLine(CGPoint(x: content.minX, y: fy), CGPoint(x: content.maxX, y: fy), style: BlueprintColors.hairline)
+            let scaleStr = kind == .schematic ? "Not to scale (NTS)" : "Scale \(formatScaleLabel(scaleRatio)) at full size"
+            canvas.drawText(
+                "\(options.titleBlock.ipcClass) · \(scaleStr) · Dimensions in mm",
+                at: CGPoint(x: content.minX, y: content.minY + 6),
+                size: 8.0,
+                color: BlueprintColors.inkMuted
+            )
+            canvas.drawText(
+                "MacELab Engineering Drawing",
+                at: CGPoint(x: content.maxX, y: content.minY + 6),
+                size: 8.0,
+                bold: true,
+                alignment: .right,
+                color: BlueprintColors.inkMuted
+            )
+        }
+
+        return scaleRatio
+    }
+
+    // MARK: - Sheet 1: Fabrication Drawing
+
+    private static func drawFabricationSheet(
+        leftRect: CGRect,
+        rightRect: CGRect,
+        canvas: PCBDrawingCanvas,
+        options: PCBDrawingOptions,
+        layout: PCBLayout,
+        physics: PCBPhysicsReport,
+        drillTable: [PCBDrillTableEntry],
+        warnings: inout [String]
+    ) -> Double {
+        // Primary Board View Frame
+        canvas.withLayer(.sheet) {
+            canvas.strokeRect(leftRect, style: BlueprintColors.hairline)
+        }
+        canvas.withLayer(.notes) {
+            canvas.drawText(
+                "Board Outline, Mounting Holes & Drill Map (Top View)",
+                at: CGPoint(x: leftRect.minX + 10, y: leftRect.maxY - 15),
+                size: 9.0,
+                bold: true,
+                color: BlueprintColors.inkPrimary
+            )
+        }
+
+        let insetForDims: CGFloat = options.showMountingDimensions ? 56 : 40
+        let drawArea = CGRect(
+            x: leftRect.minX + insetForDims,
+            y: leftRect.minY + insetForDims,
+            width: max(40, leftRect.width - insetForDims * 2),
+            height: max(40, leftRect.height - insetForDims * 2 - 14)
+        )
+
+        let ptsPerMM = PCBDrawingVectorPage.pointsPerMillimeter
+        let bw = max(10.0, layout.widthMM)
+        let bh = max(10.0, layout.heightMM)
+        let autoRatio = min(Double(drawArea.width) / (bw * Double(ptsPerMM)), Double(drawArea.height) / (bh * Double(ptsPerMM)))
+        let scaleRatio: Double = {
+            if let fixed = options.scale.fixedRatio {
+                if fixed > autoRatio * 1.01 {
+                    warnings.append("Fixed scale \(options.scale.rawValue) exceeds available viewport on \(options.paper.rawValue); consider Automatic or a larger paper size.")
+                }
+                return min(fixed, autoRatio * 1.15)
+            }
+            return autoRatio
+        }()
+
+        let pxPerMM = ptsPerMM * CGFloat(scaleRatio)
+        let boardPtW = CGFloat(bw) * pxPerMM
+        let boardPtH = CGFloat(bh) * pxPerMM
+        let boardRect = CGRect(
+            x: drawArea.midX - boardPtW * 0.5,
+            y: drawArea.midY - boardPtH * 0.5,
+            width: boardPtW,
+            height: boardPtH
+        )
+
+        // Convert board millimeter coordinates (origin top-left in MacELab) to PDF points (y-up)
+        func pt(_ mm: PCBPointMM) -> CGPoint {
+            CGPoint(x: boardRect.minX + CGFloat(mm.x) * pxPerMM, y: boardRect.maxY - CGFloat(mm.y) * pxPerMM)
+        }
+
+        // Optional Copper Trace Ghosting
+        if options.showCopperGhost {
+            canvas.withLayer(.copper) {
+                for tr in layout.traces where tr.points.count >= 2 {
+                    let style: PCBDrawingVectorPage.StrokeStyleSpec = {
+                        switch tr.layer {
+                        case .frontCopper: return BlueprintColors.copperFront
+                        case .backCopper:  return BlueprintColors.copperBack
+                        default:           return BlueprintColors.copperInner
+                        }
+                    }()
+                    let w = max(0.45, CGFloat(tr.widthMM) * pxPerMM)
+                    let scaledStyle = PCBDrawingVectorPage.StrokeStyleSpec(r: style.r, g: style.g, b: style.b, a: style.a, width: w, dash: [])
+                    canvas.strokePolyline(tr.points.map(pt), closed: false, style: scaledStyle)
+                }
+            }
+        }
+
+        // Board Outline + Galvanic Isolation Moat if present
+        canvas.withLayer(.outline) {
+            canvas.strokeRoundedRect(boardRect, cornerRadius: CGFloat(layout.cornerRadiusMM) * pxPerMM, style: BlueprintColors.outlineHeavy)
+            if let isoX = physics.isolationBarrierXMM {
+                let x = boardRect.minX + CGFloat(isoX) * pxPerMM
+                canvas.strokeLine(
+                    CGPoint(x: x, y: boardRect.minY + 4),
+                    CGPoint(x: x, y: boardRect.maxY - 4),
+                    style: PCBDrawingVectorPage.StrokeStyleSpec(r: 0.78, g: 0.25, b: 0.22, a: 0.8, width: 0.9, dash: [5, 3])
+                )
+                canvas.drawText("ISOLATION MOAT", at: CGPoint(x: x + 4, y: boardRect.maxY - 12), size: 6.5, bold: true, color: .init(r: 0.72, g: 0.20, b: 0.18, a: 1))
+            }
+        }
+
+        // Mounting Holes + Center Marks + Drill Symbols
+        canvas.withLayer(.drill) {
+            for entry in drillTable {
+                let isMounting = !entry.plated && entry.diameterMM >= 2.5
+                let symR = max(2.2, min(6.0, CGFloat(entry.diameterMM) * pxPerMM * 0.48))
+                for loc in entry.locationsMM {
+                    let c = pt(loc)
+                    if isMounting {
+                        let holeR = max(2.8, CGFloat(entry.diameterMM * 0.5) * pxPerMM)
+                        canvas.strokeCircle(center: c, radius: holeR, style: BlueprintColors.outlineMed)
+                        canvas.strokeCircle(center: c, radius: holeR + 1.8, style: BlueprintColors.hairline)
+                    }
+                    canvas.drawDrillSymbol(entry.symbol, at: c, radius: symR, style: BlueprintColors.drillSym)
+                }
+            }
+        }
+
+        if options.showCenterMarks {
+            canvas.withLayer(.center) {
+                for mh in layout.mountingHoleCenters {
+                    let c = pt(mh)
+                    let arm: CGFloat = max(7.0, CGFloat(1.6) * pxPerMM + 5.0)
+                    canvas.strokeLine(CGPoint(x: c.x - arm, y: c.y), CGPoint(x: c.x + arm, y: c.y), style: BlueprintColors.centerMark)
+                    canvas.strokeLine(CGPoint(x: c.x, y: c.y - arm), CGPoint(x: c.x, y: c.y + arm), style: BlueprintColors.centerMark)
+                }
+            }
+        }
+
+        // Overall & Mounting Hole Engineering Dimensions
+        canvas.withLayer(.dimensions) {
+            // Overall Width (bottom)
+            canvas.drawHorizontalDimension(
+                x1: boardRect.minX,
+                x2: boardRect.maxX,
+                featureY: boardRect.minY,
+                dimY: boardRect.minY - 26,
+                label: String(format: "%.2f mm", layout.widthMM),
+                lineStyle: BlueprintColors.dimLine,
+                textColor: BlueprintColors.inkPrimary
+            )
+            // Overall Height (left)
+            canvas.drawVerticalDimension(
+                y1: boardRect.minY,
+                y2: boardRect.maxY,
+                featureX: boardRect.minX,
+                dimX: boardRect.minX - 26,
+                label: String(format: "%.2f mm", layout.heightMM),
+                lineStyle: BlueprintColors.dimLine,
+                textColor: BlueprintColors.inkPrimary
+            )
+
+            // Datum Origin Marker at Bottom-Left
+            canvas.fillCircle(center: CGPoint(x: boardRect.minX, y: boardRect.minY), radius: 2.2, color: BlueprintColors.accentBlue)
+            canvas.drawText("DATUM (0,0)", at: CGPoint(x: boardRect.minX - 3, y: boardRect.minY - 11), size: 6.2, bold: true, alignment: .right, color: BlueprintColors.accentBlue)
+
+            if options.showMountingDimensions, layout.mountingHoleCenters.count >= 4 {
+                let tl = pt(layout.mountingHoleCenters[0])
+                let tr = pt(layout.mountingHoleCenters[1])
+                let br = pt(layout.mountingHoleCenters[2])
+                let pitchX = layout.widthMM - 8.0
+                let pitchY = layout.heightMM - 8.0
+
+                // Mounting pitch X (top)
+                canvas.drawHorizontalDimension(
+                    x1: tl.x,
+                    x2: tr.x,
+                    featureY: boardRect.maxY,
+                    dimY: boardRect.maxY + 20,
+                    label: String(format: "%.2f mm (4× Ø3.20 NPTH)", pitchX),
+                    lineStyle: BlueprintColors.dimLine,
+                    textColor: BlueprintColors.inkPrimary
+                )
+                // Mounting pitch Y (right)
+                canvas.drawVerticalDimension(
+                    y1: br.y,
+                    y2: tr.y,
+                    featureX: boardRect.maxX,
+                    dimX: boardRect.maxX + 20,
+                    label: String(format: "%.2f mm", pitchY),
+                    lineStyle: BlueprintColors.dimLine,
+                    textColor: BlueprintColors.inkPrimary
+                )
+                // Corner Radius Callout
+                if layout.cornerRadiusMM > 0.1 {
+                    let rx = boardRect.maxX - 4
+                    let ry = boardRect.minY + 4
+                    canvas.strokeLine(CGPoint(x: rx, y: ry), CGPoint(x: rx + 16, y: ry - 12), style: BlueprintColors.dimLine)
+                    canvas.drawText(
+                        String(format: "4× R%.1f", layout.cornerRadiusMM),
+                        at: CGPoint(x: rx + 18, y: ry - 15),
+                        size: 7.0,
+                        bold: true,
+                        color: BlueprintColors.inkPrimary
+                    )
+                }
+            }
+        }
+
+        // Optional Detail A Enlargement Circle on Board
+        let detailCenterMM = PCBPointMM(
+            x: layout.widthMM * max(0.1, min(0.9, options.detailCenterXFrac)),
+            y: layout.heightMM * max(0.1, min(0.9, options.detailCenterYFrac))
+        )
+        let detailRadiusMM = min(layout.widthMM, layout.heightMM) * 0.14
+        if options.showDetailView {
+            canvas.withLayer(.detail) {
+                let c = pt(detailCenterMM)
+                let rPt = CGFloat(detailRadiusMM) * pxPerMM
+                canvas.strokeCircle(center: c, radius: rPt, style: BlueprintColors.detailRing)
+                canvas.drawText(
+                    "DETAIL A (\(options.detailMagnification)×)",
+                    at: CGPoint(x: c.x + rPt + 4, y: c.y + rPt * 0.4),
+                    size: 7.2,
+                    bold: true,
+                    color: BlueprintColors.accentBlue
+                )
+            }
+        }
+
+        // MARK: Right Column — Specs, Drill Table, Stackup Cross-Section, Fab Notes & Title Block
+        var cursorY = rightRect.maxY
+
+        // 1. Overall Dimensions & Specifications
+        cursorY = drawSectionHeader("Overall Specifications", in: rightRect, atY: cursorY, canvas: canvas)
+        let specs: [(String, String)] = [
+            ("Board Outline", String(format: "%.1f × %.1f mm (R%.1f)", layout.widthMM, layout.heightMM, layout.cornerRadiusMM)),
+            ("Thickness", "1.60 mm ±10% (FR-4 Tg150)"),
+            ("Copper Stackup", "\(layout.stackup.shortLabel) · 1 oz (35 µm) Outer"),
+            ("Solder Mask", layout.solderMask.rawValue),
+            ("Surface Finish", options.titleBlock.surfaceFinish)
+        ]
+        canvas.withLayer(.notes) {
+            for (k, v) in specs {
+                canvas.drawText(k, at: CGPoint(x: rightRect.minX, y: cursorY), size: 7.8, color: BlueprintColors.inkMuted)
+                canvas.drawText(v, at: CGPoint(x: rightRect.maxX, y: cursorY), size: 7.8, bold: true, alignment: .right, color: BlueprintColors.inkPrimary)
+                cursorY -= 12.5
+            }
+        }
+        cursorY -= 6
+
+        // 2. Drill Table
+        let totalHoles = drillTable.reduce(0) { $0 + $1.count }
+        cursorY = drawSectionHeader("Drill Chart (\(totalHoles) holes)", in: rightRect, atY: cursorY, canvas: canvas)
+        canvas.withLayer(.notes) {
+            // Table header strip
+            let headerRect = CGRect(x: rightRect.minX, y: cursorY - 3, width: rightRect.width, height: 13)
+            canvas.fillRect(headerRect, color: BlueprintColors.tintFill)
+            canvas.drawText("SYM", at: CGPoint(x: rightRect.minX + 4, y: cursorY + 1), size: 6.8, bold: true, color: BlueprintColors.inkMuted)
+            canvas.drawText("DIA (mm)", at: CGPoint(x: rightRect.minX + 30, y: cursorY + 1), size: 6.8, bold: true, color: BlueprintColors.inkMuted)
+            canvas.drawText("TYPE", at: CGPoint(x: rightRect.minX + 82, y: cursorY + 1), size: 6.8, bold: true, color: BlueprintColors.inkMuted)
+            canvas.drawText("ROLE", at: CGPoint(x: rightRect.minX + 122, y: cursorY + 1), size: 6.8, bold: true, color: BlueprintColors.inkMuted)
+            canvas.drawText("QTY", at: CGPoint(x: rightRect.maxX - 4, y: cursorY + 1), size: 6.8, bold: true, alignment: .right, color: BlueprintColors.inkMuted)
+            cursorY -= 14
+
+            for entry in drillTable.prefix(7) {
+                canvas.drawDrillSymbol(entry.symbol, at: CGPoint(x: rightRect.minX + 11, y: cursorY + 3), radius: 3.3, style: BlueprintColors.drillSym)
+                canvas.drawText(String(format: "Ø%.2f ±%.2f", entry.diameterMM, entry.toleranceMM), at: CGPoint(x: rightRect.minX + 30, y: cursorY), size: 7.2, mono: true, color: BlueprintColors.inkPrimary)
+                canvas.drawText(entry.plated ? "PTH" : "NPTH", at: CGPoint(x: rightRect.minX + 82, y: cursorY), size: 7.2, bold: true, color: entry.plated ? BlueprintColors.blueprint : BlueprintColors.inkMuted)
+                canvas.drawText(entry.role, at: CGPoint(x: rightRect.minX + 122, y: cursorY), size: 7.2, color: BlueprintColors.inkMuted)
+                canvas.drawText("\(entry.count)", at: CGPoint(x: rightRect.maxX - 4, y: cursorY), size: 7.5, bold: true, mono: true, alignment: .right, color: BlueprintColors.inkPrimary)
+                cursorY -= 12.5
+            }
+        }
+        cursorY -= 6
+
+        // 3. Layer Stackup Cross-Section Diagram
+        cursorY = drawSectionHeader("Layer Stackup & Impedance", in: rightRect, atY: cursorY, canvas: canvas)
+        cursorY = drawStackupDiagram(in: rightRect, atY: cursorY, layout: layout, physics: physics, canvas: canvas)
+        cursorY -= 8
+
+        // 4. Optional Detail A Enlargement Box OR Fabrication Notes
+        let titleBlockH: CGFloat = 94
+        let availableAboveTitle = cursorY - (rightRect.minY + titleBlockH + 10)
+
+        if options.showDetailView && availableAboveTitle > 110 {
+            let detailH = min(135, availableAboveTitle - 10)
+            let detailBox = CGRect(x: rightRect.minX, y: cursorY - detailH, width: rightRect.width, height: detailH)
+            drawDetailInset(
+                box: detailBox,
+                centerMM: detailCenterMM,
+                radiusMM: detailRadiusMM,
+                magnification: options.detailMagnification,
+                basePxPerMM: pxPerMM,
+                layout: layout,
+                drillTable: drillTable,
+                canvas: canvas
+            )
+            cursorY = detailBox.minY - 8
+        }
+
+        if cursorY - (rightRect.minY + titleBlockH) > 48 {
+            cursorY = drawSectionHeader("Fabrication Notes", in: rightRect, atY: cursorY, canvas: canvas)
+            var notes: [String] = [
+                "1. Fabricate per \(options.titleBlock.ipcClass); RoHS compliant.",
+                String(format: "2. Min trace/space %.2f/%.2f mm · Min drill Ø%.2f mm.", layout.designRules.minTraceWidthMM, layout.designRules.minClearanceMM, layout.designRules.minViaDrillMM),
+                "3. Silkscreen white epoxy ink; clip silkscreen from all solder pads."
+            ]
+            if !options.titleBlock.customNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                notes.append("4. \(options.titleBlock.customNotes.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+            canvas.withLayer(.notes) {
+                for note in notes where cursorY > rightRect.minY + titleBlockH + 8 {
+                    canvas.drawText(String(note.prefix(58)), at: CGPoint(x: rightRect.minX, y: cursorY), size: 7.2, color: BlueprintColors.inkMuted)
+                    cursorY -= 10.5
+                }
+            }
+        }
+
+        // 5. Formal Engineering Title Block (Pinned to Bottom-Right)
+        drawTitleBlock(
+            in: CGRect(x: rightRect.minX, y: rightRect.minY, width: rightRect.width, height: titleBlockH),
+            options: options,
+            scaleLabel: formatScaleLabel(scaleRatio),
+            layout: layout,
+            canvas: canvas
+        )
+
+        return scaleRatio
+    }
+
+    // MARK: - Sheet 2: Assembly & BOM Drawing
+
+    private static func drawAssemblySheet(
+        leftRect: CGRect,
+        rightRect: CGRect,
+        canvas: PCBDrawingCanvas,
+        options: PCBDrawingOptions,
+        layout: PCBLayout,
+        snapshot: WorkbenchSnapshot?,
+        bomRows: [PCBAssemblyBOMRow],
+        assignedRealParts: [String: RealPartSpec],
+        warnings: inout [String]
+    ) -> Double {
+        let compsByID = Dictionary(uniqueKeysWithValues: (snapshot?.components ?? []).map { ($0.id, $0) })
+        let hasBackParts = layout.placements.contains { $0.side == .back }
+
+        let topViewRect: CGRect
+        let botViewRect: CGRect?
+        if hasBackParts {
+            let splitGap: CGFloat = 10
+            let h = (leftRect.height - splitGap) * 0.5
+            topViewRect = CGRect(x: leftRect.minX, y: leftRect.minY + h + splitGap, width: leftRect.width, height: h)
+            botViewRect = CGRect(x: leftRect.minX, y: leftRect.minY, width: leftRect.width, height: h)
+        } else {
+            topViewRect = leftRect
+            botViewRect = nil
+        }
+
+        let scaleRatio = drawAssemblySideView(
+            title: "Top Assembly View (Front Side)",
+            side: .front,
+            mirroredX: false,
+            rect: topViewRect,
+            canvas: canvas,
+            options: options,
+            layout: layout,
+            compsByID: compsByID,
+            assignedRealParts: assignedRealParts,
+            warnings: &warnings
+        )
+
+        if let botRect = botViewRect {
+            _ = drawAssemblySideView(
+                title: "Bottom Assembly View (Back Side — Mirrored)",
+                side: .back,
+                mirroredX: true,
+                rect: botRect,
+                canvas: canvas,
+                options: options,
+                layout: layout,
+                compsByID: compsByID,
+                assignedRealParts: assignedRealParts,
+                warnings: &warnings
+            )
+        }
+
+        // Right Column — Assembly Stats, Grouped BOM Table & Title Block
+        var cursorY = rightRect.maxY
+        let smdCount = layout.placements.filter { $0.footprintStyle == .smd }.count
+        let thtCount = layout.placements.count - smdCount
+        let backCount = layout.placements.filter { $0.side == .back }.count
+
+        cursorY = drawSectionHeader("Assembly Summary", in: rightRect, atY: cursorY, canvas: canvas)
+        canvas.withLayer(.notes) {
+            let rows: [(String, String)] = [
+                ("Total Placements", "\(layout.placements.count) parts (\(bomRows.count) unique BOM lines)"),
+                ("Package Mix", "\(smdCount) SMD · \(thtCount) Through-Hole"),
+                ("Board Sides", backCount > 0 ? "Double-Sided (\(layout.placements.count - backCount) Top / \(backCount) Bot)" : "Single-Sided (Top Only)")
+            ]
+            for (k, v) in rows {
+                canvas.drawText(k, at: CGPoint(x: rightRect.minX, y: cursorY), size: 7.6, color: BlueprintColors.inkMuted)
+                canvas.drawText(v, at: CGPoint(x: rightRect.maxX, y: cursorY), size: 7.6, bold: true, alignment: .right, color: BlueprintColors.inkPrimary)
+                cursorY -= 12
+            }
+        }
+        cursorY -= 6
+
+        // Bill of Materials Table
+        let titleBlockH: CGFloat = 94
+        cursorY = drawSectionHeader("Bill of Materials (BOM)", in: rightRect, atY: cursorY, canvas: canvas)
+        canvas.withLayer(.notes) {
+            let hdr = CGRect(x: rightRect.minX, y: cursorY - 3, width: rightRect.width, height: 13)
+            canvas.fillRect(hdr, color: BlueprintColors.tintFill)
+            canvas.drawText("#", at: CGPoint(x: rightRect.minX + 3, y: cursorY + 1), size: 6.5, bold: true, color: BlueprintColors.inkMuted)
+            canvas.drawText("QTY", at: CGPoint(x: rightRect.minX + 18, y: cursorY + 1), size: 6.5, bold: true, color: BlueprintColors.inkMuted)
+            canvas.drawText("REFDES", at: CGPoint(x: rightRect.minX + 40, y: cursorY + 1), size: 6.5, bold: true, color: BlueprintColors.inkMuted)
+            canvas.drawText("PART / VALUE", at: CGPoint(x: rightRect.minX + 106, y: cursorY + 1), size: 6.5, bold: true, color: BlueprintColors.inkMuted)
+            canvas.drawText("PKG / LCSC", at: CGPoint(x: rightRect.maxX - 3, y: cursorY + 1), size: 6.5, bold: true, alignment: .right, color: BlueprintColors.inkMuted)
+            cursorY -= 14
+
+            let minBOMY = rightRect.minY + titleBlockH + 14
+            for row in bomRows {
+                guard cursorY >= minBOMY else {
+                    canvas.drawText("… +\(bomRows.count - row.itemNumber + 1) more BOM lines (export Smart BOM CSV for full list)", at: CGPoint(x: rightRect.minX + 3, y: cursorY), size: 6.8, color: BlueprintColors.accentBlue)
+                    break
+                }
+                let refsJoined = row.designators.prefix(3).joined(separator: ",") + (row.designators.count > 3 ? "…" : "")
+                let partSummary = row.partName == row.valueText ? row.partName : "\(row.partName) \(row.valueText)"
+                let pkgLcsc = row.lcscCode == "—" ? row.packageName : "\(row.packageName) · \(row.lcscCode)"
+
+                canvas.drawText("\(row.itemNumber)", at: CGPoint(x: rightRect.minX + 3, y: cursorY), size: 7.0, mono: true, color: BlueprintColors.inkMuted)
+                canvas.drawText("\(row.quantity)", at: CGPoint(x: rightRect.minX + 18, y: cursorY), size: 7.0, bold: true, mono: true, color: BlueprintColors.inkPrimary)
+                canvas.drawText(String(refsJoined.prefix(13)), at: CGPoint(x: rightRect.minX + 40, y: cursorY), size: 7.0, bold: true, mono: true, color: BlueprintColors.blueprint)
+                canvas.drawText(String(partSummary.prefix(22)), at: CGPoint(x: rightRect.minX + 106, y: cursorY), size: 7.0, color: BlueprintColors.inkPrimary)
+                canvas.drawText(String(pkgLcsc.prefix(16)), at: CGPoint(x: rightRect.maxX - 3, y: cursorY), size: 6.6, mono: true, alignment: .right, color: BlueprintColors.inkMuted)
+                cursorY -= 11.5
+            }
+        }
+
+        drawTitleBlock(
+            in: CGRect(x: rightRect.minX, y: rightRect.minY, width: rightRect.width, height: titleBlockH),
+            options: options,
+            scaleLabel: formatScaleLabel(scaleRatio),
+            layout: layout,
+            canvas: canvas
+        )
+
+        return scaleRatio
+    }
+
+    private static func drawAssemblySideView(
+        title: String,
+        side: PCBBoardSide,
+        mirroredX: Bool,
+        rect: CGRect,
+        canvas: PCBDrawingCanvas,
+        options: PCBDrawingOptions,
+        layout: PCBLayout,
+        compsByID: [String: ComponentModel],
+        assignedRealParts: [String: RealPartSpec],
+        warnings: inout [String]
+    ) -> Double {
+        canvas.withLayer(.sheet) {
+            canvas.strokeRect(rect, style: BlueprintColors.hairline)
+        }
+        canvas.withLayer(.notes) {
+            canvas.drawText(title, at: CGPoint(x: rect.minX + 10, y: rect.maxY - 15), size: 9.0, bold: true, color: BlueprintColors.inkPrimary)
+        }
+
+        let padInset: CGFloat = 28
+        let drawArea = CGRect(
+            x: rect.minX + padInset,
+            y: rect.minY + padInset,
+            width: max(40, rect.width - padInset * 2),
+            height: max(40, rect.height - padInset * 2 - 14)
+        )
+        let ptsPerMM = PCBDrawingVectorPage.pointsPerMillimeter
+        let bw = max(10.0, layout.widthMM)
+        let bh = max(10.0, layout.heightMM)
+        let autoRatio = min(Double(drawArea.width) / (bw * Double(ptsPerMM)), Double(drawArea.height) / (bh * Double(ptsPerMM)))
+        let scaleRatio = options.scale.fixedRatio.map { min($0, autoRatio * 1.1) } ?? autoRatio
+        let pxPerMM = ptsPerMM * CGFloat(scaleRatio)
+
+        let boardW = CGFloat(bw) * pxPerMM
+        let boardH = CGFloat(bh) * pxPerMM
+        let boardRect = CGRect(x: drawArea.midX - boardW * 0.5, y: drawArea.midY - boardH * 0.5, width: boardW, height: boardH)
+
+        func pt(_ mm: PCBPointMM) -> CGPoint {
+            let xMM = mirroredX ? (bw - mm.x) : mm.x
+            return CGPoint(x: boardRect.minX + CGFloat(xMM) * pxPerMM, y: boardRect.maxY - CGFloat(mm.y) * pxPerMM)
+        }
+
+        canvas.withLayer(.outline) {
+            canvas.strokeRoundedRect(boardRect, cornerRadius: CGFloat(layout.cornerRadiusMM) * pxPerMM, style: BlueprintColors.outlineHeavy)
+            for mh in layout.mountingHoleCenters {
+                canvas.strokeCircle(center: pt(mh), radius: max(2.2, 1.6 * pxPerMM), style: BlueprintColors.outlineMed)
+            }
+        }
+
+        // Components on this side
+        for pl in layout.placements where pl.side == side {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+            let isRot = (abs(pl.rotationDeg) % 180) == 90
+            let wPt = CGFloat(isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * pxPerMM
+            let hPt = CGFloat(isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * pxPerMM
+            let center = pt(PCBPointMM(x: pl.xMM, y: pl.yMM))
+            let bodyRect = CGRect(x: center.x - wPt * 0.5, y: center.y - hPt * 0.5, width: wPt, height: hPt)
+
+            // Pads
+            canvas.withLayer(.copper) {
+                for pad in fp.pads {
+                    let p = pt(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl))
+                    let pw = max(1.6, CGFloat(pad.padWidthMM) * pxPerMM)
+                    let ph = max(1.6, CGFloat(pad.padHeightMM) * pxPerMM)
+                    if pad.isSMD || pad.isSquare {
+                        canvas.fillRect(CGRect(x: p.x - pw * 0.5, y: p.y - ph * 0.5, width: pw, height: ph), color: BlueprintColors.padFill)
+                    } else {
+                        canvas.fillCircle(center: p, radius: max(pw, ph) * 0.5, color: BlueprintColors.padFill)
+                    }
+                }
+            }
+
+            // Courtyard Outline + Pin 1 Marker + RefDes / Top Marking
+            canvas.withLayer(.silkscreen) {
+                canvas.fillRect(bodyRect, color: BlueprintColors.tintFill)
+                canvas.strokeRect(bodyRect, style: BlueprintColors.outlineMed)
+
+                if options.showPin1Markers, let firstPad = fp.pads.first {
+                    let p1 = pt(PhysicalNetlistHelper.padWorldPosition(pad: firstPad, placement: pl))
+                    canvas.fillCircle(center: p1, radius: max(1.5, min(2.8, pxPerMM * 0.42)), color: BlueprintColors.accentBlue)
+                }
+
+                if options.showRefDes {
+                    let fontSize = max(5.2, min(8.2, min(wPt, hPt) * 0.42))
+                    canvas.drawText(
+                        comp.id,
+                        at: CGPoint(x: center.x, y: center.y - fontSize * 0.35),
+                        size: fontSize,
+                        bold: true,
+                        mono: true,
+                        alignment: .center,
+                        color: BlueprintColors.inkPrimary
+                    )
+                }
+
+                if options.showTopMarkings, let rp = assignedRealParts[comp.id] {
+                    let mark = SMDTopMarkingDecoder.topMarking(for: comp, realPart: rp, packageCode: rp.packageCode)
+                    let shortMark = mark.components(separatedBy: " ").first ?? mark
+                    if !shortMark.isEmpty && shortMark != "Unmarked" {
+                        canvas.drawText(
+                            shortMark,
+                            at: CGPoint(x: center.x, y: bodyRect.minY - 6.5),
+                            size: 5.2,
+                            mono: true,
+                            alignment: .center,
+                            color: BlueprintColors.accentBlue
+                        )
+                    }
+                }
+            }
+        }
+
+        return scaleRatio
+    }
+
+    // MARK: - Sheet 3: Engineering Schematic Blueprint
+
+    private static func drawSchematicSheet(
+        leftRect: CGRect,
+        rightRect: CGRect,
+        canvas: PCBDrawingCanvas,
+        options: PCBDrawingOptions,
+        layout: PCBLayout,
+        snapshot: WorkbenchSnapshot?,
+        scene: SceneModel?
+    ) -> Double {
+        canvas.withLayer(.sheet) {
+            canvas.strokeRect(leftRect, style: BlueprintColors.hairline)
+        }
+        canvas.withLayer(.notes) {
+            canvas.drawText("Schematic Circuit Diagram", at: CGPoint(x: leftRect.minX + 10, y: leftRect.maxY - 15), size: 9.0, bold: true, color: BlueprintColors.inkPrimary)
+        }
+
+        if let scene, !scene.parts.isEmpty {
+            let bounds = scene.bounds
+            let minX = bounds.count >= 4 ? bounds[0] : -200
+            let minY = bounds.count >= 4 ? bounds[1] : -150
+            let w = bounds.count >= 4 ? max(40, bounds[2]) : 400
+            let h = bounds.count >= 4 ? max(40, bounds[3]) : 300
+
+            let pad: CGFloat = 28
+            let area = CGRect(x: leftRect.minX + pad, y: leftRect.minY + pad, width: leftRect.width - pad * 2, height: leftRect.height - pad * 2 - 14)
+            let s = min(area.width / CGFloat(w), area.height / CGFloat(h))
+            let ox = area.midX - CGFloat(minX + w * 0.5) * s
+            let oy = area.midY + CGFloat(minY + h * 0.5) * s
+
+            func mapPt(_ p: ELabPoint) -> CGPoint {
+                CGPoint(x: ox + CGFloat(p.x) * s, y: oy - CGFloat(p.y) * s)
+            }
+
+            // Wires
+            canvas.withLayer(.copper) {
+                let wireStyle = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.14, g: 0.34, b: 0.56, a: 1.0, width: max(0.8, 1.15 * min(1.2, s)), dash: [])
+                for wire in scene.wires where wire.points.count >= 2 {
+                    canvas.strokePolyline(wire.points.map(mapPt), closed: false, style: wireStyle)
+                }
+            }
+
+            // Component Symbols & Labels
+            canvas.withLayer(.silkscreen) {
+                let symStyle = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.09, g: 0.14, b: 0.21, a: 1.0, width: max(0.85, 1.25 * min(1.2, s)), dash: [])
+                for part in scene.parts {
+                    let rad = Double(part.rotation) * .pi / 180.0
+                    let cosR = cos(rad), sinR = sin(rad)
+                    func localToWorld(_ pt: CGPoint) -> CGPoint {
+                        let wx = part.position.x + Double(pt.x) * cosR - Double(pt.y) * sinR
+                        let wy = part.position.y + Double(pt.x) * sinR + Double(pt.y) * cosR
+                        return mapPt(ELabPoint(x: wx, y: wy))
+                    }
+
+                    for d in part.paths {
+                        let cgPath = SVGPathParser.parse(d).cgPath
+                        let polylines = sampleCGPathToPolylines(cgPath)
+                        for poly in polylines where poly.count >= 2 {
+                            canvas.strokePolyline(poly.map(localToWorld), closed: false, style: symStyle)
+                        }
+                    }
+
+                    // Pin dots
+                    for pin in part.pins {
+                        canvas.fillCircle(center: mapPt(ELabPoint(x: pin.x, y: pin.y)), radius: max(1.1, 1.6 * min(1.2, s)), color: BlueprintColors.accentBlue)
+                    }
+
+                    // Reference ID & Value
+                    let pos = mapPt(part.position)
+                    let labelSize = max(5.5, min(8.0, 8.5 * s))
+                    canvas.drawText(part.id, at: CGPoint(x: pos.x, y: pos.y + 12 * s), size: labelSize, bold: true, mono: true, alignment: .center, color: BlueprintColors.inkPrimary)
+                    if let val = part.valueText, !val.isEmpty {
+                        canvas.drawText(val, at: CGPoint(x: pos.x, y: pos.y - 16 * s), size: labelSize * 0.9, alignment: .center, color: BlueprintColors.inkMuted)
+                    }
+                }
+            }
+        }
+
+        // Right Column: Circuit Summary + Title Block
+        var cursorY = rightRect.maxY
+        cursorY = drawSectionHeader("Circuit Specifications", in: rightRect, atY: cursorY, canvas: canvas)
+        let rows: [(String, String)] = [
+            ("Components", "\(snapshot?.components.count ?? 0)"),
+            ("Wires", "\(snapshot?.wires.count ?? 0)"),
+            ("Electrical Nets", "\(snapshot?.nets?.count ?? 0)"),
+            ("Analysis Engine", snapshot?.analysis ?? "Mixed-Signal DC/Transient"),
+            ("Linked PCB", String(format: "%.0f × %.0f mm (%@)", layout.widthMM, layout.heightMM, layout.stackup.badgeLabel))
+        ]
+        canvas.withLayer(.notes) {
+            for (k, v) in rows {
+                canvas.drawText(k, at: CGPoint(x: rightRect.minX, y: cursorY), size: 7.8, color: BlueprintColors.inkMuted)
+                canvas.drawText(v, at: CGPoint(x: rightRect.maxX, y: cursorY), size: 7.8, bold: true, alignment: .right, color: BlueprintColors.inkPrimary)
+                cursorY -= 13
+            }
+        }
+
+        drawTitleBlock(
+            in: CGRect(x: rightRect.minX, y: rightRect.minY, width: rightRect.width, height: 94),
+            options: options,
+            scaleLabel: "NTS",
+            layout: layout,
+            canvas: canvas
+        )
+
+        return 1.0
+    }
+
+    // MARK: - Shared Right-Column Engineering Widgets
+
+    private static func drawSectionHeader(_ title: String, in rect: CGRect, atY y: CGFloat, canvas: PCBDrawingCanvas) -> CGFloat {
+        canvas.withLayer(.notes) {
+            canvas.drawText(title, at: CGPoint(x: rect.minX, y: y - 9), size: 9.5, bold: true, color: BlueprintColors.inkPrimary)
+            canvas.strokeLine(CGPoint(x: rect.minX, y: y - 14), CGPoint(x: rect.maxX, y: y - 14), style: BlueprintColors.hairline)
+        }
+        return y - 25
+    }
+
+    private static func drawStackupDiagram(
+        in rect: CGRect,
+        atY startY: CGFloat,
+        layout: PCBLayout,
+        physics: PCBPhysicsReport,
+        canvas: PCBDrawingCanvas
+    ) -> CGFloat {
+        let layers: [(code: String, role: String, color: PCBDrawingVectorPage.FillColorSpec)] = {
+            switch layout.stackup {
+            case .twoLayer:
+                return [
+                    ("F.Cu", "Top Signal (35 µm)", .init(r: 0.84, g: 0.31, b: 0.28, a: 0.88)),
+                    ("Core", "FR-4 Tg150 (1.53 mm)", .init(r: 0.78, g: 0.85, b: 0.76, a: 0.90)),
+                    ("B.Cu", "Bottom / GND (35 µm)", .init(r: 0.24, g: 0.56, b: 0.88, a: 0.88))
+                ]
+            case .fourLayer:
+                return [
+                    ("F.Cu", "Top Signal (35 µm)", .init(r: 0.84, g: 0.31, b: 0.28, a: 0.88)),
+                    ("In1.Cu", "Solid GND Plane", .init(r: 0.18, g: 0.68, b: 0.50, a: 0.88)),
+                    ("In2.Cu", "Split Power Plane", .init(r: 0.88, g: 0.60, b: 0.18, a: 0.88)),
+                    ("B.Cu", "Bottom Signal (35 µm)", .init(r: 0.24, g: 0.56, b: 0.88, a: 0.88))
+                ]
+            case .sixLayer:
+                return [
+                    ("F.Cu", "Top Signal (35 µm)", .init(r: 0.84, g: 0.31, b: 0.28, a: 0.88)),
+                    ("In1.Cu", "Solid GND Plane", .init(r: 0.18, g: 0.68, b: 0.50, a: 0.88)),
+                    ("In2.Cu", "Inner Sig H (Stripline)", .init(r: 0.88, g: 0.60, b: 0.18, a: 0.88)),
+                    ("In3.Cu", "Inner Sig V (Stripline)", .init(r: 0.60, g: 0.38, b: 0.86, a: 0.88)),
+                    ("In4.Cu", "Split Power Plane", .init(r: 0.90, g: 0.45, b: 0.20, a: 0.88)),
+                    ("B.Cu", "Bottom Signal (35 µm)", .init(r: 0.24, g: 0.56, b: 0.88, a: 0.88))
+                ]
+            }
+        }()
+
+        var y = startY
+        let barW: CGFloat = 58
+        canvas.withLayer(.notes) {
+            for layer in layers {
+                let barH: CGFloat = layer.code == "Core" ? 11 : 7
+                let bar = CGRect(x: rect.minX, y: y - barH + 5, width: barW, height: barH)
+                canvas.fillRect(bar, color: layer.color)
+                canvas.strokeRect(bar, style: BlueprintColors.hairline)
+                canvas.drawText(layer.code, at: CGPoint(x: rect.minX + barW + 7, y: y - 1), size: 7.2, bold: true, mono: true, color: BlueprintColors.inkPrimary)
+                canvas.drawText(layer.role, at: CGPoint(x: rect.maxX, y: y - 1), size: 7.2, alignment: .right, color: BlueprintColors.inkMuted)
+                y -= (barH + 4.5)
+            }
+            let imp = physics.impedanceSummary
+            let impLine = String(format: "Calculated Z₀: %.0f Ω single-ended · Zdiff: %.0f Ω (εr=%.1f)", imp.outerMicrostripZ0Ohm, imp.differentialZdiffOhm, imp.erFR4)
+            canvas.drawText(impLine, at: CGPoint(x: rect.minX, y: y - 2), size: 7.0, mono: true, color: BlueprintColors.accentBlue)
+            y -= 11
+        }
+        return y
+    }
+
+    private static func drawDetailInset(
+        box: CGRect,
+        centerMM: PCBPointMM,
+        radiusMM: Double,
+        magnification: Int,
+        basePxPerMM: CGFloat,
+        layout: PCBLayout,
+        drillTable: [PCBDrillTableEntry],
+        canvas: PCBDrawingCanvas
+    ) {
+        canvas.withLayer(.detail) {
+            canvas.fillRect(box, color: BlueprintColors.paperWhite)
+            canvas.strokeRect(box, style: BlueprintColors.hairline)
+            canvas.drawText(
+                "Detail A (\(magnification)× Enlargement)",
+                at: CGPoint(x: box.minX + 8, y: box.maxY - 12),
+                size: 7.8,
+                bold: true,
+                color: BlueprintColors.accentBlue
+            )
+
+            let inner = CGRect(x: box.minX + 8, y: box.minY + 8, width: box.width - 16, height: box.height - 24)
+            let magPxPerMM = min(basePxPerMM * CGFloat(magnification), min(inner.width, inner.height) / CGFloat(max(2.0, radiusMM * 2.0)))
+
+            func dPt(_ mm: PCBPointMM) -> CGPoint {
+                CGPoint(
+                    x: inner.midX + CGFloat(mm.x - centerMM.x) * magPxPerMM,
+                    y: inner.midY - CGFloat(mm.y - centerMM.y) * magPxPerMM
+                )
+            }
+
+            // Draw traces inside detail radius
+            for tr in layout.traces where tr.points.count >= 2 {
+                let near = tr.points.contains { hypot($0.x - centerMM.x, $0.y - centerMM.y) <= radiusMM * 1.4 }
+                guard near else { continue }
+                let clipped = tr.points.map(dPt).filter { inner.insetBy(dx: -4, dy: -4).contains($0) }
+                if clipped.count >= 2 {
+                    let style = tr.layer == .backCopper ? BlueprintColors.copperBack : BlueprintColors.copperFront
+                    let scaled = PCBDrawingVectorPage.StrokeStyleSpec(r: style.r, g: style.g, b: style.b, a: 0.75, width: max(0.7, CGFloat(tr.widthMM) * magPxPerMM), dash: [])
+                    canvas.strokePolyline(clipped, closed: false, style: scaled)
+                }
+            }
+
+            // Draw drill symbols inside detail inset
+            for entry in drillTable {
+                for loc in entry.locationsMM where hypot(loc.x - centerMM.x, loc.y - centerMM.y) <= radiusMM * 1.15 {
+                    let p = dPt(loc)
+                    guard inner.contains(p) else { continue }
+                    let r = max(2.2, CGFloat(entry.diameterMM * 0.5) * magPxPerMM)
+                    canvas.strokeCircle(center: p, radius: r, style: BlueprintColors.outlineMed)
+                    canvas.drawDrillSymbol(entry.symbol, at: p, radius: min(5.5, r * 0.9), style: BlueprintColors.drillSym)
+                }
+            }
+        }
+    }
+
+    private static func drawTitleBlock(
+        in rect: CGRect,
+        options: PCBDrawingOptions,
+        scaleLabel: String,
+        layout: PCBLayout,
+        canvas: PCBDrawingCanvas
+    ) {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        let dateStr = df.string(from: Date())
+
+        let rows: [(String, String)] = [
+            ("Part Number", options.titleBlock.partNumber.isEmpty ? "PCB-001" : options.titleBlock.partNumber),
+            ("Drawing Revision", options.titleBlock.revision.isEmpty ? "A" : options.titleBlock.revision),
+            ("Board / Stackup", String(format: "%.0f×%.0f mm · %@", layout.widthMM, layout.heightMM, layout.stackup.shortLabel)),
+            ("Designer / Date", "\(options.titleBlock.designer) · \(dateStr)"),
+            ("Scale / Units", "\(scaleLabel) · Millimeters (mm)")
+        ]
+
+        let rowH = rect.height / CGFloat(rows.count)
+        let splitX = rect.minX + rect.width * 0.40
+
+        canvas.withLayer(.sheet) {
+            canvas.fillRect(rect, color: BlueprintColors.paperWhite)
+            canvas.strokeRect(rect, style: BlueprintColors.frameBorder)
+            canvas.strokeLine(CGPoint(x: splitX, y: rect.minY), CGPoint(x: splitX, y: rect.maxY), style: BlueprintColors.hairline)
+
+            for i in 1..<rows.count {
+                let y = rect.minY + CGFloat(i) * rowH
+                canvas.strokeLine(CGPoint(x: rect.minX, y: y), CGPoint(x: rect.maxX, y: y), style: BlueprintColors.hairline)
+            }
+        }
+
+        canvas.withLayer(.notes) {
+            for (idx, row) in rows.enumerated() {
+                let y = rect.maxY - CGFloat(idx + 1) * rowH + rowH * 0.30
+                canvas.drawText(row.0, at: CGPoint(x: rect.minX + 7, y: y), size: 7.4, color: BlueprintColors.inkMuted)
+                canvas.drawText(row.1, at: CGPoint(x: splitX + 7, y: y), size: 7.5, bold: idx == 0, color: BlueprintColors.inkPrimary)
+            }
+        }
+    }
+
+    // MARK: - CGPath Sampling Helper (for Schematic SVG Paths)
+
+    private static func sampleCGPathToPolylines(_ cgPath: CGPath) -> [[CGPoint]] {
+        var result: [[CGPoint]] = []
+        var current: [CGPoint] = []
+        var startPt = CGPoint.zero
+
+        cgPath.applyWithBlock { elementPtr in
+            let el = elementPtr.pointee
+            switch el.type {
+            case .moveToPoint:
+                if current.count >= 2 { result.append(current) }
+                startPt = el.points[0]
+                current = [startPt]
+            case .addLineToPoint:
+                current.append(el.points[0])
+            case .addQuadCurveToPoint:
+                let p0 = current.last ?? startPt
+                let p1 = el.points[0]
+                let p2 = el.points[1]
+                for i in 1...6 {
+                    let t = CGFloat(i) / 6.0
+                    let u = 1 - t
+                    let x = u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x
+                    let y = u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y
+                    current.append(CGPoint(x: x, y: y))
+                }
+            case .addCurveToPoint:
+                let p0 = current.last ?? startPt
+                let p1 = el.points[0]
+                let p2 = el.points[1]
+                let p3 = el.points[2]
+                for i in 1...8 {
+                    let t = CGFloat(i) / 8.0
+                    let u = 1 - t
+                    let x = u*u*u*p0.x + 3*u*u*t*p1.x + 3*u*t*t*p2.x + t*t*t*p3.x
+                    let y = u*u*u*p0.y + 3*u*u*t*p1.y + 3*u*t*t*p2.y + t*t*t*p3.y
+                    current.append(CGPoint(x: x, y: y))
+                }
+            case .closeSubpath:
+                if current.count >= 2 {
+                    current.append(startPt)
+                    result.append(current)
+                }
+                current = []
+            @unknown default:
+                break
+            }
+        }
+        if current.count >= 2 { result.append(current) }
+        return result
+    }
+
+    // MARK: - Editable Vector SVG Exporter (Physical Millimeter Page + Named Layer Groups)
+
+    static func encodeSVG(page: PCBDrawingVectorPage) -> Data {
+        let k = PCBDrawingVectorPage.pointsPerMillimeter
+        let wMM = page.bounds.width / k
+        let hMM = page.bounds.height / k
+        let hPt = page.bounds.height
+
+        func flipY(_ y: CGFloat) -> CGFloat { hPt - y }
+        func hex(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> String {
+            String(format: "#%02X%02X%02X", Int(max(0, min(255, r * 255))), Int(max(0, min(255, g * 255))), Int(max(0, min(255, b * 255))))
+        }
+        func esc(_ s: String) -> String {
+            s.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+        }
+
+        var lines: [String] = []
+        lines.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+        lines.append(String(format: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%.2fmm\" height=\"%.2fmm\" viewBox=\"0 0 %.2f %.2f\">", wMM, hMM, page.bounds.width, page.bounds.height))
+
+        let grouped = Dictionary(grouping: page.items, by: \.layer)
+        for layer in PCBDrawingVectorPage.Layer.allCases {
+            guard let layerItems = grouped[layer], !layerItems.isEmpty else { continue }
+            lines.append("  <g id=\"\(layer.rawValue)\">")
+            for item in layerItems {
+                switch item.primitive {
+                case .rectFill(let r, let c):
+                    lines.append(String(format: "    <rect x=\"%.2f\" y=\"%.2f\" width=\"%.2f\" height=\"%.2f\" fill=\"%@\" fill-opacity=\"%.2f\"/>", r.minX, flipY(r.maxY), r.width, r.height, hex(c.r, c.g, c.b), c.a))
+                case .circleFill(let center, let rad, let c):
+                    lines.append(String(format: "    <circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" fill=\"%@\" fill-opacity=\"%.2f\"/>", center.x, flipY(center.y), rad, hex(c.r, c.g, c.b), c.a))
+                case .circleStroke(let center, let rad, let s):
+                    let dashAttr = s.dash.isEmpty ? "" : " stroke-dasharray=\"\(s.dash.map { String(format: "%.1f", $0) }.joined(separator: ","))\""
+                    lines.append(String(format: "    <circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" fill=\"none\" stroke=\"%@\" stroke-opacity=\"%.2f\" stroke-width=\"%.2f\"%@/>", center.x, flipY(center.y), rad, hex(s.r, s.g, s.b), s.a, s.width, dashAttr))
+                case .polyFill(let pts, let c):
+                    let pStr = pts.map { String(format: "%.2f,%.2f", $0.x, flipY($0.y)) }.joined(separator: " ")
+                    lines.append(String(format: "    <polygon points=\"%@\" fill=\"%@\" fill-opacity=\"%.2f\"/>", pStr, hex(c.r, c.g, c.b), c.a))
+                case .stroke(let pts, let closed, let s):
+                    let pStr = pts.map { String(format: "%.2f,%.2f", $0.x, flipY($0.y)) }.joined(separator: " ")
+                    let dashAttr = s.dash.isEmpty ? "" : " stroke-dasharray=\"\(s.dash.map { String(format: "%.1f", $0) }.joined(separator: ","))\""
+                    let tag = closed ? "polygon" : "polyline"
+                    lines.append(String(format: "    <%@ points=\"%@\" fill=\"none\" stroke=\"%@\" stroke-opacity=\"%.2f\" stroke-width=\"%.2f\" stroke-linecap=\"round\" stroke-linejoin=\"round\"%@/>", tag, pStr, hex(s.r, s.g, s.b), s.a, s.width, dashAttr))
+                case .text(let t):
+                    let anchor: String = {
+                        switch t.alignment {
+                        case .center: return "middle"
+                        case .right:  return "end"
+                        default:      return "start"
+                        }
+                    }()
+                    let tx = t.origin.x
+                    let ty = flipY(t.origin.y)
+                    let rotAttr = abs(t.rotationRad) > 0.001
+                        ? String(format: " transform=\"rotate(%.1f %.2f %.2f)\"", -t.rotationRad * 180.0 / .pi, tx, ty)
+                        : ""
+                    let weight = t.fontName.contains("Bold") ? "bold" : "normal"
+                    let family = t.fontName.contains("Menlo") ? "Menlo, monospace" : "Helvetica Neue, Arial, sans-serif"
+                    lines.append(String(format: "    <text x=\"%.2f\" y=\"%.2f\" font-family=\"%@\" font-size=\"%.2f\" font-weight=\"%@\" text-anchor=\"%@\" fill=\"%@\"%@>%@</text>", tx, ty, family, t.fontSize, weight, anchor, hex(t.color.r, t.color.g, t.color.b), rotAttr, esc(t.value)))
+                }
+            }
+            lines.append("  </g>")
+        }
+
+        lines.append("</svg>\n")
+        return Data(lines.joined(separator: "\n").utf8)
+    }
+
+    // MARK: - Named-Layer CAD DXF Exporter (Millimeter Sheet Coordinates)
+
+    static func encodeDXF(page: PCBDrawingVectorPage) -> Data {
+        let k = PCBDrawingVectorPage.pointsPerMillimeter
+        func mm(_ pt: CGFloat) -> String { String(format: "%.3f", pt / k) }
+
+        func aciColor(for layer: PCBDrawingVectorPage.Layer) -> Int {
+            switch layer {
+            case .sheet:      return 8
+            case .outline:    return 7
+            case .copper:     return 1
+            case .drill:      return 5
+            case .silkscreen: return 3
+            case .center:     return 4
+            case .dimensions: return 2
+            case .detail:     return 6
+            case .notes:      return 7
+            }
+        }
+
+        var dxf: [String] = [
+            "0", "SECTION",
+            "2", "HEADER",
+            "9", "$INSUNITS",
+            "70", "4", // Millimeters
+            "0", "ENDSEC",
+            "0", "SECTION",
+            "2", "TABLES",
+            "0", "TABLE",
+            "2", "LAYER"
+        ]
+
+        for layer in PCBDrawingVectorPage.Layer.allCases {
+            dxf.append(contentsOf: [
+                "0", "LAYER",
+                "2", layer.rawValue,
+                "70", "0",
+                "62", "\(aciColor(for: layer))",
+                "6", "CONTINUOUS"
+            ])
+        }
+
+        dxf.append(contentsOf: [
+            "0", "ENDTAB",
+            "0", "ENDSEC",
+            "0", "SECTION",
+            "2", "ENTITIES"
+        ])
+
+        for item in page.items {
+            let layerName = item.layer.rawValue
+            switch item.primitive {
+            case .stroke(let pts, let closed, _):
+                guard pts.count >= 2 else { continue }
+                let count = closed ? pts.count : (pts.count - 1)
+                for i in 0..<count {
+                    let a = pts[i]
+                    let b = pts[(i + 1) % pts.count]
+                    dxf.append(contentsOf: [
+                        "0", "LINE",
+                        "8", layerName,
+                        "10", mm(a.x), "20", mm(a.y), "30", "0.0",
+                        "11", mm(b.x), "21", mm(b.y), "31", "0.0"
+                    ])
+                }
+            case .circleStroke(let center, let rad, _), .circleFill(let center, let rad, _):
+                dxf.append(contentsOf: [
+                    "0", "CIRCLE",
+                    "8", layerName,
+                    "10", mm(center.x), "20", mm(center.y), "30", "0.0",
+                    "40", mm(rad)
+                ])
+            case .text(let t):
+                let cleanText = t.value.replacingOccurrences(of: "\n", with: " ")
+                let deg = t.rotationRad * 180.0 / .pi
+                dxf.append(contentsOf: [
+                    "0", "TEXT",
+                    "8", layerName,
+                    "10", mm(t.origin.x), "20", mm(t.origin.y), "30", "0.0",
+                    "40", mm(t.fontSize * 0.72),
+                    "50", String(format: "%.1f", deg),
+                    "1", cleanText
+                ])
+            case .rectFill, .polyFill:
+                break
+            }
+        }
+
+        dxf.append(contentsOf: [
+            "0", "ENDSEC",
+            "0", "EOF"
+        ])
+        return Data(dxf.joined(separator: "\n").utf8)
+    }
+}

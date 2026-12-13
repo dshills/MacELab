@@ -314,6 +314,12 @@ struct PCB3DCanvasView: View {
                 // 3. Consolidated Fab & Export Menu
                 Menu {
                     Button {
+                        store.activeModal = .shopDrawing
+                    } label: {
+                        Label("Shop Drawing Studio (PDF / SVG / DXF)…", systemImage: "doc.text.magnifyingglass")
+                    }
+                    Divider()
+                    Button {
                         store.activeModal = .smartBOM
                     } label: {
                         Label("Smart BOM & Parts List…", systemImage: "list.bullet.rectangle")

@@ -604,6 +604,12 @@ struct PCBLayoutCanvasView: View {
 
                 Menu {
                     Button {
+                        store.activeModal = .shopDrawing
+                    } label: {
+                        Label("Shop Drawing Studio (PDF / SVG / DXF)…", systemImage: "doc.text.magnifyingglass")
+                    }
+                    Divider()
+                    Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             store.smdAssemblyMode.toggle()
                             if !store.smdAssemblyMode {
