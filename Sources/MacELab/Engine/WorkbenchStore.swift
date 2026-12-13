@@ -47,6 +47,7 @@ enum ActiveSheetModal: Identifiable, Equatable {
     case helpAndShortcuts
     case smartBOM
     case labReport
+    case partsBin(assigningToComponentID: String? = nil)
 
     var id: String {
         switch self {
@@ -65,6 +66,7 @@ enum ActiveSheetModal: Identifiable, Equatable {
         case .helpAndShortcuts: return "help"
         case .smartBOM: return "smartbom"
         case .labReport: return "labreport"
+        case .partsBin(let cid): return "partsbin-\(cid ?? "all")"
         }
     }
 }
@@ -198,6 +200,7 @@ final class WorkbenchStore: ObservableObject {
     @Published var breadboardFocusToken: Int = 0
     @Published var dmmEnabled = false
     @Published var showCircuitExplainer = false
+    @Published var assignedRealParts: [String: String] = [:] // componentID -> RealPartSpec.id
     @Published var dmmMode: DMMMode = .voltsDC
     @Published var dmmArmedProbe: DMMProbeColor = .red
     @Published var dmmRedProbe: DMMProbeTarget? = nil
@@ -1840,6 +1843,7 @@ final class WorkbenchStore: ObservableObject {
            saved.breadboard.circuitSignature == sig,
            saved.pcb.circuitSignature == sig {
             breadboardLayout = saved.breadboard
+            assignedRealParts = saved.realParts ?? [:]
             if saved.pcb.isUserCustomized || saved.pcb.engineVersion >= PCBLayout.currentEngineVersion {
                 pcbLayout = saved.pcb
             } else {
@@ -1850,6 +1854,7 @@ final class WorkbenchStore: ObservableObject {
             clearPCBUndoHistory()
             return
         }
+        assignedRealParts = [:]
         breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
         pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: snapshot, existing: pcbLayout.placements.isEmpty ? nil : pcbLayout, strategy: pcbLayoutStrategy)
         savePhysicalLayouts()
@@ -1900,8 +1905,118 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func savePhysicalLayouts() {
-        let bundle = SavedPhysicalBundle(breadboard: breadboardLayout, pcb: pcbLayout)
+        let bundle = SavedPhysicalBundle(
+            breadboard: breadboardLayout,
+            pcb: pcbLayout,
+            realParts: assignedRealParts.isEmpty ? nil : assignedRealParts
+        )
         PhysicalLayoutStorage.save(bundle: bundle, key: layoutStorageKey, dataDirectory: engineManager.dataDirectory)
+    }
+
+    // MARK: - Real Parts Assignment & Live ELab Solver Sync
+
+    func assignedRealPart(for componentID: String, binStore: PartsBinStore? = nil) -> RealPartSpec? {
+        guard let partID = assignedRealParts[componentID] else { return nil }
+        let store = binStore ?? PartsBinStore.shared
+        return store.part(id: partID)
+    }
+
+    func assignRealPart(_ part: RealPartSpec, toComponentID cid: String, syncSolver: Bool = true) async {
+        assignedRealParts[cid] = part.id
+        savePhysicalLayouts()
+
+        // Apply live electrical & thermal parameters to the ELab Go engine
+        if syncSolver, let comp = snapshot?.components.first(where: { $0.id == cid }) {
+            // 1. Update component value if part has a fixed value that differs meaningfully (resistors/caps/inductors/zeners)
+            if let fixedVal = part.fixedValue, let fixedUnit = part.fixedUnit,
+               ["resistor", "capacitor", "inductor", "zener"].contains(comp.kind) {
+                let currentVal = comp.value ?? 0
+                if currentVal <= 0 || abs(fixedVal - currentVal) / max(fixedVal, currentVal) > 0.01 {
+                    let formatted = EngineeringFormat.value(fixedVal, unit: fixedUnit, digits: 3)
+                    _ = await runCommand("component.set", params: [
+                        "id": .string(cid),
+                        "value": .string(formatted)
+                    ])
+                }
+            }
+
+            // 2. Bipolar Ebers-Moll + Early + Miller capacitance profile
+            if let b = part.simulation.bipolar, (comp.kind == "npn" || comp.kind == "pnp") {
+                _ = await runCommand("transistor.profile.set", params: [
+                    "id": .string(cid),
+                    "enabled": .bool(true),
+                    "parameters": .object([
+                        "version": .string("elab.bipolar-profile.v1"),
+                        "forward_beta": .number(b.forwardBeta),
+                        "reverse_beta": .number(b.reverseBeta),
+                        "saturation_current_a": .number(b.saturationCurrentA),
+                        "early_voltage_v": .number(b.earlyVoltageV),
+                        "base_emitter_capacitance_f": .number(b.cbeF),
+                        "base_collector_capacitance_f": .number(b.cbcF)
+                    ])
+                ])
+            }
+
+            // 3. Op-amp dominant-pole GBW & slew rate
+            if let op = part.simulation.opamp, comp.kind == "opamp" {
+                _ = await runCommand("opamp.dynamics.set", params: [
+                    "id": .string(cid),
+                    "enabled": .bool(true),
+                    "parameters": .object([
+                        "gain_bandwidth_hz": .number(op.gbwHz),
+                        "slew_v_per_s": .number(op.slewVPerS)
+                    ])
+                ])
+            }
+
+            // 4. Passive ESR / leakage / inductor winding DCR
+            if let p = part.simulation.passive, (comp.kind == "capacitor" || comp.kind == "inductor") {
+                _ = await runCommand("passive.configure", params: [
+                    "id": .string(cid),
+                    "enabled": .bool(true),
+                    "parameters": .object([
+                        "version": .string("elab.passive-loss.v1"),
+                        "esr_ohm": .number(p.esrOhm),
+                        "leakage_resistance_ohm": .number(p.leakageOhm),
+                        "winding_resistance_ohm": .number(p.windingOhm)
+                    ])
+                ])
+            }
+
+            // 5. Thermal self-heating model (resistor/diode/npn/pnp)
+            if let th = part.simulation.thermal, ["resistor", "diode", "npn", "pnp"].contains(comp.kind) {
+                _ = await runCommand("thermal.configure", params: [
+                    "id": .string(cid),
+                    "enabled": .bool(true),
+                    "parameters": .object([
+                        "version": .string("elab.electrothermal.v1"),
+                        "ambient_c": .number(25.0),
+                        "self_heating": .bool(true),
+                        "thermal_resistance_k_per_w": .number(th.rthJAKPerW),
+                        "thermal_capacitance_j_per_k": .number(th.cthJPerK),
+                        "resistance_coefficient_per_k": .number(th.alphaPerK)
+                    ])
+                ])
+            }
+        }
+
+        // Update PCB footprint style & real part package if this component is already on the PCB
+        if let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == cid }) {
+            pcbLayout.placements[idx].footprintStyle = part.packageCode.mountingStyle
+            pcbLayout.placements[idx].realPartID = part.id
+            savePhysicalLayouts()
+        }
+
+        notify("Assigned \(part.mpn) (\(part.packageCode.rawValue)) to \(cid)")
+    }
+
+    func clearRealPart(forComponentID cid: String) {
+        assignedRealParts.removeValue(forKey: cid)
+        if let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == cid }) {
+            pcbLayout.placements[idx].realPartID = nil
+        }
+        savePhysicalLayouts()
+        notify("Reset \(cid) to generic part")
     }
 
     func autoBuildBreadboard() {

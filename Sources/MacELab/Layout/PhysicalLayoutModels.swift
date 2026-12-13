@@ -154,6 +154,162 @@ enum PhysicalFootprintLibrary {
         footprint(kind: comp.kind, terminals: comp.terminals, style: style)
     }
 
+    /// Resolves the best footprint for a placed PCB component (using its assigned real part package & pinout when set).
+    static func footprint(for comp: ComponentModel, placement: PCBPlacement) -> FootprintSpec {
+        if let pid = placement.realPartID, let realPart = CuratedRealPartLibrary.partByID[pid] {
+            return footprint(for: comp, realPart: realPart)
+        }
+        return footprint(for: comp, style: placement.footprintStyle)
+    }
+
+    /// Resolves an exact IPC-accurate SMD or THT footprint with real pin-to-terminal mapping from a `RealPartSpec`.
+    static func footprint(for comp: ComponentModel, realPart: RealPartSpec) -> FootprintSpec {
+        let terms = comp.terminals.isEmpty ? ["1", "2"] : comp.terminals
+
+        // Helper: map physical pin number -> ELab terminal name matching comp.terminals cleanly
+        func terminal(forPin pinNum: Int, fallbackIndex: Int) -> String {
+            if let mapped = realPart.pinout.first(where: { $0.pinNumber == pinNum })?.terminalName {
+                if let exact = terms.first(where: { $0.lowercased() == mapped.lowercased() }) {
+                    return exact
+                }
+                // Fuzzy match common aliases (e.g., "a"/"b" vs "1"/"2", "in_pos" vs "noninverting")
+                let lower = mapped.lowercased()
+                if lower == "anode", let t = terms.first(where: { $0.lowercased().contains("anod") || $0 == "+" || $0 == "positive" }) { return t }
+                if lower == "cathode", let t = terms.first(where: { $0.lowercased().contains("cath") || $0 == "-" || $0 == "negative" }) { return t }
+                if lower == "base", let t = terms.first(where: { $0.lowercased().hasPrefix("b") }) { return t }
+                if lower == "collector", let t = terms.first(where: { $0.lowercased().hasPrefix("c") }) { return t }
+                if lower == "emitter", let t = terms.first(where: { $0.lowercased().hasPrefix("e") }) { return t }
+                if lower == "gate", let t = terms.first(where: { $0.lowercased().hasPrefix("g") }) { return t }
+                if lower == "drain", let t = terms.first(where: { $0.lowercased().hasPrefix("d") }) { return t }
+                if lower == "source", let t = terms.first(where: { $0.lowercased().hasPrefix("s") }) { return t }
+                if lower == "in", let t = terms.first(where: { $0.lowercased().hasPrefix("in") }) { return t }
+                if lower == "out", let t = terms.first(where: { $0.lowercased().hasPrefix("out") }) { return t }
+                if lower == "gnd", let t = terms.first(where: { $0.lowercased().contains("gnd") || $0.lowercased().contains("ground") || $0.lowercased().contains("adj") }) { return t }
+            }
+            return terms[safe: fallbackIndex] ?? "\(pinNum)"
+        }
+
+        let t1 = terminal(forPin: 1, fallbackIndex: 0)
+        let t2 = terminal(forPin: 2, fallbackIndex: 1)
+        let t3 = terminal(forPin: 3, fallbackIndex: 2)
+        let art: PhysicalArtworkKind = {
+            switch realPart.category {
+            case .resistor: return .axialResistor
+            case .capacitor: return realPart.packageCode == .smdElec6x5 || realPart.packageCode == .smdElec8x10 || realPart.packageCode == .radialCap ? .radialCapacitor : .ceramicCapacitor
+            case .inductor: return .inductor
+            case .diode: return .diode
+            case .led: return .led
+            case .bjt, .mosfetJfet, .regulator:
+                return (realPart.packageCode == .dpak || realPart.packageCode == .d2pak || realPart.packageCode == .sot223 || realPart.packageCode == .to220) ? .to220Power : .to92Transistor
+            case .opampAnalog, .logicTimer: return .dipIC
+            }
+        }()
+
+        switch realPart.packageCode {
+        case .r0402:
+            return twoPin("SMD_0402", "\(realPart.mpn) (0402)", .smd, 1.6, 0.8, art, 2, t1, t2, halfX: 0.5, padW: 0.6, padH: 0.7)
+        case .r0603:
+            return twoPin("SMD_0603", "\(realPart.mpn) (0603)", .smd, 2.3, 1.2, art, 2, t1, t2, halfX: 0.75, padW: 0.8, padH: 0.95)
+        case .r0805:
+            return twoPin("SMD_0805", "\(realPart.mpn) (0805)", .smd, 3.1, 1.6, art, 3, t1, t2, halfX: 0.95, padW: 1.0, padH: 1.3)
+        case .r1206:
+            return twoPin("SMD_1206", "\(realPart.mpn) (1206)", .smd, 4.4, 2.0, art, 3, t1, t2, halfX: 1.5, padW: 1.15, padH: 1.75)
+        case .r2512:
+            return twoPin("SMD_2512", "\(realPart.mpn) (2512 1W)", .smd, 7.6, 3.6, art, 4, t1, t2, halfX: 2.9, padW: 1.6, padH: 3.2)
+        case .smdElec6x5:
+            return twoPin("SMD_Elec_6.3x5.4", "\(realPart.mpn) (6.3×5.4)", .smd, 7.4, 6.8, .radialCapacitor, 3, t1, t2, halfX: 2.35, padW: 2.4, padH: 1.6, sq1: true)
+        case .smdElec8x10:
+            return twoPin("SMD_Elec_8x10", "\(realPart.mpn) (8×10)", .smd, 9.6, 8.6, .radialCapacitor, 3, t1, t2, halfX: 3.1, padW: 3.0, padH: 2.0, sq1: true)
+        case .smdInd4x4:
+            return twoPin("L_SMD_4x4", "\(realPart.mpn) (4×4 mm)", .smd, 4.6, 4.2, .inductor, 2, t1, t2, halfX: 1.6, padW: 1.2, padH: 3.4)
+        case .smdInd6x6:
+            return twoPin("L_SMD_6x6", "\(realPart.mpn) (6×6 mm)", .smd, 6.5, 6.2, .inductor, 3, t1, t2, halfX: 2.4, padW: 1.5, padH: 2.6)
+        case .sod323:
+            return twoPin("D_SOD323", "\(realPart.mpn) (SOD-323)", .smd, 2.7, 1.4, .diode, 2, t1, t2, halfX: 1.05, padW: 0.7, padH: 0.8, sq1: true)
+        case .sod123:
+            return twoPin("D_SOD123", "\(realPart.mpn) (SOD-123)", .smd, 3.9, 1.8, .diode, 2, t1, t2, halfX: 1.65, padW: 0.9, padH: 1.2, sq1: true)
+        case .sma:
+            return twoPin("D_SMA", "\(realPart.mpn) (SMA)", .smd, 5.7, 2.8, .diode, 2, t1, t2, halfX: 2.0, padW: 1.5, padH: 1.8, sq1: true)
+        case .smb:
+            return twoPin("D_SMB", "\(realPart.mpn) (SMB)", .smd, 6.2, 3.8, .diode, 3, t1, t2, halfX: 2.15, padW: 1.8, padH: 2.3, sq1: true)
+        case .led0603:
+            return twoPin("LED_0603", "\(realPart.mpn) (0603 LED)", .smd, 2.3, 1.2, .led, 1, t1, t2, halfX: 0.75, padW: 0.8, padH: 0.95)
+        case .led0805:
+            return twoPin("LED_0805", "\(realPart.mpn) (0805 LED)", .smd, 3.1, 1.6, .led, 1, t1, t2, halfX: 0.95, padW: 1.0, padH: 1.3)
+        case .sot23:
+            return FootprintSpec(
+                id: "SOT-23", name: "\(realPart.mpn) (SOT-23)", style: .smd,
+                bodyWidthMM: 3.1, bodyHeightMM: 3.3, artwork: .to92Transistor, straddlesTrench: false, breadboardSpanCols: 2,
+                pads: [
+                    FootprintPad(terminalName: t1, pinNumber: 1, xMM: -0.95, yMM: 1.1, drillMM: 0, padWidthMM: 0.8, padHeightMM: 0.9, isSquare: false, isSMD: true),
+                    FootprintPad(terminalName: t2, pinNumber: 2, xMM: 0.95, yMM: 1.1, drillMM: 0, padWidthMM: 0.8, padHeightMM: 0.9, isSquare: false, isSMD: true),
+                    FootprintPad(terminalName: t3, pinNumber: 3, xMM: 0, yMM: -1.1, drillMM: 0, padWidthMM: 0.8, padHeightMM: 0.9, isSquare: false, isSMD: true)
+                ]
+            )
+        case .sot23_5:
+            return FootprintSpec(
+                id: "SOT-23-5", name: "\(realPart.mpn) (SOT-23-5)", style: .smd,
+                bodyWidthMM: 3.1, bodyHeightMM: 3.3, artwork: .dipIC, straddlesTrench: false, breadboardSpanCols: 2,
+                pads: (0..<min(5, terms.count)).map { idx in
+                    let isTop = idx >= 3
+                    let x = isTop ? (idx == 3 ? 0.95 : -0.95) : Double(idx - 1) * 0.95
+                    let y = isTop ? -1.2 : 1.2
+                    return FootprintPad(terminalName: terminal(forPin: idx + 1, fallbackIndex: idx), pinNumber: idx + 1, xMM: x, yMM: y, drillMM: 0, padWidthMM: 0.6, padHeightMM: 1.0, isSquare: false, isSMD: true)
+                }
+            )
+        case .sot223:
+            return FootprintSpec(
+                id: "SOT-223", name: "\(realPart.mpn) (SOT-223)", style: .smd,
+                bodyWidthMM: 6.7, bodyHeightMM: 7.2, artwork: .to220Power, straddlesTrench: false, breadboardSpanCols: 3,
+                pads: [
+                    FootprintPad(terminalName: t1, pinNumber: 1, xMM: -2.3, yMM: 3.0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.8, isSquare: false, isSMD: true),
+                    FootprintPad(terminalName: t2, pinNumber: 2, xMM: 0, yMM: -2.9, drillMM: 0, padWidthMM: 3.3, padHeightMM: 2.0, isSquare: false, isSMD: true),
+                    FootprintPad(terminalName: t3, pinNumber: 3, xMM: 2.3, yMM: 3.0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.8, isSquare: false, isSMD: true)
+                ]
+            )
+        case .dpak, .d2pak:
+            let scale = realPart.packageCode == .d2pak ? 1.38 : 1.0
+            return FootprintSpec(
+                id: realPart.packageCode == .d2pak ? "TO-263_D2PAK" : "TO-252_DPAK",
+                name: "\(realPart.mpn) (\(realPart.packageCode.rawValue))", style: .smd,
+                bodyWidthMM: 6.8 * scale, bodyHeightMM: 8.0 * scale, artwork: .to220Power, straddlesTrench: false, breadboardSpanCols: 3,
+                pads: [
+                    FootprintPad(terminalName: t1, pinNumber: 1, xMM: -2.28 * scale, yMM: 2.8 * scale, drillMM: 0, padWidthMM: 1.3 * scale, padHeightMM: 2.1 * scale, isSquare: false, isSMD: true),
+                    FootprintPad(terminalName: t2, pinNumber: 2, xMM: 0, yMM: -1.7 * scale, drillMM: 0, padWidthMM: 5.4 * scale, padHeightMM: 3.4 * scale, isSquare: false, isSMD: true),
+                    FootprintPad(terminalName: t3, pinNumber: 3, xMM: 2.28 * scale, yMM: 2.8 * scale, drillMM: 0, padWidthMM: 1.3 * scale, padHeightMM: 2.1 * scale, isSquare: false, isSMD: true)
+                ]
+            )
+        case .soic8, .tssop8, .soic14, .soic16:
+            let orderedTerms: [String] = {
+                if !realPart.pinout.isEmpty {
+                    var seen = Set<String>()
+                    var mapped = realPart.pinout.sorted(by: { $0.pinNumber < $1.pinNumber }).map { pin in
+                        terminal(forPin: pin.pinNumber, fallbackIndex: max(0, pin.pinNumber - 1))
+                    }.filter { seen.insert($0).inserted }
+                    for t in terms where !seen.contains(t) { mapped.append(t) }
+                    return mapped
+                }
+                return terms
+            }()
+            return dualRowFootprint(id: realPart.packageCode.rawValue, name: "\(realPart.mpn) (\(realPart.packageCode.rawValue))", terminals: orderedTerms, artwork: .dipIC, smd: true)
+        case .to92, .to220:
+            let isPower = realPart.packageCode == .to220
+            return FootprintSpec(
+                id: isPower ? "TO-220_Vertical" : "TO-92_Inline",
+                name: "\(realPart.mpn) (\(realPart.packageCode.rawValue))", style: .tht,
+                bodyWidthMM: isPower ? 10.2 : 5.6, bodyHeightMM: isPower ? 4.6 : 4.2,
+                artwork: isPower ? .to220Power : .to92Transistor, straddlesTrench: false, breadboardSpanCols: 2,
+                pads: [
+                    FootprintPad(terminalName: t1, pinNumber: 1, xMM: -pitchMM, yMM: 0, drillMM: isPower ? 1.0 : 0.8, padWidthMM: isPower ? 2.0 : 1.7, padHeightMM: isPower ? 2.0 : 1.7, isSquare: true, isSMD: false),
+                    FootprintPad(terminalName: t2, pinNumber: 2, xMM: 0, yMM: 0, drillMM: isPower ? 1.0 : 0.8, padWidthMM: isPower ? 2.0 : 1.7, padHeightMM: isPower ? 2.0 : 1.7, isSquare: false, isSMD: false),
+                    FootprintPad(terminalName: t3, pinNumber: 3, xMM: pitchMM, yMM: 0, drillMM: isPower ? 1.0 : 0.8, padWidthMM: isPower ? 2.0 : 1.7, padHeightMM: isPower ? 2.0 : 1.7, isSquare: false, isSMD: false)
+                ]
+            )
+        default:
+            return footprint(kind: comp.kind, terminals: terms, style: realPart.packageCode.mountingStyle)
+        }
+    }
+
     static func footprint(kind: String, terminals: [String], style: FootprintStyle = .tht) -> FootprintSpec {
         let terms = terminals.isEmpty ? ["1", "2"] : terminals
         let t0 = terms[safe: 0] ?? "1", t1 = terms[safe: 1] ?? "2"
@@ -712,6 +868,8 @@ struct PCBPlacement: Codable, Identifiable, Equatable, Sendable {
     var side: PCBBoardSide
     /// Auto-de-clashed silkscreen reference designator offset relative to (xMM, yMM).
     var silkscreenOffsetMM: PCBPointMM?
+    /// Optional real part ID from `RealPartCatalog` / `PartsBinStore` driving exact SMD package & pin mapping.
+    var realPartID: String?
 
     init(
         componentID: String,
@@ -720,7 +878,8 @@ struct PCBPlacement: Codable, Identifiable, Equatable, Sendable {
         rotationDeg: Int,
         footprintStyle: FootprintStyle,
         side: PCBBoardSide = .front,
-        silkscreenOffsetMM: PCBPointMM? = nil
+        silkscreenOffsetMM: PCBPointMM? = nil,
+        realPartID: String? = nil
     ) {
         self.componentID = componentID
         self.xMM = xMM
@@ -729,6 +888,7 @@ struct PCBPlacement: Codable, Identifiable, Equatable, Sendable {
         self.footprintStyle = footprintStyle
         self.side = side
         self.silkscreenOffsetMM = silkscreenOffsetMM
+        self.realPartID = realPartID
     }
 
     init(from decoder: Decoder) throws {
@@ -740,6 +900,7 @@ struct PCBPlacement: Codable, Identifiable, Equatable, Sendable {
         footprintStyle = try c.decode(FootprintStyle.self, forKey: .footprintStyle)
         side = try c.decodeIfPresent(PCBBoardSide.self, forKey: .side) ?? .front
         silkscreenOffsetMM = try c.decodeIfPresent(PCBPointMM.self, forKey: .silkscreenOffsetMM)
+        realPartID = try c.decodeIfPresent(String.self, forKey: .realPartID)
     }
 }
 
@@ -967,6 +1128,7 @@ struct SmartBOMRow: Identifiable, Equatable, Sendable {
 struct SavedPhysicalBundle: Codable, Sendable {
     var breadboard: BreadboardLayout
     var pcb: PCBLayout
+    var realParts: [String: String]? = nil
 }
 
 enum PhysicalLayoutStorage {

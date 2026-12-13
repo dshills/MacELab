@@ -2623,4 +2623,60 @@ final class MacELabTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(ampReport.stages.count, 4, "Class-AB amp should break into split power, preamp, VAS/bias, output, and load stages")
         XCTAssertEqual(Set(ampReport.stages.flatMap(\.componentIDs)), Set(store.snapshot?.components.map(\.id) ?? []), "All 41 Class-AB parts must be accounted for across stages")
     }
+
+    @MainActor
+    func testRealPartCatalogAndMyPartsBinPersistence() async throws {
+        // 1. Offline SMD-first curated catalog coverage
+        let catalog = CuratedRealPartLibrary.allBundledParts
+        XCTAssertGreaterThanOrEqual(catalog.count, 110, "Offline curated catalog should contain 110+ real SMD & THT parts")
+        XCTAssertGreaterThanOrEqual(catalog.filter(\.isSMD).count, 100, "SMD-first catalog should provide 100+ SMD parts")
+        XCTAssertNotNil(catalog.first(where: { $0.mpn == "MMBT3904" && $0.packageCode == .sot23 && $0.simulation.bipolar != nil }))
+        XCTAssertNotNil(catalog.first(where: { $0.mpn == "TL072IDR" && $0.packageCode == .soic8 && $0.simulation.opamp != nil }))
+        XCTAssertNotNil(catalog.first(where: { $0.mpn == "MJD31CT4G" && $0.packageCode == .dpak }))
+        XCTAssertNotNil(catalog.first(where: { $0.mpn == "AMS1117-3.3" && $0.packageCode == .sot223 }))
+
+        // 2. Verify pinout truth difference: 2N3904 (E-B-C) vs BC547B (C-B-E) vs MMBT3904 SOT-23 (B-E-C)
+        let q3904 = try XCTUnwrap(catalog.first(where: { $0.mpn == "2N3904" }))
+        let q547 = try XCTUnwrap(catalog.first(where: { $0.mpn == "BC547B" }))
+        let qMMBT = try XCTUnwrap(catalog.first(where: { $0.mpn == "MMBT3904" }))
+        XCTAssertEqual(q3904.pinout.map(\.terminalName), ["emitter", "base", "collector"])
+        XCTAssertEqual(q547.pinout.map(\.terminalName), ["collector", "base", "emitter"])
+        XCTAssertEqual(qMMBT.pinout.map(\.terminalName), ["base", "emitter", "collector"])
+
+        // 3. My Parts Bin starter-kit stocking & disk persistence across reloads
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-partsbin-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let bin1 = PartsBinStore(dataDirectory: tmpDir)
+        XCTAssertEqual(bin1.totalBinPartTypes, 0)
+        let r0805Kit = try XCTUnwrap(CuratedRealPartLibrary.starterKits.first(where: { $0.id == "kit-0805-resistors" }))
+        bin1.applyStarterKit(r0805Kit)
+        XCTAssertEqual(bin1.totalBinPartTypes, r0805Kit.partIDs.count)
+        bin1.setBinEntry(partID: "smd-bjt-mmbt3904", quantity: 42, location: "SMD Tray A1", notes: "Main reel")
+
+        // Reload fresh store from disk -> verify persistence
+        let bin2 = PartsBinStore(dataDirectory: tmpDir)
+        XCTAssertEqual(bin2.quantityInBin(partID: "smd-bjt-mmbt3904"), 42)
+        XCTAssertEqual(bin2.entry(for: "smd-bjt-mmbt3904")?.locationLabel, "SMD Tray A1")
+        XCTAssertEqual(bin2.totalBinPartTypes, r0805Kit.partIDs.count + 1)
+
+        // 4. Live fit evaluation catches 0805 overload vs 2512 safe fit
+        let hotR = ComponentModel(
+            id: "R1", kind: "resistor", name: "Resistor", terminals: ["a", "b"],
+            position: ELabPoint(x: 0, y: 0), value: 10, unit: "Ω", model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let hotNet = PhysicalNetInfo(
+            terminalToNet: [:], netToTerminals: [:], groundNetID: nil, supplyNetID: nil,
+            netPeakCurrentA: [:], componentPowerW: ["R1": 0.45]
+        )
+        let r0805_10 = try XCTUnwrap(bin2.part(id: "smd-r-0805-10r"))
+        let r2512_10 = try XCTUnwrap(bin2.part(id: "smd-r-2512-10r"))
+        XCTAssertEqual(RealPartFitEvaluator.evaluate(part: r0805_10, for: hotR, snapshot: nil, netInfo: hotNet).severity, .overload)
+        XCTAssertEqual(RealPartFitEvaluator.evaluate(part: r2512_10, for: hotR, snapshot: nil, netInfo: hotNet).severity, .excellent)
+    }
 }

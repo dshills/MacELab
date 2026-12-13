@@ -547,6 +547,10 @@ struct MainWorkbenchView: View {
                     CircuitExplainerPopover(store: store, palette: palette)
                 }
 
+                headerButton("Bin", icon: "shippingbox", iconOnly: compact) {
+                    store.activeModal = .partsBin()
+                }
+
                 headerButton("Projects", icon: "folder", iconOnly: compact) {
                     store.activeModal = .projects
                 }
@@ -870,6 +874,8 @@ struct MainWorkbenchView: View {
             SmartBOMSheet(store: store)
         case .labReport:
             LabReportSheet(store: store)
+        case .partsBin(let cid):
+            PartsBinManagerSheet(store: store, assigningToComponentID: cid)
         }
     }
 }
