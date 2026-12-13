@@ -469,6 +469,59 @@ struct PCBInspectorView: View {
             .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
         }
 
+        // Datasheet Thermal, Derating & Physics Findings (with 1-Click Package Step-Up)
+        if !report.findings.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                sectionTitle("THERMAL & RELIABILITY AUDIT (\(report.findings.count))")
+                ForEach(report.findings.prefix(8)) { f in
+                    let isErr = f.severity == "error"
+                    VStack(alignment: .leading, spacing: 5) {
+                        Button {
+                            if let cid = f.componentID { store.selectObject(cid) }
+                            if let loc = f.locationMM { store.focusPCB(at: loc) }
+                        } label: {
+                            HStack(alignment: .top, spacing: 7) {
+                                Image(systemName: isErr ? "flame.fill" : "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(isErr ? palette.danger : palette.warning)
+                                    .padding(.top, 1)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(f.title)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                        .multilineTextAlignment(.leading)
+                                    Text(f.action)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        if let upID = f.suggestedUpgradePartID,
+                           let cid = f.componentID,
+                           let upgradePart = binStore.part(id: upID) {
+                            Button {
+                                Task { await store.assignRealPart(upgradePart, toComponentID: cid) }
+                            } label: {
+                                Label("Step Up → \(upgradePart.mpn) (\(upgradePart.packageCode.rawValue))", systemImage: "arrow.up.circle.fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                        }
+                    }
+                    .padding(7)
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+            .padding(10)
+            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
+        }
+
         // Clickable DRC Violations
         VStack(alignment: .leading, spacing: 6) {
             sectionTitle("DRC CHECKS (\(violations.count))")

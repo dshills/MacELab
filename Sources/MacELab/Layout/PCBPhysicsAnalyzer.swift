@@ -116,6 +116,7 @@ struct PCBPhysicsFinding: Identifiable, Equatable, Sendable {
     let action: String
     let locationMM: PCBPointMM?
     let componentID: String?
+    var suggestedUpgradePartID: String? = nil
 }
 
 struct PCBMatchedPair: Identifiable, Equatable, Sendable {
@@ -552,7 +553,11 @@ enum PCBPhysicsAnalyzer {
             let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
 
             let nearbyThermalVias = thermalVias.filter { hypot($0.xMM - pl.xMM, $0.yMM - pl.yMM) <= max(fp.bodyWidthMM, fp.bodyHeightMM) * 0.75 + 2.5 }.count
+            let realPart = pl.realPartID.flatMap { CuratedRealPartLibrary.partByID[$0] }
             let baseThetaJA: Double = {
+                if let datasheetRth = realPart?.ratings.rthJA, datasheetRth > 0 {
+                    return datasheetRth
+                }
                 switch fp.artwork {
                 case .to220Power:     return 58.0
                 case .to92Transistor: return pl.footprintStyle == .smd ? 210.0 : 165.0
@@ -707,6 +712,88 @@ enum PCBPhysicsAnalyzer {
                         componentID: other.componentID
                     ))
                 }
+            }
+        }
+
+        // 4a-real. Datasheet-Driven Real Part Thermal Tj & Capacitor 70% Voltage Derating DRC
+        var compWorkingV: [String: Double] = [:]
+        if let wires = snap.display?.wires {
+            var perCompV: [String: [Double]] = [:]
+            for w in wires {
+                guard let v = w.voltage, v.isFinite else { continue }
+                for ep in [w.from, w.to].compactMap({ $0 }) {
+                    if let dot = ep.firstIndex(of: ".") {
+                        perCompV[String(ep[..<dot]), default: []].append(v)
+                    }
+                }
+            }
+            for (cid, vs) in perCompV {
+                if let lo = vs.min(), let hi = vs.max() {
+                    compWorkingV[cid] = max(abs(hi - lo), max(abs(lo), abs(hi)))
+                }
+            }
+        }
+        for r in snap.measurementInspection?.readings ?? [] {
+            if r.probe.id.hasPrefix("v:"), let v = r.value, v.isFinite {
+                let cid = String(r.probe.id.dropFirst(2))
+                compWorkingV[cid] = max(compWorkingV[cid] ?? 0, abs(v))
+            }
+        }
+
+        for pl in layout.placements {
+            guard let pid = pl.realPartID,
+                  let rp = CuratedRealPartLibrary.partByID[pid],
+                  let comp = compsByID[pl.componentID],
+                  let est = thermalEstimates[pl.componentID] else { continue }
+
+            let workV = compWorkingV[comp.id] ?? 0
+            let maxTj = rp.ratings.maxTjC ?? 125.0
+            let maxP = rp.ratings.maxPowerW
+
+            // Power / Junction temperature check against real datasheet limit
+            let powerOver = (maxP != nil && maxP! > 0 && est.powerW >= maxP! * 0.85)
+            let tjOver = est.estimatedTempC >= maxTj * 0.82
+            if powerOver || tjOver {
+                let upgrade = RealPartPackageUpgrader.suggestStepUp(
+                    currentPart: rp, component: comp, powerW: est.powerW, workingVoltageV: workV
+                )
+                let sev = (maxP != nil && est.powerW > maxP!) || est.estimatedTempC >= maxTj ? "error" : "warning"
+                thermalPenalty += (sev == "error" ? 18 : 8)
+                let actionText = upgrade.map { "Step up \(comp.id) to \($0.mpn) (\($0.packageCode.rawValue), \(EngineeringFormat.value($0.ratings.maxPowerW, unit: "W")) max)." }
+                    ?? "Choose a larger SMD package (1206/2512 or DPAK) with lower RθJA."
+                findings.append(PCBPhysicsFinding(
+                    code: "realpart-power-overload",
+                    category: .thermal,
+                    severity: sev,
+                    title: "\(comp.id) (\(rp.mpn) \(rp.packageCode.rawValue)): \(EngineeringFormat.value(est.powerW, unit: "W")) · Tj ≈ \(Int(est.estimatedTempC.rounded())) °C",
+                    explanation: "Exceeds safe derating for \(rp.mpn) (rated \(EngineeringFormat.value(maxP, unit: "W")), Tj_max \(Int(maxTj)) °C, RθJA \(Int(est.thetaJA.rounded())) °C/W).",
+                    action: actionText,
+                    locationMM: PCBPointMM(x: pl.xMM, y: pl.yMM),
+                    componentID: comp.id,
+                    suggestedUpgradePartID: upgrade?.id
+                ))
+            }
+
+            // Capacitor 70% working-voltage derating check (industry reliability rule for MLCC DC bias & electrolytics)
+            if rp.category == .capacitor, let vMax = rp.ratings.maxVoltageV, vMax > 0, workV >= vMax * 0.70 {
+                let upgrade = RealPartPackageUpgrader.suggestStepUp(
+                    currentPart: rp, component: comp, powerW: est.powerW, workingVoltageV: workV
+                )
+                let sev = workV >= vMax ? "error" : "warning"
+                let pct = Int(((workV / vMax) * 100).rounded())
+                let actionText = upgrade.map { "Step up \(comp.id) to \($0.mpn) (\(Int($0.ratings.maxVoltageV ?? 50)) V rated) for ≥30% voltage derating." }
+                    ?? "Replace \(comp.id) with a higher-voltage capacitor (≥ \(Int(ceil(workV * 1.5))) V)."
+                findings.append(PCBPhysicsFinding(
+                    code: "realpart-cap-derating",
+                    category: .thermal,
+                    severity: sev,
+                    title: "\(comp.id) (\(rp.mpn)) at \(pct)% of \(Int(vMax)) V rating (\(EngineeringFormat.value(workV, unit: "V")))",
+                    explanation: "Capacitors operated above 70% of rated voltage lose capacitance (MLCC DC bias) and suffer shortened lifespan.",
+                    action: actionText,
+                    locationMM: PCBPointMM(x: pl.xMM, y: pl.yMM),
+                    componentID: comp.id,
+                    suggestedUpgradePartID: upgrade?.id
+                ))
             }
         }
 

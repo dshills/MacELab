@@ -131,3 +131,63 @@ enum RealPartAutoAssigner {
         )
     }
 }
+
+// MARK: - 1-Click Package Step-Up Recommender (0603→0805→1206→2512, SOT-23→DPAK, 16V→50V)
+
+enum RealPartPackageUpgrader {
+    static func suggestStepUp(
+        currentPart: RealPartSpec,
+        component: ComponentModel,
+        powerW: Double,
+        workingVoltageV: Double,
+        peakCurrentA: Double = 0,
+        allParts: [RealPartSpec] = CuratedRealPartLibrary.allBundledParts
+    ) -> RealPartSpec? {
+        let normalizedKind = component.kind.lowercased()
+        let curP = currentPart.ratings.maxPowerW ?? 0
+        let curV = currentPart.ratings.maxVoltageV ?? 0
+        let curI = currentPart.ratings.maxCurrentA ?? 0
+        let curRth = currentPart.ratings.rthJA ?? 250
+
+        let candidates = allParts.filter { cand in
+            guard cand.id != currentPart.id else { return false }
+            let kindOK = cand.compatibleKinds.contains(normalizedKind)
+                || (normalizedKind.contains("led") && cand.category == .led)
+            guard kindOK else { return false }
+            // Must keep nominal value close for fixed-value passives
+            if let curVal = currentPart.fixedValue ?? component.value, curVal > 0,
+               let candVal = cand.fixedValue, candVal > 0 {
+                let ratio = max(curVal, candVal) / min(curVal, candVal)
+                if ratio > 1.25 { return false }
+            }
+            // Must actually improve whichever rating is stressed!
+            let improvesPower = (cand.ratings.maxPowerW ?? 0) > max(curP, powerW * 1.25)
+                || (cand.ratings.rthJA ?? 999) < curRth * 0.80
+            let improvesVoltage = (cand.ratings.maxVoltageV ?? 0) > max(curV, workingVoltageV * 1.45)
+            let improvesCurrent = (cand.ratings.maxCurrentA ?? 0) > max(curI, peakCurrentA * 1.25)
+
+            if currentPart.category == .capacitor && workingVoltageV >= curV * 0.70 {
+                return improvesVoltage
+            }
+            if powerW > 0 && curP > 0 && powerW >= curP * 0.72 {
+                return improvesPower
+            }
+            if workingVoltageV > 0 && curV > 0 && workingVoltageV >= curV * 0.75 {
+                return improvesVoltage
+            }
+            if peakCurrentA > 0 && curI > 0 && peakCurrentA >= curI * 0.75 {
+                return improvesCurrent
+            }
+            return improvesPower || improvesVoltage || improvesCurrent
+        }
+
+        // Prefer SMD parts, then smallest sufficient step-up (lowest price / smallest safe footprint)
+        return candidates.sorted { a, b in
+            if a.isSMD != b.isSMD { return a.isSMD && !b.isSMD }
+            let aSafe = (a.ratings.maxPowerW ?? .infinity) >= powerW * 1.35 && (a.ratings.maxVoltageV ?? .infinity) >= workingVoltageV * 1.4
+            let bSafe = (b.ratings.maxPowerW ?? .infinity) >= powerW * 1.35 && (b.ratings.maxVoltageV ?? .infinity) >= workingVoltageV * 1.4
+            if aSafe != bSafe { return aSafe && !bSafe }
+            return a.typicalUnitPriceUSD < b.typicalUnitPriceUSD
+        }.first
+    }
+}

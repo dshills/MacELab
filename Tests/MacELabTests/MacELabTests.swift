@@ -3076,4 +3076,68 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(bin.quantityInBin(partID: "smd-r-0805-10k"), 4)
         XCTAssertEqual(bin.quantityInBin(partID: "smd-bjt-mmbt3904"), 10)
     }
+
+    @MainActor
+    func testDatasheetThermalDeratingDRCAndOneClickPackageStepUp() throws {
+        // 1. Hot 0603 resistor (0.1W, RthJA 310 C/W) dissipating 0.35W + 16V 0603 cap on a 15V rail
+        let r1 = ComponentModel(
+            id: "R1", kind: "resistor", name: "Resistor", terminals: ["a", "b"],
+            position: ELabPoint(x: 0, y: 0), value: 100, unit: "Ω", model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let c1 = ComponentModel(
+            id: "C1", kind: "capacitor", name: "Capacitor", terminals: ["a", "b"],
+            position: ELabPoint(x: 60, y: 0), value: 10e-6, unit: "F", model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let wireDisplay = [
+            WireDisplay(id: "w1", from: "C1.a", to: "R1.a", voltage: 15.0, current: 0.06, state: nil, reason: nil, color: nil),
+            WireDisplay(id: "w2", from: "C1.b", to: "R1.b", voltage: 0.0, current: 0.06, state: nil, reason: nil, color: nil)
+        ]
+        let disp = CircuitDisplay(
+            preferences: DisplayPreferences(voltageColor: true, voltageRange: 15, currentCues: true, currentMotion: false, reducedMotion: false, direction: "conventional"),
+            time: 0, animate: false, wires: wireDisplay
+        )
+        let snap = WorkbenchSnapshot(
+            display: disp,
+            document: DocumentState(dirty: false, generation: 1),
+            commandRevision: 1, revision: 1,
+            components: [r1, c1], wires: [], status: "ready", paused: false, canUndo: false, canRedo: false
+        )
+        let netInfo = PhysicalNetInfo(
+            terminalToNet: ["R1.a": "VCC", "R1.b": "GND", "C1.a": "VCC", "C1.b": "GND"],
+            netToTerminals: ["VCC": ["R1.a", "C1.a"], "GND": ["R1.b", "C1.b"]],
+            groundNetID: "GND", supplyNetID: "VCC",
+            netPeakCurrentA: ["VCC": 0.06],
+            componentPowerW: ["R1": 0.35, "C1": 0.001]
+        )
+        var pcb = PCBLayout()
+        pcb.widthMM = 60; pcb.heightMM = 40
+        pcb.groundPourEnabled = false
+        pcb.placements = [
+            PCBPlacement(componentID: "R1", xMM: 20, yMM: 20, rotationDeg: 0, footprintStyle: .smd, side: .front, realPartID: "smd-r-0603-100r"),
+            PCBPlacement(componentID: "C1", xMM: 40, yMM: 20, rotationDeg: 0, footprintStyle: .smd, side: .front, realPartID: "smd-c-0603-10u")
+        ]
+
+        let report = PCBPhysicsAnalyzer.analyze(layout: pcb, snapshot: snap, precomputedNetInfo: netInfo)
+        // Verify R1 uses exact RC0603 RthJA (310 C/W) -> Tj >= 25 + 0.35 * 310 = 133.5 C!
+        let rEst = try XCTUnwrap(report.thermalEstimates["R1"])
+        XCTAssertEqual(rEst.thetaJA, 310.0, accuracy: 1.0, "Thermal analyzer must use exact RC0603 datasheet RthJA = 310 C/W")
+        XCTAssertGreaterThan(rEst.estimatedTempC, 130.0)
+
+        // Verify both overload finding & 70% capacitor voltage derating finding include 1-click Step-Up upgrades!
+        let pFinding = try XCTUnwrap(report.findings.first(where: { $0.code == "realpart-power-overload" && $0.componentID == "R1" }))
+        let pUpgradeID = try XCTUnwrap(pFinding.suggestedUpgradePartID, "Overloaded 0603 resistor must suggest a 1-click step-up package")
+        let pUpgrade = try XCTUnwrap(CuratedRealPartLibrary.partByID[pUpgradeID])
+        XCTAssertEqual(pUpgrade.packageCode, .r2512, "0.35 W load on 100 Ω resistor must step up to 1 W 2512 SMD package")
+
+        let cFinding = try XCTUnwrap(report.findings.first(where: { $0.code == "realpart-cap-derating" && $0.componentID == "C1" }))
+        let cUpgradeID = try XCTUnwrap(cFinding.suggestedUpgradePartID, "16V cap at 15V must suggest a higher-voltage capacitor upgrade")
+        let cUpgrade = try XCTUnwrap(CuratedRealPartLibrary.partByID[cUpgradeID])
+        XCTAssertGreaterThanOrEqual(cUpgrade.ratings.maxVoltageV ?? 0, 25.0)
+    }
 }
