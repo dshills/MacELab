@@ -399,7 +399,10 @@ enum CuratedRealPartLibrary {
                 compatibleKinds: ["diode"], summary: "Fast switching SMD signal diode (100 V, 300 mA, 4 ns trr) — SMD version of 1N4148.",
                 packageCode: .sod123, fixedValue: nil, fixedUnit: nil, pinout: diodePins,
                 ratings: RealPartRatings(maxVoltageV: 100, maxCurrentA: 0.3, maxPowerW: 0.4, rthJA: 312, maxTjC: 150, materialNote: "Fast Silicon Switching"),
-                simulation: RealPartSimulationProfile(thermal: RealThermalPreset(rthJAKPerW: 312, cthJPerK: 0.008, alphaPerK: 0)),
+                simulation: RealPartSimulationProfile(
+                    diode: RealDiodePreset(saturationCurrentA: 2.5e-9, emissionCoeff: 1.75, seriesResistanceOhm: 0.57),
+                    thermal: RealThermalPreset(rthJAKPerW: 312, cthJPerK: 0.008, alphaPerK: 0)
+                ),
                 lcscCode: "C81598", typicalUnitPriceUSD: 0.015, tags: ["JLCPCB Basic", "SMD Staple", "SOD-123"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
@@ -407,7 +410,10 @@ enum CuratedRealPartLibrary {
                 compatibleKinds: ["diode"], summary: "1000 V, 1 A general-purpose SMD rectifier diode — SMD equivalent of 1N4007.",
                 packageCode: .sma, fixedValue: nil, fixedUnit: nil, pinout: diodePins,
                 ratings: RealPartRatings(maxVoltageV: 1000, maxCurrentA: 1.0, maxPowerW: 1.2, rthJA: 95, maxTjC: 150, materialNote: "1 A Rectifier (1N4007 SMD)"),
-                simulation: RealPartSimulationProfile(thermal: RealThermalPreset(rthJAKPerW: 95, cthJPerK: 0.025, alphaPerK: 0)),
+                simulation: RealPartSimulationProfile(
+                    diode: RealDiodePreset(saturationCurrentA: 1.4e-8, emissionCoeff: 1.98, seriesResistanceOhm: 0.042),
+                    thermal: RealThermalPreset(rthJAKPerW: 95, cthJPerK: 0.025, alphaPerK: 0)
+                ),
                 lcscCode: "C2480", typicalUnitPriceUSD: 0.025, tags: ["JLCPCB Basic", "Rectifier", "SMA"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
@@ -415,7 +421,10 @@ enum CuratedRealPartLibrary {
                 compatibleKinds: ["schottky", "diode"], summary: "40 V, 1 A low-Vf Schottky barrier diode (Vf ~0.45 V) — ideal for flyback & reverse polarity protection.",
                 packageCode: .sma, fixedValue: nil, fixedUnit: nil, pinout: diodePins,
                 ratings: RealPartRatings(maxVoltageV: 40, maxCurrentA: 1.0, maxPowerW: 1.0, rthJA: 100, maxTjC: 125, materialNote: "Schottky Vf ≈ 0.45 V"),
-                simulation: RealPartSimulationProfile(thermal: RealThermalPreset(rthJAKPerW: 100, cthJPerK: 0.02, alphaPerK: 0)),
+                simulation: RealPartSimulationProfile(
+                    diode: RealDiodePreset(saturationCurrentA: 1.5e-5, emissionCoeff: 1.08, seriesResistanceOhm: 0.14),
+                    thermal: RealThermalPreset(rthJAKPerW: 100, cthJPerK: 0.02, alphaPerK: 0)
+                ),
                 lcscCode: "C2480", typicalUnitPriceUSD: 0.025, tags: ["JLCPCB Basic", "Schottky", "SMA", "SMPS"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
@@ -423,7 +432,10 @@ enum CuratedRealPartLibrary {
                 compatibleKinds: ["schottky", "diode"], summary: "40 V, 3 A high-current Schottky rectifier in SMB package for buck converters & motor freewheeling.",
                 packageCode: .smb, fixedValue: nil, fixedUnit: nil, pinout: diodePins,
                 ratings: RealPartRatings(maxVoltageV: 40, maxCurrentA: 3.0, maxPowerW: 2.0, rthJA: 65, maxTjC: 150, materialNote: "3 A Power Schottky"),
-                simulation: RealPartSimulationProfile(thermal: RealThermalPreset(rthJAKPerW: 65, cthJPerK: 0.04, alphaPerK: 0)),
+                simulation: RealPartSimulationProfile(
+                    diode: RealDiodePreset(saturationCurrentA: 3.0e-5, emissionCoeff: 1.06, seriesResistanceOhm: 0.065),
+                    thermal: RealThermalPreset(rthJAKPerW: 65, cthJPerK: 0.04, alphaPerK: 0)
+                ),
                 lcscCode: "C8678", typicalUnitPriceUSD: 0.045, tags: ["JLCPCB Basic", "Power Schottky", "SMB", "SMPS"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
@@ -447,41 +459,46 @@ enum CuratedRealPartLibrary {
                 ratings: RealPartRatings(maxVoltageV: 12.0, maxCurrentA: 0.042, maxPowerW: 0.5, rthJA: 250, maxTjC: 150, tolerancePct: 5, materialNote: "12 V Zener"),
                 simulation: .none, lcscCode: "C8068", typicalUnitPriceUSD: 0.02, tags: ["Zener", "SOD-123"], source: .bundled, catalogRevision: catalogRevision
             ),
-            // 0805 SMD LEDs
+            // 0805 SMD LEDs (calibrated Shockley Vf: Red ~2.0V, Green ~2.8V, Blue/White ~3.1V)
             RealPartSpec(
                 id: "smd-led-0805-red", mpn: "KT-0805R", manufacturer: "Everlight / KENTO", category: .led,
                 compatibleKinds: ["led", "red-led"], summary: "0805 Red SMD indicator LED (Vf ≈ 2.0 V, 20 mA max).",
                 packageCode: .led0805, fixedValue: nil, fixedUnit: nil, pinout: ledPins,
                 ratings: RealPartRatings(maxVoltageV: 5.0, maxCurrentA: 0.025, maxPowerW: 0.06, maxTjC: 85, materialNote: "Red 625 nm · Vf ≈ 2.0 V"),
-                simulation: .none, lcscCode: "C84256", typicalUnitPriceUSD: 0.015, tags: ["JLCPCB Basic", "SMD Staple", "0805"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(diode: RealDiodePreset(saturationCurrentA: 1e-19, emissionCoeff: 2.0, seriesResistanceOhm: 4.0)),
+                lcscCode: "C84256", typicalUnitPriceUSD: 0.015, tags: ["JLCPCB Basic", "SMD Staple", "0805"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-led-0805-green", mpn: "KT-0805G", manufacturer: "Everlight / KENTO", category: .led,
                 compatibleKinds: ["led", "green-led"], summary: "0805 Emerald Green SMD indicator LED (Vf ≈ 2.8 V, 20 mA max).",
                 packageCode: .led0805, fixedValue: nil, fixedUnit: nil, pinout: ledPins,
                 ratings: RealPartRatings(maxVoltageV: 5.0, maxCurrentA: 0.025, maxPowerW: 0.075, maxTjC: 85, materialNote: "Green 525 nm · Vf ≈ 2.8 V"),
-                simulation: .none, lcscCode: "C2297", typicalUnitPriceUSD: 0.015, tags: ["JLCPCB Basic", "SMD Staple", "0805"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(diode: RealDiodePreset(saturationCurrentA: 1e-24, emissionCoeff: 2.1, seriesResistanceOhm: 6.0)),
+                lcscCode: "C2297", typicalUnitPriceUSD: 0.015, tags: ["JLCPCB Basic", "SMD Staple", "0805"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-led-0805-blue", mpn: "KT-0805B", manufacturer: "Everlight / KENTO", category: .led,
                 compatibleKinds: ["led", "blue-led"], summary: "0805 Blue SMD indicator LED (Vf ≈ 3.1 V, 20 mA max).",
                 packageCode: .led0805, fixedValue: nil, fixedUnit: nil, pinout: ledPins,
                 ratings: RealPartRatings(maxVoltageV: 5.0, maxCurrentA: 0.025, maxPowerW: 0.08, maxTjC: 85, materialNote: "Blue 470 nm · Vf ≈ 3.1 V"),
-                simulation: .none, lcscCode: "C2293", typicalUnitPriceUSD: 0.018, tags: ["JLCPCB Basic", "SMD Staple", "0805"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(diode: RealDiodePreset(saturationCurrentA: 1e-26, emissionCoeff: 2.15, seriesResistanceOhm: 8.0)),
+                lcscCode: "C2293", typicalUnitPriceUSD: 0.018, tags: ["JLCPCB Basic", "SMD Staple", "0805"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-led-0805-amber", mpn: "KT-0805Y", manufacturer: "Everlight / KENTO", category: .led,
                 compatibleKinds: ["led", "yellow-led"], summary: "0805 Amber/Yellow SMD indicator LED (Vf ≈ 2.0 V, 20 mA max).",
                 packageCode: .led0805, fixedValue: nil, fixedUnit: nil, pinout: ledPins,
                 ratings: RealPartRatings(maxVoltageV: 5.0, maxCurrentA: 0.025, maxPowerW: 0.06, maxTjC: 85, materialNote: "Yellow 590 nm · Vf ≈ 2.0 V"),
-                simulation: .none, lcscCode: "C2296", typicalUnitPriceUSD: 0.015, tags: ["JLCPCB Basic", "0805"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(diode: RealDiodePreset(saturationCurrentA: 1e-19, emissionCoeff: 2.0, seriesResistanceOhm: 4.5)),
+                lcscCode: "C2296", typicalUnitPriceUSD: 0.015, tags: ["JLCPCB Basic", "0805"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-led-0805-white", mpn: "KT-0805W", manufacturer: "Everlight / KENTO", category: .led,
                 compatibleKinds: ["led", "white-led"], summary: "0805 White SMD indicator LED (Vf ≈ 3.1 V, 20 mA max).",
                 packageCode: .led0805, fixedValue: nil, fixedUnit: nil, pinout: ledPins,
                 ratings: RealPartRatings(maxVoltageV: 5.0, maxCurrentA: 0.025, maxPowerW: 0.08, maxTjC: 85, materialNote: "White · Vf ≈ 3.1 V"),
-                simulation: .none, lcscCode: "C34499", typicalUnitPriceUSD: 0.02, tags: ["JLCPCB Basic", "0805"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(diode: RealDiodePreset(saturationCurrentA: 1e-26, emissionCoeff: 2.15, seriesResistanceOhm: 8.0)),
+                lcscCode: "C34499", typicalUnitPriceUSD: 0.02, tags: ["JLCPCB Basic", "0805"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-led-0603-red", mpn: "KT-0603R", manufacturer: "Everlight", category: .led,
@@ -632,42 +649,48 @@ enum CuratedRealPartLibrary {
                 compatibleKinds: ["nmos"], summary: "60 V, 300 mA classic logic-level N-MOSFET (Rds_on ~2 Ω) for level shifting & small loads.",
                 packageCode: .sot23, fixedValue: nil, fixedUnit: nil, pinout: sot23MOS,
                 ratings: RealPartRatings(maxVoltageV: 60, maxCurrentA: 0.3, maxPowerW: 0.35, rthJA: 350, maxTjC: 150, materialNote: "Vth≈2.1V · Rds(on)≈2Ω"),
-                simulation: .none, lcscCode: "C8545", typicalUnitPriceUSD: 0.018, tags: ["JLCPCB Basic", "SMD Staple", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(mosfet: RealMOSFETPreset(thresholdV: 2.1, betaAPerV2: 0.22, lambdaPerV: 0.02)),
+                lcscCode: "C8545", typicalUnitPriceUSD: 0.018, tags: ["JLCPCB Basic", "SMD Staple", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-mos-bss138", mpn: "BSS138", manufacturer: "ON Semiconductor", category: .mosfetJfet,
                 compatibleKinds: ["nmos"], summary: "50 V, 220 mA ultra-low-threshold N-MOSFET (Vth ≈ 1.3 V) — standard I2C 3.3V↔5V level shifter.",
                 packageCode: .sot23, fixedValue: nil, fixedUnit: nil, pinout: sot23MOS,
                 ratings: RealPartRatings(maxVoltageV: 50, maxCurrentA: 0.22, maxPowerW: 0.36, rthJA: 350, maxTjC: 150, materialNote: "Vth≈1.3V · Logic Level"),
-                simulation: .none, lcscCode: "C78284", typicalUnitPriceUSD: 0.022, tags: ["JLCPCB Basic", "Logic-Level", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(mosfet: RealMOSFETPreset(thresholdV: 1.3, betaAPerV2: 0.16, lambdaPerV: 0.02)),
+                lcscCode: "C78284", typicalUnitPriceUSD: 0.022, tags: ["JLCPCB Basic", "Logic-Level", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-mos-ao3400a", mpn: "AO3400A", manufacturer: "Alpha & Omega", category: .mosfetJfet,
                 compatibleKinds: ["nmos"], summary: "30 V, 5.7 A powerhouse SOT-23 N-MOSFET (Rds_on 26 mΩ @ 4.5 V) — drives motors & LED strips from 3.3 V logic.",
                 packageCode: .sot23, fixedValue: nil, fixedUnit: nil, pinout: sot23MOS,
                 ratings: RealPartRatings(maxVoltageV: 30, maxCurrentA: 5.7, maxPowerW: 1.4, rthJA: 90, maxTjC: 150, materialNote: "Vth≈1.0V · Rds(on)=26mΩ"),
-                simulation: .none, lcscCode: "C20917", typicalUnitPriceUSD: 0.035, tags: ["JLCPCB Basic", "SMD Staple", "Logic-Level", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(mosfet: RealMOSFETPreset(thresholdV: 1.0, betaAPerV2: 11.0, lambdaPerV: 0.02)),
+                lcscCode: "C20917", typicalUnitPriceUSD: 0.035, tags: ["JLCPCB Basic", "SMD Staple", "Logic-Level", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-mos-ao3401a", mpn: "AO3401A", manufacturer: "Alpha & Omega", category: .mosfetJfet,
                 compatibleKinds: ["pmos"], summary: "30 V, 4 A SOT-23 P-MOSFET (Rds_on 50 mΩ) — complementary high-side switch to AO3400A.",
                 packageCode: .sot23, fixedValue: nil, fixedUnit: nil, pinout: sot23MOS,
                 ratings: RealPartRatings(maxVoltageV: 30, maxCurrentA: 4.0, maxPowerW: 1.4, rthJA: 90, maxTjC: 150, materialNote: "P-MOS · Rds(on)=50mΩ"),
-                simulation: .none, lcscCode: "C15127", typicalUnitPriceUSD: 0.038, tags: ["JLCPCB Basic", "SMD Staple", "High-Side", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(mosfet: RealMOSFETPreset(thresholdV: 1.0, betaAPerV2: 6.0, lambdaPerV: 0.02)),
+                lcscCode: "C15127", typicalUnitPriceUSD: 0.038, tags: ["JLCPCB Basic", "SMD Staple", "High-Side", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-mos-aod4184", mpn: "AOD4184A", manufacturer: "Alpha & Omega", category: .mosfetJfet,
                 compatibleKinds: ["nmos"], summary: "40 V, 50 A DPAK SMD Power N-MOSFET (Rds_on 7 mΩ) for SMPS buck converters & H-bridges.",
                 packageCode: .dpak, fixedValue: nil, fixedUnit: nil, pinout: dpakMOS,
                 ratings: RealPartRatings(maxVoltageV: 40, maxCurrentA: 50, maxPowerW: 50, rthJA: 40, maxTjC: 175, materialNote: "Power N-MOS · 7 mΩ"),
-                simulation: .none, lcscCode: "C2769", typicalUnitPriceUSD: 0.36, tags: ["Power SMD", "SMPS", "H-Bridge", "DPAK"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(mosfet: RealMOSFETPreset(thresholdV: 1.9, betaAPerV2: 35.0, lambdaPerV: 0.01)),
+                lcscCode: "C2769", typicalUnitPriceUSD: 0.36, tags: ["Power SMD", "SMPS", "H-Bridge", "DPAK"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-mos-irlr2905", mpn: "IRLR2905ZTRPBF", manufacturer: "Infineon", category: .mosfetJfet,
                 compatibleKinds: ["nmos"], summary: "55 V, 42 A logic-level DPAK power MOSFET (Rds_on 13.5 mΩ) — SMD cousin of IRLZ44N.",
                 packageCode: .dpak, fixedValue: nil, fixedUnit: nil, pinout: dpakMOS,
                 ratings: RealPartRatings(maxVoltageV: 55, maxCurrentA: 42, maxPowerW: 40, rthJA: 40, maxTjC: 175, materialNote: "55V Logic Power N-MOS"),
-                simulation: .none, lcscCode: "C74221", typicalUnitPriceUSD: 0.65, tags: ["Power SMD", "Logic-Level", "DPAK"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(mosfet: RealMOSFETPreset(thresholdV: 1.8, betaAPerV2: 24.0, lambdaPerV: 0.01)),
+                lcscCode: "C74221", typicalUnitPriceUSD: 0.65, tags: ["Power SMD", "Logic-Level", "DPAK"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-jfet-mmbfj201", mpn: "MMBFJ201", manufacturer: "ON Semiconductor", category: .mosfetJfet,
@@ -763,21 +786,24 @@ enum CuratedRealPartLibrary {
                 compatibleKinds: ["ldo-regulator", "linear-regulator"], summary: "3.3 V, 1 A SOT-223 LDO linear regulator (1.1 V dropout, 15 V max in) — ubiquitous SMD rail staple.",
                 packageCode: .sot223, fixedValue: 3.3, fixedUnit: "V", pinout: sot223Reg,
                 ratings: RealPartRatings(maxVoltageV: 15, maxCurrentA: 1.0, maxPowerW: 1.2, rthJA: 90, maxTjC: 125, tolerancePct: 1.5, materialNote: "3.3V LDO · Dropout ~1.1V"),
-                simulation: .none, lcscCode: "C6186", typicalUnitPriceUSD: 0.06, tags: ["JLCPCB Basic", "SMD Staple", "SOT-223"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(regulator: RealRegulatorPreset(dropoutV: 1.1, outputResistanceOhm: 0.1, currentLimitA: 1.0)),
+                lcscCode: "C6186", typicalUnitPriceUSD: 0.06, tags: ["JLCPCB Basic", "SMD Staple", "SOT-223"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-reg-ams1117-5v0", mpn: "AMS1117-5.0", manufacturer: "AMS", category: .regulator,
                 compatibleKinds: ["ldo-regulator", "linear-regulator"], summary: "5.0 V, 1 A SOT-223 LDO linear regulator (1.1 V dropout, 15 V max in).",
                 packageCode: .sot223, fixedValue: 5.0, fixedUnit: "V", pinout: sot223Reg,
                 ratings: RealPartRatings(maxVoltageV: 15, maxCurrentA: 1.0, maxPowerW: 1.2, rthJA: 90, maxTjC: 125, tolerancePct: 1.5, materialNote: "5.0V LDO · Dropout ~1.1V"),
-                simulation: .none, lcscCode: "C6187", typicalUnitPriceUSD: 0.06, tags: ["JLCPCB Basic", "SMD Staple", "SOT-223"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(regulator: RealRegulatorPreset(dropoutV: 1.1, outputResistanceOhm: 0.1, currentLimitA: 1.0)),
+                lcscCode: "C6187", typicalUnitPriceUSD: 0.06, tags: ["JLCPCB Basic", "SMD Staple", "SOT-223"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-reg-lm78m05", mpn: "LM78M05CDTX", manufacturer: "ON Semiconductor", category: .regulator,
                 compatibleKinds: ["linear-regulator", "ldo-regulator"], summary: "5.0 V, 500 mA rugged DPAK linear regulator (up to 35 V input).",
                 packageCode: .dpak, fixedValue: 5.0, fixedUnit: "V", pinout: dpakReg,
                 ratings: RealPartRatings(maxVoltageV: 35, maxCurrentA: 0.5, maxPowerW: 2.5, rthJA: 50, maxTjC: 150, tolerancePct: 2, materialNote: "35V Max Input · 5V Reg"),
-                simulation: .none, lcscCode: "C21139", typicalUnitPriceUSD: 0.28, tags: ["Power SMD", "DPAK"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(regulator: RealRegulatorPreset(dropoutV: 2.0, outputResistanceOhm: 0.15, currentLimitA: 0.5)),
+                lcscCode: "C21139", typicalUnitPriceUSD: 0.28, tags: ["Power SMD", "DPAK"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-reg-xc6206-3v3", mpn: "XC6206P332MR", manufacturer: "Torex", category: .regulator,
@@ -788,7 +814,8 @@ enum CuratedRealPartLibrary {
                     RealPartPinMapping(pinNumber: 3, terminalName: "in", label: "VIN")
                 ],
                 ratings: RealPartRatings(maxVoltageV: 6.0, maxCurrentA: 0.2, maxPowerW: 0.25, rthJA: 400, maxTjC: 125, tolerancePct: 2, materialNote: "Low Iq 1µA · Dropout 0.25V"),
-                simulation: .none, lcscCode: "C5446", typicalUnitPriceUSD: 0.04, tags: ["JLCPCB Basic", "Low Power", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
+                simulation: RealPartSimulationProfile(regulator: RealRegulatorPreset(dropoutV: 0.25, outputResistanceOhm: 0.25, currentLimitA: 0.2)),
+                lcscCode: "C5446", typicalUnitPriceUSD: 0.04, tags: ["JLCPCB Basic", "Low Power", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
             )
         ]
     }

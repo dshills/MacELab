@@ -524,6 +524,18 @@ struct PartsBinManagerSheet: View {
                         specRow("Early Voltage V_A", "\(Int(b.earlyVoltageV)) V")
                         specRow("Cbe / Cbc", "\(EngineeringFormat.value(b.cbeF, unit: "F", digits: 2)) / \(EngineeringFormat.value(b.cbcF, unit: "F", digits: 2))")
                     }
+                    if let m = part.simulation.mosfet {
+                        specRow("Gate Threshold Vth", String(format: "%.2f V", m.thresholdV))
+                        specRow("Channel β (W/L·μCox)", String(format: "%.2f A/V²", m.betaAPerV2))
+                    }
+                    if let d = part.simulation.diode {
+                        specRow("Junction Is / n", "\(String(format: "%.1e", d.saturationCurrentA)) A · n=\(String(format: "%.2f", d.emissionCoeff))")
+                        specRow("Series Rs", EngineeringFormat.value(d.seriesResistanceOhm, unit: "Ω", digits: 2))
+                    }
+                    if let r = part.simulation.regulator {
+                        specRow("Dropout Headroom", String(format: "%.2f V", r.dropoutV))
+                        specRow("Current Limit", EngineeringFormat.value(r.currentLimitA, unit: "A", digits: 2))
+                    }
                     if let op = part.simulation.opamp {
                         specRow("Gain-Bandwidth", EngineeringFormat.frequency(op.gbwHz, digits: 2))
                         specRow("Slew Rate", "\(String(format: "%.1f", op.slewVPerS / 1e6)) V/µs")

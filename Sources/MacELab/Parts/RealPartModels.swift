@@ -185,14 +185,35 @@ struct RealThermalPreset: Codable, Equatable, Hashable, Sendable {
     let alphaPerK: Double
 }
 
+struct RealMOSFETPreset: Codable, Equatable, Hashable, Sendable {
+    let thresholdV: Double
+    let betaAPerV2: Double
+    let lambdaPerV: Double
+}
+
+struct RealDiodePreset: Codable, Equatable, Hashable, Sendable {
+    let saturationCurrentA: Double
+    let emissionCoeff: Double
+    let seriesResistanceOhm: Double
+}
+
+struct RealRegulatorPreset: Codable, Equatable, Hashable, Sendable {
+    let dropoutV: Double
+    let outputResistanceOhm: Double
+    let currentLimitA: Double
+}
+
 struct RealPartSimulationProfile: Codable, Equatable, Hashable, Sendable {
     var bipolar: RealBipolarPreset?
+    var mosfet: RealMOSFETPreset?
+    var diode: RealDiodePreset?
+    var regulator: RealRegulatorPreset?
     var opamp: RealOpAmpPreset?
     var passive: RealPassivePreset?
     var thermal: RealThermalPreset?
 
     var hasSolverParameters: Bool {
-        bipolar != nil || opamp != nil || passive != nil || thermal != nil
+        bipolar != nil || mosfet != nil || diode != nil || regulator != nil || opamp != nil || passive != nil || thermal != nil
     }
 
     static let none = RealPartSimulationProfile()

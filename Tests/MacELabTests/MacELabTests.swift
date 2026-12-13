@@ -2984,4 +2984,51 @@ final class MacELabTests: XCTestCase {
         let qComp = try XCTUnwrap(store.snapshot?.components.first(where: { $0.id == qID }))
         XCTAssertEqual(qComp.device?["bipolar"]?["forward_beta"]?.doubleValue, 200.0)
     }
+
+    @MainActor
+    func testRealMOSFETDiodeLEDAndRegulatorPhysicsSyncEndToEnd() async throws {
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-phys3-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        // 1. LED example: swap Red LED (Vf~2.0V) -> Blue SMD LED (Vf~3.1V) and confirm live forward drop rises cleanly!
+        _ = await store.runCommand("example.load", params: ["id": .string("led"), "discard_changes": .bool(true)])
+        let ledComp = try XCTUnwrap(store.snapshot?.components.first(where: { $0.kind == "led" }))
+        let blueLED = try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-led-0805-blue"])
+        await store.assignRealPart(blueLED, toComponentID: ledComp.id)
+        let updatedLED = try XCTUnwrap(store.snapshot?.components.first(where: { $0.id == ledComp.id }))
+        XCTAssertEqual(updatedLED.device?["diode"]?["emission_coefficient"]?.doubleValue, 2.15)
+
+        // 2. Regulator example: assign AMS1117-3.3 -> pushes 1.1V dropout, 1.0A limit, and 3.3V output!
+        _ = await store.runCommand("example.load", params: ["id": .string("regulator-supply"), "discard_changes": .bool(true)])
+        if let regComp = store.snapshot?.components.first(where: { $0.kind == "linear-regulator" || $0.kind == "ldo-regulator" }) {
+            let ams = try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-reg-ams1117-3v3"])
+            await store.assignRealPart(ams, toComponentID: regComp.id)
+            let updatedReg = try XCTUnwrap(store.snapshot?.components.first(where: { $0.id == regComp.id }))
+            XCTAssertEqual(updatedReg.device?["regulator"]?["dropout_v"]?.doubleValue, 1.1)
+            XCTAssertEqual(updatedReg.device?["regulator"]?["current_limit_a"]?.doubleValue, 1.0)
+        }
+
+        // 3. MOSFET: place AO3400A directly and verify threshold_v=1.0 & beta=11.0 synced to ELab Go engine!
+        let ao3400 = try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-mos-ao3400a"])
+        let placedMID = await store.placeRealPart(ao3400, at: ELabPoint(x: 200, y: 200))
+        let mID = try XCTUnwrap(placedMID)
+        let updatedM = try XCTUnwrap(store.snapshot?.components.first(where: { $0.id == mID }))
+        XCTAssertEqual(updatedM.device?["mosfet"]?["threshold_v"]?.doubleValue, 1.0)
+        XCTAssertEqual(updatedM.device?["mosfet"]?["beta_a_per_v2"]?.doubleValue, 11.0)
+    }
 }

@@ -2004,6 +2004,54 @@ final class WorkbenchStore: ObservableObject {
                 ])
             }
 
+            // 2b. MOSFET threshold / beta (Rds_on) / lambda profile
+            if let m = part.simulation.mosfet, (comp.kind == "nmos" || comp.kind == "pmos") {
+                _ = await runCommand("mosfet.profile.set", params: [
+                    "id": .string(cid),
+                    "enabled": .bool(true),
+                    "parameters": .object([
+                        "version": .string("elab.mosfet-profile.v1"),
+                        "threshold_v": .number(min(max(m.thresholdV, 0.2), 10.0)),
+                        "beta_a_per_v2": .number(min(max(m.betaAPerV2, 1e-4), 500.0)),
+                        "lambda_per_v": .number(min(max(m.lambdaPerV, 0.0), 0.5))
+                    ])
+                ])
+            }
+
+            // 2c. Diode / Schottky / LED forward-drop profile (Is, n, Rs)
+            if let d = part.simulation.diode, ["diode", "schottky", "zener", "led"].contains(comp.kind) {
+                _ = await runCommand("diode.profile.set", params: [
+                    "id": .string(cid),
+                    "enabled": .bool(true),
+                    "parameters": .object([
+                        "version": .string("elab.diode-profile.v1"),
+                        "saturation_current_a": .number(min(max(d.saturationCurrentA, 1e-30), 1e-2)),
+                        "emission_coefficient": .number(min(max(d.emissionCoeff, 0.8), 5.0)),
+                        "series_resistance_ohm": .number(min(max(d.seriesResistanceOhm, 1e-3), 1000.0))
+                    ])
+                ])
+            }
+
+            // 2d. Linear / LDO Regulator dropout, output resistance & current limit profile
+            if let r = part.simulation.regulator, (comp.kind == "linear-regulator" || comp.kind == "ldo-regulator") {
+                if let fixedV = part.fixedValue, fixedV > 0 {
+                    _ = await runCommand("component.set", params: [
+                        "id": .string(cid),
+                        "value": .string(EngineeringFormat.value(fixedV, unit: "V", digits: 3))
+                    ])
+                }
+                _ = await runCommand("regulator.profile.set", params: [
+                    "id": .string(cid),
+                    "enabled": .bool(true),
+                    "parameters": .object([
+                        "version": .string("elab.regulator-profile.v1"),
+                        "dropout_v": .number(min(max(r.dropoutV, 0.02), 6.0)),
+                        "output_resistance_ohm": .number(min(max(r.outputResistanceOhm, 1e-3), 50.0)),
+                        "current_limit_a": .number(min(max(r.currentLimitA, 1e-3), 20.0))
+                    ])
+                ])
+            }
+
             // 3. Op-amp dominant-pole GBW & slew rate (clamped to ELab solver bounds: 100 Hz..1 MHz, 100..10 MV/s)
             if let op = part.simulation.opamp, comp.kind == "opamp" {
                 _ = await runCommand("opamp.dynamics.set", params: [
@@ -2086,9 +2134,9 @@ final class WorkbenchStore: ObservableObject {
         }
         savePhysicalLayouts()
 
-        // Push live solver parameters for assigned active parts (BJTs, Op-Amps) & lossy passives
+        // Push live solver parameters for assigned active parts (BJTs, MOSFETs, Diodes/LEDs, Regulators, Op-Amps)
         if syncSolver {
-            for (cid, part) in report.assignments where part.simulation.bipolar != nil || part.simulation.opamp != nil {
+            for (cid, part) in report.assignments where part.simulation.hasSolverParameters {
                 await assignRealPart(part, toComponentID: cid, syncSolver: true)
             }
         }
