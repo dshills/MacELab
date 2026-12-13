@@ -1121,6 +1121,23 @@ struct SmartBOMRow: Identifiable, Equatable, Sendable {
     let notes: String
     let peakPowerW: Double?
     let recommendedRating: String
+    var realPartID: String? = nil
+    var mpn: String? = nil
+    var manufacturer: String? = nil
+    var packageCode: String? = nil
+    var lcscCode: String? = nil
+    var unitPriceUSD: Double? = nil
+    var quantityInBin: Int? = nil
+    var binLocation: String? = nil
+
+    var shortageCount: Int {
+        guard let inBin = quantityInBin else { return quantity }
+        return max(0, quantity - inBin)
+    }
+
+    var extendedCostUSD: Double? {
+        unitPriceUSD.map { $0 * Double(quantity) }
+    }
 }
 
 // MARK: - Layout Sidecar Persistence

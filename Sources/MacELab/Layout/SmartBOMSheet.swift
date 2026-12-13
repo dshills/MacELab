@@ -2,33 +2,63 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-/// Smart Bill of Materials (BOM) & Manufacturing Export sheet.
-/// Groups physical parts, shows resistor IEC color bands, recommends wattage ratings
-/// from live ELab simulation power dissipation, and exports CSV, Markdown, Gerber ZIP, and 1:1 PDF.
+/// Smart Bill of Materials (BOM) & SMD Manufacturing Export sheet.
+/// Groups physical parts with assigned real SMD MPNs, LCSC codes, live My Parts Bin stock vs. shortage,
+/// estimated build cost, and exports Full BOM CSV, Need-to-Order Shopping CSV, JLCPCB BOM & Pick-and-Place CPL,
+/// Markdown, 1:1 Print PDF, and Gerber ZIP.
 struct SmartBOMSheet: View {
     @ObservedObject var store: WorkbenchStore
+    @ObservedObject private var binStore = PartsBinStore.shared
     @Environment(\.dismiss) private var dismiss
 
     private var rows: [SmartBOMRow] {
-        SmartBOMGenerator.rows(from: store.snapshot, pcb: store.pcbLayout)
+        SmartBOMGenerator.rows(
+            from: store.snapshot,
+            pcb: store.pcbLayout,
+            assignedRealParts: store.assignedRealParts,
+            allParts: binStore.allParts,
+            binEntries: binStore.binEntries
+        )
     }
 
     private var totalParts: Int {
         rows.reduce(0) { $0 + $1.quantity }
     }
 
+    private var assignedPartCount: Int {
+        rows.filter { $0.realPartID != nil }.reduce(0) { $0 + $1.quantity }
+    }
+
+    private var totalShortageUnits: Int {
+        rows.reduce(0) { $0 + $1.shortageCount }
+    }
+
+    private var estimatedBuildCostUSD: Double {
+        rows.reduce(0.0) { $0 + ($1.extendedCostUSD ?? 0) }
+    }
+
     var body: some View {
+        let bomRows = rows
         VStack(spacing: 0) {
             // Header
-            HStack {
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Smart Bill of Materials & Manufacturing")
+                    Text("Smart Bill of Materials & SMD Manufacturing")
                         .font(.system(size: 16, weight: .bold))
-                    Text("\(totalParts) physical part\(totalParts == 1 ? "" : "s") across \(rows.count) line item\(rows.count == 1 ? "" : "s") · Ratings verified against live simulation")
-                        .font(.system(size: 12))
+                    Text("\(totalParts) physical part\(totalParts == 1 ? "" : "s") across \(bomRows.count) line item\(bomRows.count == 1 ? "" : "s") · \(assignedPartCount) real MPNs assigned · Ratings verified against live simulation")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    Task { _ = await store.autoAssignRealParts(preferSMD: true, binStore: binStore) }
+                } label: {
+                    Label("Auto-Assign SMD Parts", systemImage: "wand.and.stars")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
@@ -39,9 +69,17 @@ struct SmartBOMSheet: View {
             // Summary cards
             HStack(spacing: 10) {
                 summaryChip(title: "Board Size", value: "\(Int(store.pcbLayout.widthMM)) × \(Int(store.pcbLayout.heightMM)) mm")
-                summaryChip(title: "Copper Layers", value: "2-Layer (F.Cu / B.Cu)")
-                summaryChip(title: "Traces & Vias", value: "\(store.pcbLayout.traces.count) traces · \(store.pcbLayout.vias.count) vias")
-                summaryChip(title: "Solder Mask", value: store.pcbLayout.solderMask.rawValue)
+                summaryChip(title: "Copper Stackup", value: "\(store.pcbLayout.stackup.rawValue)")
+                summaryChip(
+                    title: "Parts Bin Coverage",
+                    value: totalShortageUnits == 0 && assignedPartCount > 0
+                        ? "All In Bin ✓"
+                        : "\(max(0, totalParts - totalShortageUnits))/\(totalParts) in bin · \(totalShortageUnits) short"
+                )
+                summaryChip(
+                    title: "Est. Parts Cost",
+                    value: estimatedBuildCostUSD > 0 ? String(format: "$%.2f", estimatedBuildCostUSD) : "Assign parts"
+                )
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -49,7 +87,7 @@ struct SmartBOMSheet: View {
             // BOM Table
             List {
                 Section {
-                    ForEach(rows) { row in
+                    ForEach(bomRows) { row in
                         HStack(alignment: .top, spacing: 12) {
                             Text("\(row.quantity)×")
                                 .font(.system(size: 13, weight: .bold, design: .monospaced))
@@ -57,35 +95,84 @@ struct SmartBOMSheet: View {
                                 .frame(width: 34, alignment: .trailing)
 
                             VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 8) {
-                                    Text(row.partName)
-                                        .font(.system(size: 13, weight: .semibold))
+                                HStack(spacing: 7) {
+                                    Text(row.mpn ?? row.partName)
+                                        .font(.system(size: 13, weight: .semibold, design: row.mpn != nil ? .monospaced : .default))
                                     Text(row.valueDisplay)
-                                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 1.5)
                                         .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    if let pkg = row.packageCode {
+                                        Text(pkg)
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.purple.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                                            .foregroundStyle(Color.purple)
+                                    }
+                                    if let lcsc = row.lcscCode {
+                                        Text(lcsc)
+                                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    }
                                     Text(row.designators.joined(separator: ", "))
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                 }
-                                HStack(spacing: 10) {
-                                    Text(row.footprintName)
+                                HStack(spacing: 8) {
+                                    Text(row.manufacturer ?? row.footprintName)
                                         .font(.system(size: 11))
                                         .foregroundStyle(.secondary)
-                                    Text("·")
-                                        .foregroundStyle(.tertiary)
+                                    Text("·").foregroundStyle(.tertiary)
                                     Text(row.recommendedRating)
                                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                                         .foregroundStyle((row.peakPowerW ?? 0) > 0.25 ? .orange : .secondary)
+                                    if let loc = row.binLocation, !loc.isEmpty {
+                                        Text("·").foregroundStyle(.tertiary)
+                                        Text("Bin: \(loc)")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(.green)
+                                    }
                                 }
                                 if !row.notes.isEmpty {
                                     Text(row.notes)
-                                        .font(.system(size: 11))
+                                        .font(.system(size: 10.5))
                                         .foregroundStyle(.secondary)
                                 }
                             }
                             Spacer()
+
+                            // Right: Bin Stock Status & Extended Cost
+                            VStack(alignment: .trailing, spacing: 3) {
+                                if let inBin = row.quantityInBin {
+                                    if row.shortageCount == 0 {
+                                        Text("In Bin: \(inBin)")
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Color.green.opacity(0.16), in: Capsule())
+                                            .foregroundStyle(Color.green)
+                                    } else {
+                                        Text("Need \(row.shortageCount) (Bin: \(inBin))")
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Color.orange.opacity(0.18), in: Capsule())
+                                            .foregroundStyle(Color.orange)
+                                    }
+                                } else {
+                                    Text("Generic")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.tertiary)
+                                }
+
+                                if let ext = row.extendedCostUSD {
+                                    Text(String(format: "$%.2f", ext))
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                         }
                         .padding(.vertical, 4)
                     }
@@ -96,28 +183,63 @@ struct SmartBOMSheet: View {
             Divider()
 
             // Export Actions Footer
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 Button {
                     saveTextFile(
-                        content: SmartBOMGenerator.csv(rows: rows),
-                        defaultName: "\(store.documentTitle)-BOM.csv",
+                        content: SmartBOMGenerator.needToOrderCSV(rows: bomRows),
+                        defaultName: "\(store.documentTitle)-OrderList.csv",
                         ext: "csv"
                     )
                 } label: {
-                    Label("Export CSV…", systemImage: "tablecells")
+                    Label("Order List CSV…", systemImage: "cart.fill")
                 }
                 .buttonStyle(.bordered)
+                .disabled(totalShortageUnits == 0)
+                .help("Export only parts missing or short in My Parts Bin")
 
-                Button {
-                    saveTextFile(
-                        content: SmartBOMGenerator.markdown(title: store.documentTitle, rows: rows),
-                        defaultName: "\(store.documentTitle)-BOM.md",
-                        ext: "md"
-                    )
+                Menu {
+                    Button {
+                        saveTextFile(
+                            content: SmartBOMGenerator.jlcpcbBOMCSV(rows: bomRows),
+                            defaultName: "\(store.documentTitle)-JLCPCB-BOM.csv",
+                            ext: "csv"
+                        )
+                    } label: {
+                        Label("JLCPCB SMT BOM CSV…", systemImage: "list.bullet.rectangle")
+                    }
+                    Button {
+                        saveTextFile(
+                            content: SmartBOMGenerator.jlcpcbCPLCSV(pcb: store.pcbLayout, snapshot: store.snapshot),
+                            defaultName: "\(store.documentTitle)-JLCPCB-CPL.csv",
+                            ext: "csv"
+                        )
+                    } label: {
+                        Label("JLCPCB Pick-and-Place CPL CSV…", systemImage: "scope")
+                    }
+                    Divider()
+                    Button {
+                        saveTextFile(
+                            content: SmartBOMGenerator.csv(rows: bomRows),
+                            defaultName: "\(store.documentTitle)-Full-BOM.csv",
+                            ext: "csv"
+                        )
+                    } label: {
+                        Label("Full BOM CSV…", systemImage: "tablecells")
+                    }
+                    Button {
+                        saveTextFile(
+                            content: SmartBOMGenerator.markdown(title: store.documentTitle, rows: bomRows),
+                            defaultName: "\(store.documentTitle)-BOM.md",
+                            ext: "md"
+                        )
+                    } label: {
+                        Label("Markdown BOM…", systemImage: "doc.plaintext")
+                    }
                 } label: {
-                    Label("Export Markdown…", systemImage: "doc.plaintext")
+                    Label("JLCPCB / BOM CSV", systemImage: "square.and.arrow.down")
                 }
-                .buttonStyle(.bordered)
+                .menuStyle(.borderedButton)
+                .fixedSize()
 
                 Spacer()
 
@@ -138,13 +260,13 @@ struct SmartBOMSheet: View {
                 Button {
                     store.exportGerberZip()
                 } label: {
-                    Label("Export Gerber + Drill (.zip)…", systemImage: "shippingbox.fill")
+                    Label("Export Gerber ZIP…", systemImage: "archivebox.fill")
                 }
                 .buttonStyle(.borderedProminent)
             }
             .padding(14)
         }
-        .frame(width: 780, height: 540)
+        .frame(width: 840, height: 600)
     }
 
     private func summaryChip(title: String, value: String) -> some View {
@@ -154,26 +276,25 @@ struct SmartBOMSheet: View {
                 .foregroundStyle(.secondary)
             Text(value)
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .lineLimit(1)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func saveTextFile(content: String, defaultName: String, ext: String) {
         let panel = NSSavePanel()
-        panel.title = "Save \(ext.uppercased())"
         panel.nameFieldStringValue = defaultName
-        if let ut = UTType(filenameExtension: ext) {
-            panel.allowedContentTypes = [ut]
-        }
+        panel.allowedContentTypes = [ext == "csv" ? .commaSeparatedText : .plainText]
+        panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try Data(content.utf8).write(to: url, options: .atomic)
-            store.notify("Saved \(url.lastPathComponent)")
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            store.notify("Exported \(url.lastPathComponent)")
         } catch {
-            store.notify(error.localizedDescription, isError: true)
+            store.notify("Failed to export BOM: \(error.localizedDescription)", isError: true)
         }
     }
 }

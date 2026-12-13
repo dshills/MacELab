@@ -15,6 +15,7 @@ struct PartsBinManagerSheet: View {
     @State private var filterSMDOnly = true
     @State private var selectedPartID: String? = nil
     @State private var showStarterKits = false
+    @State private var showCustomImporter = false
 
     private var targetComponent: ComponentModel? {
         guard let cid = assigningToComponentID else { return nil }
@@ -89,6 +90,20 @@ struct PartsBinManagerSheet: View {
                 }
 
                 Spacer()
+
+                Button {
+                    showCustomImporter = true
+                } label: {
+                    Label("Import SPICE / Custom", systemImage: "plus.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .sheet(isPresented: $showCustomImporter) {
+                    CustomPartImporterSheet(binStore: binStore) { saved in
+                        selectedPartID = saved.id
+                        store.notify("Saved custom part \(saved.mpn) to library")
+                    }
+                }
 
                 Button {
                     showStarterKits.toggle()

@@ -1574,31 +1574,49 @@ enum PCBDrcEngine {
 // MARK: - Smart Bill of Materials (BOM)
 
 enum SmartBOMGenerator {
-    static func rows(from snapshot: WorkbenchSnapshot?, pcb: PCBLayout) -> [SmartBOMRow] {
+    static func rows(
+        from snapshot: WorkbenchSnapshot?,
+        pcb: PCBLayout,
+        assignedRealParts: [String: String] = [:],
+        allParts: [RealPartSpec] = CuratedRealPartLibrary.allBundledParts,
+        binEntries: [String: PartsBinEntry] = [:]
+    ) -> [SmartBOMRow] {
         guard let snap = snapshot else { return [] }
         let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
-        let styleByID = Dictionary(uniqueKeysWithValues: pcb.placements.map { ($0.componentID, $0.footprintStyle) })
+        let placementByID = Dictionary(uniqueKeysWithValues: pcb.placements.map { ($0.componentID, $0) })
+        let partsByID = Dictionary(uniqueKeysWithValues: allParts.map { ($0.id, $0) })
 
         struct GroupKey: Hashable {
             let kind: String
             let valueDisplay: String
             let footprintID: String
+            let realPartID: String?
         }
 
-        var grouped: [GroupKey: (name: String, fpName: String, comps: [ComponentModel], notes: String)] = [:]
+        var grouped: [GroupKey: (name: String, fpName: String, comps: [ComponentModel], notes: String, realPart: RealPartSpec?)] = [:]
 
         for comp in snap.components where PhysicalFootprintLibrary.isPhysicalPart(kind: comp.kind) {
-            let style = styleByID[comp.id] ?? .tht
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: style)
+            let pl = placementByID[comp.id]
+            let rpID = assignedRealParts[comp.id] ?? pl?.realPartID
+            let realPart = rpID.flatMap { partsByID[$0] }
+            let fp: FootprintSpec = {
+                if let rp = realPart { return PhysicalFootprintLibrary.footprint(for: comp, realPart: rp) }
+                if let pl { return PhysicalFootprintLibrary.footprint(for: comp, placement: pl) }
+                return PhysicalFootprintLibrary.footprint(for: comp, style: .tht)
+            }()
             let valStr: String = {
                 if let v = comp.value, let u = comp.unit, !u.isEmpty {
                     return EngineeringFormat.value(v, unit: u, digits: 3)
                 }
+                if let rp = realPart { return rp.mpn }
                 if let model = comp.model, !model.isEmpty { return model }
                 return "Standard"
             }()
 
             let notes: String = {
+                if let rp = realPart {
+                    return rp.ratings.materialNote ?? rp.summary
+                }
                 if comp.kind == "resistor", let ohms = comp.value, ohms > 0 {
                     return "Color bands: \(ResistorColorBands.description(forOhms: ohms))"
                 }
@@ -1614,12 +1632,12 @@ enum SmartBOMGenerator {
                 return comp.model ?? ""
             }()
 
-            let key = GroupKey(kind: comp.kind, valueDisplay: valStr, footprintID: fp.id)
+            let key = GroupKey(kind: comp.kind, valueDisplay: valStr, footprintID: fp.id, realPartID: realPart?.id)
             if var entry = grouped[key] {
                 entry.comps.append(comp)
                 grouped[key] = entry
             } else {
-                grouped[key] = (comp.name, fp.name, [comp], notes)
+                grouped[key] = (comp.name, fp.name, [comp], notes, realPart)
             }
         }
 
@@ -1627,6 +1645,13 @@ enum SmartBOMGenerator {
             let ids = val.comps.map(\.id).sorted()
             let peakW = val.comps.compactMap { netInfo.componentPowerW[$0.id] }.max()
             let rating: String = {
+                if let rp = val.realPart {
+                    let base = rp.ratings.compactBadgeSummary
+                    if let w = peakW, w > 1e-4 {
+                        return "\(base.isEmpty ? rp.packageCode.rawValue : base) (sim: \(EngineeringFormat.value(w, unit: "W")))"
+                    }
+                    return base.isEmpty ? rp.packageCode.rawValue : base
+                }
                 if key.kind == "resistor" {
                     if let w = peakW {
                         if w > 0.5 { return "≥ 1 W (sim: \(EngineeringFormat.value(w, unit: "W")))" }
@@ -1641,8 +1666,10 @@ enum SmartBOMGenerator {
                 return "Standard"
             }()
 
+            let rp = val.realPart
+            let binEntry = rp.flatMap { binEntries[$0.id] }
             return SmartBOMRow(
-                id: "\(key.kind)-\(key.valueDisplay)-\(key.footprintID)",
+                id: "\(key.kind)-\(key.valueDisplay)-\(key.footprintID)-\(key.realPartID ?? "gen")",
                 quantity: val.comps.count,
                 designators: ids,
                 partName: val.name,
@@ -1650,24 +1677,92 @@ enum SmartBOMGenerator {
                 footprintName: val.fpName,
                 notes: val.notes,
                 peakPowerW: peakW,
-                recommendedRating: rating
+                recommendedRating: rating,
+                realPartID: rp?.id,
+                mpn: rp?.mpn,
+                manufacturer: rp?.manufacturer,
+                packageCode: rp?.packageCode.rawValue,
+                lcscCode: rp?.lcscCode,
+                unitPriceUSD: rp?.typicalUnitPriceUSD,
+                quantityInBin: rp != nil ? (binEntry?.quantityOnHand ?? 0) : nil,
+                binLocation: binEntry?.locationLabel
             )
         }.sorted { ($0.designators.first ?? "") < ($1.designators.first ?? "") }
     }
 
     static func csv(rows: [SmartBOMRow]) -> String {
-        var lines = ["Qty,Designators,Part,Value,Footprint,Rating,Build Notes"]
+        var lines = ["Qty,Designators,Part,MPN,Manufacturer,LCSC Part #,Package,Value,In Bin,Need to Order,Unit USD,Rating,Build Notes"]
         for r in rows {
             func esc(_ s: String) -> String { "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\"" }
             lines.append([
                 "\(r.quantity)",
                 esc(r.designators.joined(separator: " ")),
                 esc(r.partName),
+                esc(r.mpn ?? ""),
+                esc(r.manufacturer ?? ""),
+                esc(r.lcscCode ?? ""),
+                esc(r.packageCode ?? r.footprintName),
                 esc(r.valueDisplay),
-                esc(r.footprintName),
+                r.quantityInBin.map(String.init) ?? "",
+                "\(r.shortageCount)",
+                r.unitPriceUSD.map { String(format: "%.3f", $0) } ?? "",
                 esc(r.recommendedRating),
                 esc(r.notes)
             ].joined(separator: ","))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Shopping-list CSV containing ONLY parts missing or short in My Parts Bin.
+    static func needToOrderCSV(rows: [SmartBOMRow]) -> String {
+        var lines = ["Order Qty,Required,In Bin,MPN,Manufacturer,LCSC Part #,Package,Value,Designators,Est. Cost USD"]
+        func esc(_ s: String) -> String { "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+        for r in rows where r.shortageCount > 0 {
+            let cost = (r.unitPriceUSD ?? 0) * Double(r.shortageCount)
+            lines.append([
+                "\(r.shortageCount)",
+                "\(r.quantity)",
+                "\(r.quantityInBin ?? 0)",
+                esc(r.mpn ?? r.partName),
+                esc(r.manufacturer ?? ""),
+                esc(r.lcscCode ?? ""),
+                esc(r.packageCode ?? r.footprintName),
+                esc(r.valueDisplay),
+                esc(r.designators.joined(separator: " ")),
+                String(format: "%.2f", cost)
+            ].joined(separator: ","))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Standard JLCPCB SMT Assembly BOM CSV (`Comment,Designator,Footprint,LCSC Part #`).
+    static func jlcpcbBOMCSV(rows: [SmartBOMRow]) -> String {
+        var lines = ["Comment,Designator,Footprint,LCSC Part #"]
+        func esc(_ s: String) -> String { "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+        for r in rows {
+            let comment = r.mpn ?? "\(r.valueDisplay) \(r.partName)"
+            lines.append([
+                esc(comment),
+                esc(r.designators.joined(separator: ",")),
+                esc(r.packageCode ?? r.footprintName),
+                esc(r.lcscCode ?? "")
+            ].joined(separator: ","))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Standard JLCPCB Pick-and-Place Centroid CSV (`Designator,Mid X,Mid Y,Layer,Rotation`).
+    static func jlcpcbCPLCSV(pcb: PCBLayout, snapshot: WorkbenchSnapshot?) -> String {
+        var lines = ["Designator,Mid X,Mid Y,Layer,Rotation"]
+        let sorted = pcb.placements.sorted { $0.componentID < $1.componentID }
+        for pl in sorted {
+            let layer = pl.side == .back ? "Bottom" : "Top"
+            let xStr = String(format: "%.3fmm", pl.xMM)
+            // JLCPCB uses bottom-left Y-up origin
+            let yUp = max(0, pcb.heightMM - pl.yMM)
+            let yStr = String(format: "%.3fmm", yUp)
+            let rot = ((pl.rotationDeg % 360) + 360) % 360
+            lines.append("\(pl.componentID),\(xStr),\(yStr),\(layer),\(rot)")
         }
         return lines.joined(separator: "\n") + "\n"
     }

@@ -2791,4 +2791,91 @@ final class MacELabTests: XCTestCase {
         let fp2512 = PhysicalFootprintLibrary.footprint(for: rComp, realPart: try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-r-2512-1k"]))
         XCTAssertLessThan(fp0805.bodyWidthMM, fp2512.bodyWidthMM, "2512 1W SMD resistor must be physically larger than 0805")
     }
+
+    @MainActor
+    func testSmartBOMBinShortageJLCPCBCPLAndSpiceModelImport() async throws {
+        // 1. SPICE .model multiline card parser (with f/p/n/u/k/meg suffixes) -> RealPartSpec + Bin persistence
+        let spiceCard = """
+        * Vendor ON Semi BC847C card
+        .model BC847C NPN(IS=1.822f BF=480 VAF=80 BR=4.2
+        + CJE=11.5p CJC=3.8p TF=0.4n)
+        """
+        let parsed = try XCTUnwrap(SpiceModelParser.parse(spiceCard))
+        XCTAssertEqual(parsed.modelName, "BC847C")
+        XCTAssertEqual(parsed.spiceType, "NPN")
+        XCTAssertEqual(parsed.params["BF"] ?? 0, 480, accuracy: 0.01)
+        XCTAssertEqual(parsed.params["IS"] ?? 0, 1.822e-15, accuracy: 1e-18)
+        XCTAssertEqual(parsed.params["CJE"] ?? 0, 11.5e-12, accuracy: 1e-15)
+
+        let customSpec = parsed.toRealPartSpec(manufacturer: "Nexperia", packageCode: .sot23, lcscCode: "C2149")
+        XCTAssertEqual(customSpec.simulation.bipolar?.forwardBeta, 480)
+        XCTAssertEqual(customSpec.source, .custom)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-spicebom-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let bin1 = PartsBinStore(dataDirectory: tmpDir)
+        bin1.addCustomPart(customSpec, addToBinQty: 30, location: "Custom SMD Reel")
+        let bin2 = PartsBinStore(dataDirectory: tmpDir)
+        XCTAssertNotNil(bin2.part(id: customSpec.id), "Imported SPICE custom part must persist across restarts")
+        XCTAssertEqual(bin2.quantityInBin(partID: customSpec.id), 30)
+
+        // 2. Smart BOM with Real Parts, Bin Stock vs Shortage, Need-to-Order CSV & JLCPCB BOM + CPL CSV
+        let r1 = ComponentModel(
+            id: "R1", kind: "resistor", name: "Resistor", terminals: ["a", "b"],
+            position: ELabPoint(x: 0, y: 0), value: 1000, unit: "Ω", model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let q1 = ComponentModel(
+            id: "Q1", kind: "npn", name: "NPN", terminals: ["base", "collector", "emitter"],
+            position: ELabPoint(x: 100, y: 0), value: nil, unit: nil, model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let snap = WorkbenchSnapshot(
+            document: DocumentState(dirty: false, generation: 1),
+            commandRevision: 1, revision: 1,
+            components: [r1, q1], wires: [], status: "ready", paused: false, canUndo: false, canRedo: false
+        )
+        var pcb = PCBLayout()
+        pcb.widthMM = 60; pcb.heightMM = 40
+        pcb.placements = [
+            PCBPlacement(componentID: "R1", xMM: 15, yMM: 12, rotationDeg: 90, footprintStyle: .smd, side: .front, realPartID: "smd-r-0805-1k"),
+            PCBPlacement(componentID: "Q1", xMM: 32, yMM: 22, rotationDeg: 0, footprintStyle: .smd, side: .back, realPartID: customSpec.id)
+        ]
+
+        // Q1 is in bin (30 pcs); R1 is NOT in bin (0 pcs) -> Order List should include R1 and omit Q1!
+        let bomRows = SmartBOMGenerator.rows(
+            from: snap,
+            pcb: pcb,
+            assignedRealParts: ["R1": "smd-r-0805-1k", "Q1": customSpec.id],
+            allParts: bin2.allParts,
+            binEntries: bin2.binEntries
+        )
+        let rRow = try XCTUnwrap(bomRows.first(where: { $0.designators.contains("R1") }))
+        let qRow = try XCTUnwrap(bomRows.first(where: { $0.designators.contains("Q1") }))
+        XCTAssertEqual(rRow.mpn, "RC0805FR-071KL")
+        XCTAssertEqual(rRow.lcscCode, "C17513")
+        XCTAssertEqual(rRow.shortageCount, 1)
+        XCTAssertEqual(qRow.mpn, "BC847C")
+        XCTAssertEqual(qRow.shortageCount, 0)
+
+        let orderCSV = SmartBOMGenerator.needToOrderCSV(rows: bomRows)
+        XCTAssertTrue(orderCSV.contains("RC0805FR-071KL"), "Order CSV must include parts missing from My Bin")
+        XCTAssertFalse(orderCSV.contains("BC847C"), "Order CSV must omit parts already stocked in My Bin")
+
+        let jlcBOM = SmartBOMGenerator.jlcpcbBOMCSV(rows: bomRows)
+        XCTAssertTrue(jlcBOM.hasPrefix("Comment,Designator,Footprint,LCSC Part #"))
+        XCTAssertTrue(jlcBOM.contains("C17513"))
+
+        let jlcCPL = SmartBOMGenerator.jlcpcbCPLCSV(pcb: pcb, snapshot: snap)
+        XCTAssertTrue(jlcCPL.hasPrefix("Designator,Mid X,Mid Y,Layer,Rotation"))
+        XCTAssertTrue(jlcCPL.contains("R1,15.000mm,28.000mm,Top,90"))
+        XCTAssertTrue(jlcCPL.contains("Q1,32.000mm,18.000mm,Bottom,0"))
+    }
 }
