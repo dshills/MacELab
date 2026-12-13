@@ -2945,4 +2945,43 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(html.contains("data-id=\"R1\""))
         XCTAssertTrue(html.contains("localStorage"))
     }
+
+    @MainActor
+    func testDirectRealPartPlacementFromMyBinPalette() async throws {
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-directplace-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        _ = await store.runCommand("circuit.clear", params: ["discard_changes": .bool(true)])
+
+        // Place real SMD 0805 4.7 kΩ resistor directly from palette -> places resistor, sets 4.7 kΩ, assigns MPN
+        let r4k7 = try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-r-0805-4k7"])
+        let placedRID = await store.placeRealPart(r4k7, at: ELabPoint(x: 100, y: 100))
+        let rID = try XCTUnwrap(placedRID)
+        XCTAssertEqual(store.assignedRealParts[rID], r4k7.id)
+        let rComp = try XCTUnwrap(store.snapshot?.components.first(where: { $0.id == rID }))
+        XCTAssertEqual(rComp.value ?? 0, 4700, accuracy: 1.0, "Directly placed 4.7 kΩ SMD resistor must set 4700 Ω on the schematic")
+
+        // Place real SMD MMBT3904 directly -> places NPN, assigns SOT-23 MPN, pushes live β=200 to ELab Go engine
+        let mmbt = try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-bjt-mmbt3904"])
+        let placedQID = await store.placeRealPart(mmbt, at: ELabPoint(x: 240, y: 100))
+        let qID = try XCTUnwrap(placedQID)
+        XCTAssertEqual(store.assignedRealParts[qID], mmbt.id)
+        let qComp = try XCTUnwrap(store.snapshot?.components.first(where: { $0.id == qID }))
+        XCTAssertEqual(qComp.device?["bipolar"]?["forward_beta"]?.doubleValue, 200.0)
+    }
 }

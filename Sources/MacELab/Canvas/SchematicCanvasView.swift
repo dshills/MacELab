@@ -347,7 +347,9 @@ struct SchematicCanvasView: View {
             }
 
             if case .place(let kind) = store.activeTool {
-                let name = store.catalog?.parts.first(where: { $0.kind == kind })?.name ?? kind
+                let name = store.armedRealPart.map { "\($0.mpn) (\($0.packageCode.rawValue))" }
+                    ?? store.catalog?.parts.first(where: { $0.kind == kind })?.name
+                    ?? kind
                 HStack(spacing: 6) {
                     Image(systemName: "plus.circle.fill")
                         .foregroundStyle(palette.accent)
@@ -543,7 +545,9 @@ struct SchematicCanvasView: View {
     private var hintPill: some View {
         let text: String = {
             if case .place(let kind) = store.activeTool {
-                let name = store.catalog?.parts.first(where: { $0.kind == kind })?.name ?? kind
+                let name = store.armedRealPart.map { "\($0.mpn) (\($0.packageCode.rawValue))" }
+                    ?? store.catalog?.parts.first(where: { $0.kind == kind })?.name
+                    ?? kind
                 return "Click canvas to place \(name) · Press R to rotate · Esc to cancel"
             }
             if store.activeTool == .wire {
@@ -1486,6 +1490,7 @@ struct SchematicCanvasView: View {
                     store.placePart(kind: kind, at: ELabPoint(x: endWorld.x, y: endWorld.y))
                     if !NSEvent.modifierFlags.contains(.shift) {
                         store.activeTool = .select
+                        store.armedRealPart = nil
                     }
                     return
                 }

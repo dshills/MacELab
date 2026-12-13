@@ -2,10 +2,35 @@ import SwiftUI
 
 struct PartsSidebarView: View {
     @ObservedObject var store: WorkbenchStore
+    @ObservedObject private var binStore = PartsBinStore.shared
     let palette: StudioPalette
 
+    private enum PaletteSource: String, CaseIterable, Identifiable {
+        case generic = "Generic"
+        case realSMD = "My Bin / SMD"
+        var id: String { rawValue }
+    }
+
+    @State private var paletteSource: PaletteSource = .generic
     @State private var searchText = ""
     @State private var selectedCategory = "common"
+    @State private var binOnlyInRealTab = false
+
+    private var filteredRealParts: [RealPartSpec] {
+        let base = binStore.allParts.filter { rp in
+            if binOnlyInRealTab && !binStore.isInBin(partID: rp.id) { return false }
+            return rp.isSMD || binStore.isInBin(partID: rp.id)
+        }
+        let searched = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? base
+            : base.filter { $0.matches(query: searchText) }
+        return searched.sorted { a, b in
+            let aIn = binStore.isInBin(partID: a.id)
+            let bIn = binStore.isInBin(partID: b.id)
+            if aIn != bIn { return aIn && !bIn }
+            return a.mpn < b.mpn
+        }
+    }
 
     private let commonKinds: Set<String> = [
         "dc-source", "resistor", "led", "capacitor", "ground", "switch",
@@ -58,7 +83,7 @@ struct PartsSidebarView: View {
                     Text("Components")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
-                    Text("\(filteredParts.count)")
+                    Text("\(paletteSource == .generic ? filteredParts.count : filteredRealParts.count)")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
@@ -66,11 +91,21 @@ struct PartsSidebarView: View {
                         .background(palette.surfaceSubtle, in: Capsule())
                 }
 
+                // Generic vs My Bin / Real SMD switcher
+                Picker("Source", selection: $paletteSource) {
+                    ForEach(PaletteSource.allCases) { src in
+                        Text(src.rawValue).tag(src)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                    TextField("Search 61 components…", text: $searchText)
+                    TextField(paletteSource == .generic ? "Search 61 components…" : "Search MPN, 0805, SOT-23, LCSC…", text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                     if !searchText.isEmpty {
@@ -89,7 +124,7 @@ struct PartsSidebarView: View {
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
-                if searchText.isEmpty {
+                if paletteSource == .generic && searchText.isEmpty {
                     Picker("Category", selection: $selectedCategory) {
                         ForEach(categories, id: \.id) { cat in
                             Text(cat.name).tag(cat.id)
@@ -98,6 +133,20 @@ struct PartsSidebarView: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .controlSize(.small)
+                } else if paletteSource == .realSMD {
+                    HStack(spacing: 6) {
+                        Toggle(isOn: $binOnlyInRealTab) {
+                            Text("In My Bin (\(binStore.totalBinPartTypes))")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .toggleStyle(.checkbox)
+                        Spacer()
+                        Button("Manage…") {
+                            store.activeModal = .partsBin()
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+                    }
                 }
             }
             .padding(12)
@@ -106,9 +155,14 @@ struct PartsSidebarView: View {
 
             // Parts List
             ScrollView {
-                LazyVStack(spacing: 4) {
+                Group {
+                    if paletteSource == .realSMD {
+                        realPartsListBody
+                    } else {
+                        LazyVStack(spacing: 4) {
                     ForEach(filteredParts) { part in
                         let isArmed: Bool = {
+                            if store.armedRealPart != nil { return false }
                             if case .place(let kind) = store.activeTool { return kind == part.kind }
                             return false
                         }()
@@ -116,7 +170,9 @@ struct PartsSidebarView: View {
                         Button {
                             if isArmed {
                                 store.activeTool = .select
+                                store.armedRealPart = nil
                             } else {
+                                store.armedRealPart = nil
                                 store.activeTool = .place(kind: part.kind)
                                 store.wireStartPin = nil
                             }
@@ -188,6 +244,8 @@ struct PartsSidebarView: View {
                         .help("Click to arm or drag onto the schematic to place \(part.name)")
                     }
                 }
+                    }
+                }
                 .padding(8)
             }
 
@@ -249,5 +307,122 @@ struct PartsSidebarView: View {
             .padding(10)
         }
         .background(palette.sidebarBackground)
+    }
+
+    @ViewBuilder
+    private var realPartsListBody: some View {
+        let items = filteredRealParts
+        if items.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "shippingbox")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.secondary)
+                Text(binOnlyInRealTab ? "Your Parts Bin is empty." : "No matching SMD parts.")
+                    .font(.system(size: 12, weight: .semibold))
+                if binOnlyInRealTab {
+                    Button("Load SMD Starter Kits") {
+                        for kitID in ["kit-0805-resistors", "kit-0805-caps", "kit-smd-semis"] {
+                            if let kit = CuratedRealPartLibrary.starterKits.first(where: { $0.id == kitID }) {
+                                binStore.applyStarterKit(kit)
+                            }
+                        }
+                        store.notify("Stocked 0805 Resistors, Caps & SMD Semis into My Parts Bin")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        } else {
+            LazyVStack(spacing: 4) {
+                ForEach(items) { rp in
+                    let primaryKind = rp.compatibleKinds.first ?? "resistor"
+                    let isArmed = store.armedRealPart?.id == rp.id && store.activeTool.isPlace
+                    let binQty = binStore.quantityInBin(partID: rp.id)
+
+                    Button {
+                        if isArmed {
+                            store.activeTool = .select
+                            store.armedRealPart = nil
+                        } else {
+                            store.armedRealPart = rp
+                            store.activeTool = .place(kind: primaryKind)
+                            store.wireStartPin = nil
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            MiniSymbolView(
+                                paths: store.catalog?.symbols[primaryKind] ?? [],
+                                strokeColor: isArmed ? palette.accent : palette.schematicStroke
+                            )
+                            .frame(width: 30, height: 26)
+                            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 4) {
+                                    Text(rp.mpn)
+                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(isArmed ? palette.accent : .primary)
+                                        .lineLimit(1)
+                                    Text(rp.packageCode.rawValue)
+                                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 3.5))
+                                        .foregroundStyle(palette.accent)
+                                }
+                                HStack(spacing: 4) {
+                                    if let val = rp.valueDisplay {
+                                        Text(val)
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        Text(rp.category.rawValue)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if binQty > 0 {
+                                        Text("· Bin: \(binQty)")
+                                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(palette.positive)
+                                    }
+                                }
+                            }
+                            Spacer()
+                            if isArmed {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(palette.accent)
+                            }
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5.5)
+                        .background(isArmed ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(isArmed ? palette.accent.opacity(0.6) : .clear, lineWidth: 1))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onDrag {
+                        NSItemProvider(object: "macelab-part:realpart:\(rp.id)" as NSString)
+                    } preview: {
+                        HStack(spacing: 6) {
+                            MiniSymbolView(
+                                paths: store.catalog?.symbols[primaryKind] ?? [],
+                                strokeColor: palette.accent,
+                                lineWidth: 2
+                            )
+                            .frame(width: 26, height: 22)
+                            Text("\(rp.mpn) (\(rp.packageCode.rawValue))")
+                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .help("Click to arm or drag onto schematic to place \(rp.mpn) (\(rp.packageCode.rawValue)) with real datasheet specs")
+                }
+            }
+        }
     }
 }

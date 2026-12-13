@@ -201,6 +201,7 @@ final class WorkbenchStore: ObservableObject {
     @Published var dmmEnabled = false
     @Published var showCircuitExplainer = false
     @Published var assignedRealParts: [String: String] = [:] // componentID -> RealPartSpec.id
+    @Published var armedRealPart: RealPartSpec? = nil
     @Published var smdAssemblyMode = false
     @Published var smdAssemblyHighlightedIDs: Set<String> = []
     @Published var smdAssembledPartIDs: Set<String> = []
@@ -1173,6 +1174,17 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func placePart(kind: String, at point: ELabPoint) {
+        if kind.hasPrefix("realpart:") {
+            let partID = String(kind.dropFirst("realpart:".count))
+            if let rp = PartsBinStore.shared.part(id: partID) {
+                Task { _ = await placeRealPart(rp, at: point) }
+                return
+            }
+        }
+        if let armed = armedRealPart, armed.compatibleKinds.contains(kind) {
+            Task { _ = await placeRealPart(armed, at: point) }
+            return
+        }
         let snappedX = (point.x / 10.0).rounded() * 10.0
         let snappedY = (point.y / 10.0).rounded() * 10.0
         let params: [String: JSONValue] = [
@@ -1188,6 +1200,37 @@ final class WorkbenchStore: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Places a real SMD/THT part directly onto the schematic, sets its fixed value, assigns its MPN/footprint/pinout,
+    /// and syncs its live ELab solver parameters in one atomic step.
+    @discardableResult
+    func placeRealPart(_ part: RealPartSpec, at point: ELabPoint) async -> String? {
+        guard let kind = part.compatibleKinds.first else { return nil }
+        let beforeIDs = Set(snapshot?.components.map(\.id) ?? [])
+        let snappedX = (point.x / 10.0).rounded() * 10.0
+        let snappedY = (point.y / 10.0).rounded() * 10.0
+        let params: [String: JSONValue] = [
+            "kind": .string(kind),
+            "position": .object(["x": .number(snappedX), "y": .number(snappedY)])
+        ]
+        let turns = (placementRotation / 90) % 4
+        let placed = await runCommand("component.place", params: params)
+        guard placed != nil else { return nil }
+
+        let newID: String? = {
+            if let sel = snapshot?.selected, !sel.isEmpty, !beforeIDs.contains(sel) { return sel }
+            return snapshot?.components.first(where: { !beforeIDs.contains($0.id) })?.id ?? snapshot?.selected
+        }()
+        guard let cid = newID, !cid.isEmpty else { return nil }
+
+        if turns > 0 {
+            for _ in 0..<turns {
+                _ = await runCommand("component.rotate", params: ["id": .string(cid)], silentError: true)
+            }
+        }
+        await assignRealPart(part, toComponentID: cid, syncSolver: true)
+        return cid
     }
 
     func connectWire(from: String, to: String) {
