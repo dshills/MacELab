@@ -523,7 +523,10 @@ enum PCBAutoLayoutEngine {
     ) -> PCBLayout {
         let placed = autoPlace(from: snapshot, existing: existing, strategy: strategy)
         let routed = PCBAStarRouter.routeAll(layout: placed, snapshot: snapshot)
-        return PCBStitchingEngine.addThermalAndGroundVias(layout: routed, snapshot: snapshot, strategy: strategy)
+        var stitched = PCBStitchingEngine.addThermalAndGroundVias(layout: routed, snapshot: snapshot, strategy: strategy)
+        stitched.engineVersion = PCBLayout.currentEngineVersion
+        stitched.isUserCustomized = false
+        return stitched
     }
 
     static func snapToGrid(_ v: Double, grid: Double) -> Double {

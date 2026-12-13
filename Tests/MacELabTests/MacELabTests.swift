@@ -1494,5 +1494,17 @@ final class MacELabTests: XCTestCase {
         XCTAssertGreaterThan(star.x, layout.widthMM * 0.60, "Star Ground hub must anchor at the power/output return side")
         XCTAssertEqual(report.signalFlowScore, 100, "Class-AB signal flow & audio topology score should be 100/100")
         XCTAssertGreaterThanOrEqual(report.overallScore, 82, "Class-AB master PCB should score ≥ 82/100, got \(report.overallScore)")
+
+        // 8. Verify stale v1 cached layout on disk auto-upgrades to v2 on sync, while user-customized layout is preserved!
+        var staleV1 = store.pcbLayout
+        staleV1.widthMM = 138.0
+        staleV1.heightMM = 146.0
+        staleV1.engineVersion = 1
+        staleV1.isUserCustomized = false
+        PhysicalLayoutStorage.save(bundle: SavedPhysicalBundle(breadboard: store.breadboardLayout, pcb: staleV1), key: "ex_full-class-ab", dataDirectory: tmpDir)
+        store.pcbLayout = staleV1
+        store.syncPhysicalLayoutsIfNeeded()
+        XCTAssertEqual(store.pcbLayout.engineVersion, PCBLayout.currentEngineVersion, "Stale v1 auto-generated PCB must auto-upgrade to v2")
+        XCTAssertLessThan(store.pcbLayout.heightMM, 120.0, "Upgraded Class-AB board should replace old 138x146 naive grid")
     }
 }

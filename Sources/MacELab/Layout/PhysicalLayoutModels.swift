@@ -704,6 +704,10 @@ struct PCBVia: Codable, Identifiable, Equatable, Sendable {
 }
 
 struct PCBLayout: Codable, Equatable, Sendable {
+    /// Incremented whenever the automated PCB placement/routing engine advances so stale auto-generated
+    /// layouts saved by older builds upgrade automatically while preserving user-customized boards.
+    static let currentEngineVersion: Int = 2
+
     var widthMM: Double = 80.0
     var heightMM: Double = 55.0
     var cornerRadiusMM: Double = 3.0
@@ -717,6 +721,8 @@ struct PCBLayout: Codable, Equatable, Sendable {
     var traces: [PCBTrace] = []
     var vias: [PCBVia] = []
     var circuitSignature: String = ""
+    var engineVersion: Int = PCBLayout.currentEngineVersion
+    var isUserCustomized: Bool = false
 
     init() {}
 
@@ -735,6 +741,8 @@ struct PCBLayout: Codable, Equatable, Sendable {
         traces = try c.decodeIfPresent([PCBTrace].self, forKey: .traces) ?? []
         vias = try c.decodeIfPresent([PCBVia].self, forKey: .vias) ?? []
         circuitSignature = try c.decodeIfPresent(String.self, forKey: .circuitSignature) ?? ""
+        engineVersion = try c.decodeIfPresent(Int.self, forKey: .engineVersion) ?? 1
+        isUserCustomized = try c.decodeIfPresent(Bool.self, forKey: .isUserCustomized) ?? false
     }
 }
 

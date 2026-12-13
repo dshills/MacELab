@@ -1357,19 +1357,28 @@ final class WorkbenchStore: ObservableObject {
     func syncPhysicalLayoutsIfNeeded() {
         let sig = PhysicalNetlistHelper.circuitSignature(for: snapshot)
         guard !sig.isEmpty else { return }
-        if breadboardLayout.circuitSignature == sig && pcbLayout.circuitSignature == sig {
+        if breadboardLayout.circuitSignature == sig
+            && pcbLayout.circuitSignature == sig
+            && (pcbLayout.isUserCustomized || pcbLayout.engineVersion >= PCBLayout.currentEngineVersion) {
             return
         }
         if let saved = PhysicalLayoutStorage.load(key: layoutStorageKey, dataDirectory: engineManager.dataDirectory),
            saved.breadboard.circuitSignature == sig,
            saved.pcb.circuitSignature == sig {
             breadboardLayout = saved.breadboard
-            pcbLayout = saved.pcb
+            if saved.pcb.isUserCustomized || saved.pcb.engineVersion >= PCBLayout.currentEngineVersion {
+                pcbLayout = saved.pcb
+            } else {
+                // Automatically upgrade stale v1 auto-generated PCB layouts to the current Pro layout engine
+                pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: snapshot, existing: saved.pcb, strategy: pcbLayoutStrategy)
+                savePhysicalLayouts()
+            }
             clearPCBUndoHistory()
             return
         }
         breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
-        pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: snapshot, existing: pcbLayout.placements.isEmpty ? nil : pcbLayout)
+        pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: snapshot, existing: pcbLayout.placements.isEmpty ? nil : pcbLayout, strategy: pcbLayoutStrategy)
+        savePhysicalLayouts()
         clearPCBUndoHistory()
     }
 
@@ -1411,6 +1420,8 @@ final class WorkbenchStore: ObservableObject {
     func mutatePCBLayout(_ transform: (inout PCBLayout) -> Void) {
         pushPCBUndo()
         transform(&pcbLayout)
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
     }
 
@@ -1496,6 +1507,8 @@ final class WorkbenchStore: ObservableObject {
         pushPCBUndo()
         pcbLayout.placements[idx].xMM = point.x
         pcbLayout.placements[idx].yMM = point.y
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
     }
 
@@ -1503,6 +1516,8 @@ final class WorkbenchStore: ObservableObject {
         guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
         pushPCBUndo()
         pcbLayout.placements[idx].rotationDeg = (pcbLayout.placements[idx].rotationDeg + 90) % 360
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
     }
 
@@ -1511,6 +1526,8 @@ final class WorkbenchStore: ObservableObject {
         pushPCBUndo()
         let nextSide: PCBBoardSide = pcbLayout.placements[idx].side == .front ? .back : .front
         pcbLayout.placements[idx].side = nextSide
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
         notify("Flipped \(componentID) to \(nextSide.rawValue) side")
     }
@@ -1521,6 +1538,8 @@ final class WorkbenchStore: ObservableObject {
         if pcbLayout.defaultTraceWidthMM < rules.minTraceWidthMM {
             pcbLayout.defaultTraceWidthMM = rules.minTraceWidthMM
         }
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
     }
 
@@ -1528,6 +1547,8 @@ final class WorkbenchStore: ObservableObject {
         guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
         pushPCBUndo()
         pcbLayout.placements[idx].footprintStyle = style
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
     }
 
@@ -1536,6 +1557,8 @@ final class WorkbenchStore: ObservableObject {
         pushPCBUndo()
         let id = "T\(pcbLayout.traces.count + 1)-\(UUID().uuidString.prefix(3))"
         pcbLayout.traces.append(PCBTrace(id: id, netID: netID, layer: layer, widthMM: pcbLayout.defaultTraceWidthMM, points: points))
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
     }
 
@@ -1543,6 +1566,8 @@ final class WorkbenchStore: ObservableObject {
         guard pcbLayout.traces.contains(where: { $0.id == id }) else { return }
         pushPCBUndo()
         pcbLayout.traces.removeAll { $0.id == id }
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
     }
 
@@ -1552,6 +1577,8 @@ final class WorkbenchStore: ObservableObject {
         let drill = max(0.3, pcbLayout.designRules.minViaDrillMM)
         let outer = max(drill + 0.35, pcbLayout.designRules.minViaOuterMM)
         pcbLayout.vias.append(PCBVia(id: id, netID: netID, xMM: point.x, yMM: point.y, drillMM: drill, outerMM: outer))
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
     }
 
