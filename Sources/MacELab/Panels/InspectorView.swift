@@ -355,6 +355,15 @@ private struct InspectTabContent: View {
         }
 
         // Advanced device model configuration shortcut
+        if PhysicalFootprintLibrary.isPhysicalPart(kind: comp.kind) {
+            ComponentPinoutAndSafetyCard(
+                component: comp,
+                snapshot: store.snapshot,
+                netInfo: store.pcbAnalysis.netInfo,
+                palette: palette
+            )
+        }
+
         if let configCmd = modelConfigCommand(for: comp.kind) {
             VStack(alignment: .leading, spacing: 6) {
                 sectionHeader("Device Model")

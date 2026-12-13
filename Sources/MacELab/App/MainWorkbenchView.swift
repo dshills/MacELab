@@ -13,6 +13,7 @@ struct MainWorkbenchView: View {
     @State private var dragBaseSplitRatio: CGFloat?
     @State private var headerWidth: CGFloat = 1440
     @State private var showThemePopover = false
+    @State private var showCalcPopover = false
 
     private var palette: StudioPalette {
         StudioPalette.resolve(store.appearance, systemScheme: systemScheme)
@@ -495,6 +496,31 @@ struct MainWorkbenchView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Toggle Dual-Probe Digital Multimeter (click pins, breadboard holes, or PCB pads to measure ΔV, AC RMS, Current & Continuity)")
+
+                Button {
+                    showCalcPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "function")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        if !compact {
+                            Text("Calc")
+                                .font(.system(size: 12, weight: showCalcPopover ? .bold : .medium))
+                                .lineLimit(1)
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, compact ? 7 : 9)
+                    .padding(.vertical, 5)
+                    .background(showCalcPopover ? palette.accentSoft : palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(showCalcPopover ? palette.accent : palette.borderSubtle, lineWidth: 1))
+                    .foregroundStyle(showCalcPopover ? palette.accent : .primary)
+                }
+                .buttonStyle(.plain)
+                .help("Electronics Calculators (LED Resistor, Divider, RC Filter, 555 Timer, Op-Amp Gain)")
+                .popover(isPresented: $showCalcPopover, arrowEdge: .bottom) {
+                    ElectronicsCalculatorsPopover(store: store, palette: palette)
+                }
 
                 headerButton("Projects", icon: "folder", iconOnly: compact) {
                     store.activeModal = .projects

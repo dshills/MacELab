@@ -2458,4 +2458,51 @@ final class MacELabTests: XCTestCase {
         let pdfDoc = try XCTUnwrap(CGPDFDocument(provider))
         XCTAssertGreaterThanOrEqual(pdfDoc.numberOfPages, 2, "Build booklet must include Page 1 (1:1 board + wire ruler) and Page 2+ (resistor cheat sheet, checklist & BOM)")
     }
+
+    func testComponentSafetyAdvisorAndElectronicsCalculators() {
+        // 1. LED Resistor + E24 rounding: (5 V - 2 V) / 15 mA = 200 Ω exact -> 200 Ω E24
+        let led = ElectronicsCalculatorEngine.ledResistor(supplyV: 5.0, forwardV: 2.0, currentMA: 15.0)
+        XCTAssertEqual(led.exactOhms, 200.0, accuracy: 0.1)
+        XCTAssertEqual(led.e24Ohms, 200.0, accuracy: 0.1)
+        XCTAssertEqual(led.actualCurrentMA, 15.0, accuracy: 0.1)
+        XCTAssertLessThan(led.powerW, 0.25)
+
+        // (9 V - 1.9 V) / 20 mA = 355 Ω -> rounds up cleanly to E24 360 Ω
+        let led9V = ElectronicsCalculatorEngine.ledResistor(supplyV: 9.0, forwardV: 1.9, currentMA: 20.0)
+        XCTAssertEqual(led9V.e24Ohms, 360.0, accuracy: 0.1)
+
+        // 2. Voltage Divider: 10 V across 10k / 10k -> 5.0 V
+        let div = ElectronicsCalculatorEngine.voltageDivider(vin: 10.0, r1: 10_000, r2: 10_000)
+        XCTAssertEqual(div.vout, 5.0, accuracy: 1e-6)
+        XCTAssertEqual(div.currentA, 0.0005, accuracy: 1e-7)
+
+        // 3. RC Low-Pass Filter: 1 kΩ + 1 µF -> fc ≈ 159.15 Hz, τ = 1 ms
+        let rc = ElectronicsCalculatorEngine.rcFilter(rOhms: 1000, cFarads: 1e-6)
+        XCTAssertEqual(rc.cutoffHz, 159.155, accuracy: 0.1)
+        XCTAssertEqual(rc.tauS, 0.001, accuracy: 1e-7)
+
+        // 4. 555 Astable Timer & Op-Amp Gain
+        let t555 = ElectronicsCalculatorEngine.timer555Astable(raOhms: 10_000, rbOhms: 47_000, cFarads: 10e-6)
+        XCTAssertGreaterThan(t555.freqHz, 1.0)
+        XCTAssertGreaterThan(t555.dutyPct, 50.0)
+
+        let inv = ElectronicsCalculatorEngine.opAmpGain(rfOhms: 10_000, rinOhms: 1_000, inverting: true)
+        XCTAssertEqual(inv.gain, -10.0, accuracy: 1e-6)
+        XCTAssertEqual(inv.gainDB, 20.0, accuracy: 0.05)
+
+        // 5. Safety Advisor detects 1/4 W resistor overload
+        let hotResistor = ComponentModel(
+            id: "R1", kind: "resistor", name: "Resistor", terminals: ["1", "2"],
+            position: ELabPoint(x: 0, y: 0), value: 100, unit: "Ω", model: nil, rotation: 0, label: nil, sheet: nil,
+            switchClosed: nil, wiperPosition: nil, temperatureC: nil, illuminanceLux: nil,
+            initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil, block: nil, thermal: nil, device: nil, power: nil
+        )
+        let hotNetInfo = PhysicalNetInfo(
+            terminalToNet: [:], netToTerminals: [:], groundNetID: nil, supplyNetID: nil,
+            netPeakCurrentA: [:], componentPowerW: ["R1": 0.48]
+        )
+        let report = ComponentSafetyAdvisor.evaluate(component: hotResistor, snapshot: nil, netInfo: hotNetInfo)
+        XCTAssertEqual(report.worstSeverity, "overload", "0.48 W resistor must trigger 1/4 W overload warning")
+        XCTAssertTrue(report.advice.contains("1/2 W"), "Overload advice should recommend upgrading wattage")
+    }
 }
