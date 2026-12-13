@@ -54,15 +54,14 @@ struct InstrumentsDockView: View {
                     }
                 }
 
-                // Quick Lab Report PDF button
+                // Quick Record button
                 Button {
-                    store.activeModal = .labReport
+                    store.activeModal = .recordDialog
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "doc.richtext")
-                            .font(.system(size: 10.5))
-                        Text("Lab Report")
-                            .font(.system(size: 11.5, weight: .medium))
+                    HStack(spacing: 5) {
+                        Circle().fill(Color.red).frame(width: 6.5, height: 6.5)
+                        Text("Record")
+                            .font(.system(size: 11, weight: .semibold))
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
@@ -70,27 +69,16 @@ struct InstrumentsDockView: View {
                     .foregroundStyle(palette.instrumentText)
                 }
                 .buttonStyle(.plain)
-                .help("Export a printable Lab Report PDF with schematic, plots, measurements & notes")
-
-                // Quick Record button
-                Button {
-                    store.activeModal = .recordDialog
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle().fill(Color.red).frame(width: 7, height: 7)
-                        Text("Record")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.08), in: Capsule())
-                    .foregroundStyle(palette.instrumentText)
-                }
-                .buttonStyle(.plain)
                 .help("Record a high-precision transient capture")
 
-                // Workbench Tools menu (Exports, Imports, Command Palette)
+                // Unified Instrument Actions menu (Lab Report PDF, CSV/JSON Export & Import)
                 Menu {
+                    Button {
+                        store.activeModal = .labReport
+                    } label: {
+                        Label("Export Lab Report PDF…", systemImage: "doc.richtext")
+                    }
+                    Divider()
                     Button("Export Visible Scope CSV…") {
                         store.exportArtifact(kind: "csv", defaultFilename: "\(store.documentTitle)-scope.csv", fileExtension: "csv")
                     }
@@ -108,13 +96,14 @@ struct InstrumentsDockView: View {
                     Divider()
                     Button("All Workbench Commands (⌘K)…") { store.activeModal = .commandPalette() }
                 } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 12.5))
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 13))
                         .foregroundStyle(palette.instrumentMuted)
                         .frame(width: 24, height: 24)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .help("Lab Report PDF, Scope CSV/JSON export & import")
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -167,8 +156,8 @@ private struct ScopeBenchView: View {
     @State private var activeCursor: String = "a"
     @State private var showTracesPopover = false
     @State private var showAnalysisPopover = false
-    @State private var showTriggerPopover = false
-    @State private var showMathPopover = false
+    @State private var showBenchPopover = false
+    @State private var benchPopoverTab: Int = 0
     @State private var isDraggingTrigger = false
     @State private var hoverNormX: Double?
 
@@ -280,118 +269,70 @@ private struct ScopeBenchView: View {
 
                 Spacer()
 
-                // Benchtop Edge Trigger Controls (Draggable Level + Rising/Falling + Auto-50%)
-                HStack(spacing: 3) {
-                    let statusColor: Color = {
-                        switch frame.status {
-                        case .off: return palette.instrumentMuted
-                        case .triggered: return palette.positive
-                        case .autoFreeRun: return triggerAmberColor
-                        }
+                // Compact active indicators (only shown when Trigger or A−B math is ON)
+                if store.scopeTrigger.enabled {
+                    let isTriggered: Bool = {
+                        if case .triggered = frame.status { return true }
+                        return false
                     }()
+                    let statusColor: Color = isTriggered ? palette.positive : triggerAmberColor
                     Button {
-                        if !store.scopeTrigger.enabled {
-                            if !store.scopeTrigger.hasUserSetLevel,
-                               let mid = ScopeTriggerEngine.autoMidpointLevel(traces: store.activeScope?.traces ?? [], sourceProbeID: store.scopeTrigger.sourceProbeID) {
-                                store.scopeTrigger.level = mid
-                            }
-                            store.scopeTrigger.enabled = true
-                        } else {
-                            store.scopeTrigger.enabled = false
-                        }
+                        benchPopoverTab = 0
+                        showBenchPopover = true
                     } label: {
                         HStack(spacing: 4) {
-                            Circle().fill(statusColor).frame(width: 6, height: 6)
-                            Text(store.scopeTrigger.enabled ? (frame.status == .autoFreeRun ? "AUTO \(store.scopeTrigger.slope.symbol)" : "TRIG \(store.scopeTrigger.slope.symbol)") : "TRIG")
-                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            Circle().fill(statusColor).frame(width: 5.5, height: 5.5)
+                            Text(frame.status == .autoFreeRun ? "AUTO \(store.scopeTrigger.slope.symbol)" : "TRIG \(store.scopeTrigger.slope.symbol)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3.5)
-                        .background(store.scopeTrigger.enabled ? statusColor.opacity(0.20) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
-                        .foregroundStyle(store.scopeTrigger.enabled ? statusColor : palette.instrumentMuted)
+                        .background(statusColor.opacity(0.18), in: Capsule())
+                        .foregroundStyle(statusColor)
                     }
                     .buttonStyle(.plain)
-                    .help("Toggle benchtop oscilloscope edge trigger (drag amber line on scope to set threshold)")
-
-                    Button {
-                        showTriggerPopover = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 10))
-                            .foregroundStyle(palette.instrumentMuted)
-                            .frame(width: 20, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Configure Trigger Source, Slope, Level & Pre-Trigger Position")
-                    .popover(isPresented: $showTriggerPopover) {
-                        scopeTriggerPopover
-                    }
+                    .help("Edge trigger active — click to adjust")
                 }
-                .padding(2)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
 
-                // Differential Math (A − B) Toggle & Channel Picker
-                HStack(spacing: 2) {
-                    let canMath = (store.activeScope?.traces?.count ?? 0) >= 2
+                if store.scopeMath.enabled {
                     Button {
-                        store.scopeMath.enabled.toggle()
+                        benchPopoverTab = 1
+                        showBenchPopover = true
                     } label: {
                         Text("A−B")
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 6)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 7)
                             .padding(.vertical, 3.5)
-                            .background(store.scopeMath.enabled ? mathTraceColor.opacity(0.26) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
-                            .foregroundStyle(store.scopeMath.enabled ? mathTraceColor : palette.instrumentMuted)
+                            .background(mathTraceColor.opacity(0.22), in: Capsule())
+                            .foregroundStyle(mathTraceColor)
                     }
                     .buttonStyle(.plain)
-                    .disabled(!canMath)
-                    .opacity(canMath ? 1 : 0.4)
-                    .help(canMath ? "Toggle Differential Math Trace (Channel A − Channel B)" : "Add at least 2 same-unit probes to plot A − B differential math")
+                    .help("Differential math trace active — click to adjust")
+                }
 
-                    Button {
-                        showMathPopover = true
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(palette.instrumentMuted)
-                            .frame(width: 16, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canMath)
-                    .opacity(canMath ? 1 : 0.4)
-                    .popover(isPresented: $showMathPopover) {
-                        scopeMathPopover
+                // Unified Bench Controls Popover (Trigger, A−B Math, Cursors A/B)
+                Button {
+                    showBenchPopover = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 10.5))
+                        Text("Controls")
+                            .font(.system(size: 11, weight: .medium))
                     }
                 }
-                .padding(2)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
-
-                // Cursor Selector & Clear
-                HStack(spacing: 3) {
-                    cursorButton("A", active: activeCursor == "a") { activeCursor = "a" }
-                    cursorButton("B", active: activeCursor == "b") { activeCursor = "b" }
-                    if store.activeScope?.a != nil || store.activeScope?.b != nil {
-                        Button("Clear") {
-                            let cmd = store.isViewingRecording ? "recording.cursor.clear" : "scope.cursor.clear"
-                            Task {
-                                await store.runCommand(cmd, params: ["cursor": .string("a")], silentError: true)
-                                await store.runCommand(cmd, params: ["cursor": .string("b")], silentError: true)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(palette.instrumentMuted)
-                        .padding(.horizontal, 4)
-                    }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Configure Edge Trigger, Differential Math (A−B), and Time Cursors A/B")
+                .popover(isPresented: $showBenchPopover) {
+                    scopeBenchControlsPopover
                 }
-                .padding(2)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
 
                 if store.isViewingRecording, let rec = store.snapshot?.recording {
                     Button {
                         store.activeModal = .schematicReplay(recordingID: rec.id)
                     } label: {
-                        Label("Replay on Schematic", systemImage: "play.rectangle.on.rectangle")
+                        Label("Replay", systemImage: "play.rectangle.on.rectangle")
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
@@ -408,11 +349,12 @@ private struct ScopeBenchView: View {
                     }
                 }
 
-                Button("Traces & Stats") {
+                Button("Traces") {
                     showTracesPopover = true
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .help("Choose plotted probes and view peak/RMS/frequency stats")
                 .popover(isPresented: $showTracesPopover) {
                     ScopeTracesPopover(store: store, palette: palette)
                 }
@@ -549,6 +491,58 @@ private struct ScopeBenchView: View {
         }
     }
 
+    private var scopeBenchControlsPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Scope Control", selection: $benchPopoverTab) {
+                Text("Trigger").tag(0)
+                Text("Math A−B").tag(1)
+                Text("Cursors").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+
+            if benchPopoverTab == 0 {
+                scopeTriggerPopover
+            } else if benchPopoverTab == 1 {
+                scopeMathPopover
+            } else {
+                scopeCursorsPopover
+            }
+        }
+        .frame(width: 286)
+    }
+
+    private var scopeCursorsPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Time Measurement Cursors")
+                .font(.system(size: 13.5, weight: .bold))
+            Text("Click or drag anywhere on the scope plot to place the active cursor and measure Δt and 1/Δt frequency.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                cursorButton("Cursor A", active: activeCursor == "a") { activeCursor = "a" }
+                cursorButton("Cursor B", active: activeCursor == "b") { activeCursor = "b" }
+                Spacer()
+                if store.activeScope?.a != nil || store.activeScope?.b != nil {
+                    Button("Clear Both") {
+                        let cmd = store.isViewingRecording ? "recording.cursor.clear" : "scope.cursor.clear"
+                        Task {
+                            await store.runCommand(cmd, params: ["cursor": .string("a")], silentError: true)
+                            await store.runCommand(cmd, params: ["cursor": .string("b")], silentError: true)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
+    }
+
     private var scopeTriggerPopover: some View {
         let traces = store.activeScope?.traces ?? []
         let frame = processedFrame
@@ -624,8 +618,8 @@ private struct ScopeBenchView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(14)
-        .frame(width: 280)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
     }
 
     private var scopeMathPopover: some View {
@@ -667,8 +661,8 @@ private struct ScopeBenchView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(14)
-        .frame(width: 270)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
     }
 
     @ViewBuilder

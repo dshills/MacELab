@@ -103,11 +103,11 @@ struct PartsSidebarView: View {
 
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                    TextField(paletteSource == .generic ? "Search 61 components…" : "Search MPN, 0805, SOT-23, LCSC…", text: $searchText)
+                    TextField(paletteSource == .generic ? "Search components…" : "Search MPN, 0805, LCSC…", text: $searchText)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 12))
                     if !searchText.isEmpty {
                         Button {
                             searchText = ""
@@ -120,9 +120,8 @@ struct PartsSidebarView: View {
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+                .padding(.vertical, 5.5)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
 
                 if paletteSource == .generic && searchText.isEmpty {
                     Picker("Category", selection: $selectedCategory) {
@@ -251,60 +250,57 @@ struct PartsSidebarView: View {
 
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
 
-            // Explore Examples & Guided Learning Footer
-            VStack(spacing: 8) {
+            // Compact 1-Row Footer (reclaims ~65px for the parts list)
+            HStack(spacing: 8) {
                 Button {
                     store.activeModal = .examples
                 } label: {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 6) {
                         Image(systemName: "sparkles.rectangle.stack")
-                            .font(.system(size: 16))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(palette.accent)
-                            .frame(width: 28, height: 28)
-                            .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7))
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Explore Examples")
-                                .font(.system(size: 12.5, weight: .semibold))
-                            Text("\(store.totalExampleCount) circuits to learn from")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                        Text("Examples")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("\(store.totalExampleCount)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(palette.surfaceSubtle, in: Capsule())
                     }
-                    .padding(10)
-                    .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.borderSubtle, lineWidth: 1))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 }
                 .buttonStyle(.plain)
+                .help("Browse \(store.totalExampleCount) example circuits")
 
-                HStack {
+                Spacer()
+
+                Menu {
                     Button {
                         store.activeModal = .helpAndShortcuts
                     } label: {
                         Label("Learn & Shortcuts", systemImage: "graduationcap")
-                            .font(.system(size: 11.5, weight: .medium))
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-
-                    Spacer()
-
                     Button {
                         store.activeModal = .troubleshoot
                     } label: {
-                        Label("Troubleshoot", systemImage: "stethoscope")
-                            .font(.system(size: 11.5, weight: .medium))
+                        Label("Troubleshoot Circuit", systemImage: "stethoscope")
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 }
-                .padding(.horizontal, 4)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Learning guides, shortcuts & troubleshooting")
             }
-            .padding(10)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
         }
         .background(palette.sidebarBackground)
     }

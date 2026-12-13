@@ -1163,25 +1163,7 @@ private struct InspectTabContent: View {
         }
         .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
-    }
-
-    private func actionButton(_ title: String, icon: String, isDestructive: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 11))
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
-            .foregroundStyle(isDestructive ? palette.danger : .primary)
-        }
-        .buttonStyle(.plain)
+        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -1254,7 +1236,9 @@ private struct SimulateTabContent: View {
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.warning.opacity(0.35), lineWidth: 1))
             }
 
-            // Transient Parameters (exact fields matching workbench.TransientSettings)
+            Divider().opacity(0.6)
+
+            // Transient Parameters (hairline-separated, no heavy border box)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("SAMPLING & STARTUP")
@@ -1262,9 +1246,9 @@ private struct SimulateTabContent: View {
                         .tracking(0.7)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Fit") { store.fitSampling() }
+                    Button("Auto-Fit") { store.fitSampling() }
                         .buttonStyle(.plain)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.accent)
                 }
 
@@ -1309,12 +1293,11 @@ private struct SimulateTabContent: View {
                 }
             }
             .font(.system(size: 12))
-            .padding(10)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
+
+            Divider().opacity(0.6)
 
             // Advance while paused
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text("ADVANCE WHILE PAUSED")
                     .font(.system(size: 10.5, weight: .bold))
                     .tracking(0.7)
@@ -1333,9 +1316,6 @@ private struct SimulateTabContent: View {
                     .disabled(store.snapshot?.paused != true)
                 }
             }
-            .padding(10)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
 
             // Live Input Source Modes
             if let modes = store.snapshot?.liveInputModes, !modes.isEmpty {
@@ -1415,51 +1395,17 @@ private struct DocumentTabContent: View {
     @ObservedObject var store: WorkbenchStore
     let palette: StudioPalette
 
+    @State private var showThemesDisclosure = false
+    @State private var showExportsDisclosure = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Appearance & Studio Themes
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("THEMES")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .tracking(0.7)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(store.appearance.label)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                }
-
-                // System automatic
-                inspectorThemeButton(.system)
-
-                Text("Light")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 2)
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                    ForEach(AppAppearance.lightThemes) { theme in
-                        inspectorThemeButton(theme)
-                    }
-                }
-
-                Text("Dark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 2)
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                    ForEach(AppAppearance.darkThemes) { theme in
-                        inspectorThemeButton(theme)
-                    }
-                }
-            }
-
-            // Display Cues
+        VStack(alignment: .leading, spacing: 12) {
+            // 1. Display Cues (hairline-separated, immediate access)
             if let prefs = store.snapshot?.display?.preferences {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 7) {
                     Text("SCHEMATIC CUES")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .tracking(0.7)
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(0.6)
                         .foregroundStyle(.secondary)
 
                     Toggle("Wire voltage colors", isOn: Binding(
@@ -1481,37 +1427,42 @@ private struct DocumentTabContent: View {
                 }
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .font(.system(size: 12))
-                .padding(10)
-                .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
+                .font(.system(size: 11.5))
+
+                Divider().opacity(0.6)
             }
 
-            // Organization (Sheets & Blocks)
+            // 2. Organization (Sheets & Blocks)
             VStack(alignment: .leading, spacing: 6) {
                 Text("HIERARCHY & BLOCKS")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .tracking(0.7)
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(0.6)
                     .foregroundStyle(.secondary)
 
                 Button {
                     store.activeModal = .manageSheets
                 } label: {
                     Label("Manage Sheets & Linked Copies…", systemImage: "rectangle.stack")
+                        .font(.system(size: 11.5))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
 
                 Button {
                     store.activeModal = .commandPalette(initialCommandID: "block.create")
                 } label: {
                     Label("Circuit Blocks…", systemImage: "cube")
+                        .font(.system(size: 11.5))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
-            // Audio Preview (Explicit playback!)
+            Divider().opacity(0.6)
+
+            // 3. Audio Preview (hairline-separated)
             VStack(alignment: .leading, spacing: 8) {
                 let audio = store.snapshot?.audio
                 let hasSounder = !store.sounderComponents.isEmpty
@@ -1520,8 +1471,8 @@ private struct DocumentTabContent: View {
 
                 HStack {
                     Text("AUDIO PREVIEW")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .tracking(0.7)
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(0.6)
                         .foregroundStyle(.secondary)
                     Spacer()
                     if let status = audio?.status {
@@ -1532,7 +1483,7 @@ private struct DocumentTabContent: View {
                 }
 
                 if !hasSounder {
-                    Text("Add a speaker, piezo, or active buzzer to render audio previews.")
+                    Text("Add a speaker, piezo, or buzzer to render audio previews.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -1573,7 +1524,7 @@ private struct DocumentTabContent: View {
                             }
                         }
                     }
-                    .frame(height: 46)
+                    .frame(height: 44)
                 }
 
                 HStack(spacing: 6) {
@@ -1584,7 +1535,7 @@ private struct DocumentTabContent: View {
                     .controlSize(.small)
                     .disabled(!hasSounder || audioBusy)
 
-                    Button(store.isPlayingAudio ? "Stop" : "Play Preview") {
+                    Button(store.isPlayingAudio ? "Stop" : "Play") {
                         if store.isPlayingAudio {
                             store.stopAudioPlayback()
                         } else {
@@ -1607,17 +1558,52 @@ private struct DocumentTabContent: View {
                     .help("Export WAV")
                 }
             }
-            .padding(10)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
 
-            // Export Hub
-            VStack(alignment: .leading, spacing: 6) {
-                Text("EXPORT & PRINT")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .tracking(0.7)
-                    .foregroundStyle(.secondary)
+            Divider().opacity(0.6)
 
+            // 4. Collapsible Studio Theme Picker (compact 1-line summary until expanded)
+            DisclosureGroup(isExpanded: $showThemesDisclosure) {
+                VStack(alignment: .leading, spacing: 7) {
+                    inspectorThemeButton(.system)
+
+                    Text("Light")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                        ForEach(AppAppearance.lightThemes) { theme in
+                            inspectorThemeButton(theme)
+                        }
+                    }
+
+                    Text("Dark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                        ForEach(AppAppearance.darkThemes) { theme in
+                            inspectorThemeButton(theme)
+                        }
+                    }
+                }
+                .padding(.top, 6)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Studio Theme")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    ThemeSwatchChip(theme: store.appearance)
+                    Text(store.appearance.label)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider().opacity(0.6)
+
+            // 5. Collapsible Export & Print Hub
+            DisclosureGroup(isExpanded: $showExportsDisclosure) {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                     Button("Export .elab") {
                         store.exportArtifact(kind: "project", defaultFilename: "\(store.documentTitle).elab", fileExtension: "elab")
@@ -1640,34 +1626,17 @@ private struct DocumentTabContent: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-            }
-
-            // Local MCP Agent Connection
-            VStack(alignment: .leading, spacing: 6) {
-                Text("LOCAL MCP AGENT")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .tracking(0.7)
-                    .foregroundStyle(.secondary)
-
-                Button {
-                    store.activeModal = .agentConnection
-                } label: {
-                    HStack {
-                        Circle()
-                            .fill(store.agent.enabled ? palette.positive : Color.secondary.opacity(0.4))
-                            .frame(width: 8, height: 8)
-                        Text(store.agent.enabled ? "Agent Connected" : "Connect MCP Agent…")
-                            .font(.system(size: 12, weight: .medium))
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(9)
-                    .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+                .padding(.top, 6)
+            } label: {
+                HStack {
+                    Text("Export & Print")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text("SVG · PDF · PNG · CSV")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
                 }
-                .buttonStyle(.plain)
             }
         }
     }

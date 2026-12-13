@@ -783,56 +783,27 @@ struct MainWorkbenchView: View {
         .buttonStyle(.plain)
     }
 
-    private func headerButton(_ title: String, icon: String, dotColor: Color? = nil, iconOnly: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                if let dotColor {
-                    if iconOnly {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: icon).font(.system(size: 12))
-                            Circle().fill(dotColor).frame(width: 6, height: 6).offset(x: 2, y: -2)
-                        }
-                    } else {
-                        Circle().fill(dotColor).frame(width: 6, height: 6)
-                    }
-                } else {
-                    Image(systemName: icon).font(.system(size: iconOnly ? 12 : 11.5))
-                }
-                if !iconOnly {
-                    Text(title)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                }
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(minWidth: iconOnly ? 28 : nil, minHeight: 26)
-            .padding(.horizontal, iconOnly ? 0 : 8)
-            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
-        }
-        .buttonStyle(.plain)
-        .help(title)
-    }
-
     // MARK: - Bottom Status Bar
 
     private var bottomStatusBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             HStack(spacing: 5) {
                 Circle()
                     .fill(store.isConnected ? palette.positive : palette.danger)
-                    .frame(width: 6.5, height: 6.5)
-                Text("Local ELab Engine")
-                    .font(.system(size: 11))
+                    .frame(width: 6, height: 6)
+                Text(store.isConnected ? "Engine Ready" : "Offline")
+                    .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.secondary)
             }
 
             Text("\(store.snapshot?.components.count ?? 0) parts · \(store.snapshot?.wires.count ?? 0) wires")
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 10.5, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
 
             if let sheets = store.snapshot?.sheets, !sheets.isEmpty {
                 Text("\(sheets.count + 1) sheets")
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
 
@@ -840,22 +811,43 @@ struct MainWorkbenchView: View {
 
             if let analysis = store.snapshot?.analysis {
                 Text(analysis)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
             }
 
             if let t = store.snapshot?.display?.time ?? store.snapshot?.mixed?.timeS ?? store.snapshot?.transient?.timeS {
                 Text("t = \(EngineeringFormat.time(t))")
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
+
+            // 1-Click Scope Bay Toggle (like Xcode's bottom debug area toggle)
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    store.showInstruments.toggle()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(store.showInstruments ? "Hide Scope" : "Scope")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .foregroundStyle(store.showInstruments ? palette.accent : .secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(store.showInstruments ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 4.5))
+            }
+            .buttonStyle(.plain)
+            .help("Toggle bottom Scope & Instruments bay (⌘3)")
 
             Button {
                 store.activeModal = .diagnosticReport
             } label: {
                 Image(systemName: "info.circle")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
             }
             .buttonStyle(.plain)
             .help("Engine Info & Diagnostic Report")

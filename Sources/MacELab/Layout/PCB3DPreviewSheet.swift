@@ -124,21 +124,24 @@ struct PCB3DCanvasView: View {
                 if hasPhysicalParts {
                     VStack {
                         HStack {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 6) {
                                 Image(systemName: thermalMode ? "flame.fill" : "cube.transparent.fill")
+                                    .font(.system(size: 10.5))
                                     .foregroundStyle(thermalMode ? Color(red: 1.0, green: 0.45, blue: 0.14) : palette.accent)
-                                Text("\(Int(store.pcbLayout.widthMM)) × \(Int(store.pcbLayout.heightMM)) mm")
-                                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                Text("\(Int(store.pcbLayout.widthMM))×\(Int(store.pcbLayout.heightMM)) mm")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .monospacedDigit()
                                 Text(thermalMode
-                                     ? "· Thermal IR · Peak \(Int(report.maxBoardTempC.rounded())) °C · Score \(report.overallScore)/100"
+                                     ? "· Peak \(Int(report.maxBoardTempC.rounded())) °C · \(report.overallScore)/100"
                                      : (xRayMode
-                                        ? "· X-Ray \(store.pcbLayout.stackup.shortLabel) Stackup · Z₀ \(Int(report.impedanceSummary.outerMicrostripZ0Ohm.rounded())) Ω · Score \(report.overallScore)/100"
-                                        : "· \(store.pcbLayout.stackup.shortLabel) 1.6 mm FR-4 · \(store.pcbLayout.solderMask.rawValue) · \(store.pcbLayout.placements.count) parts · Score \(report.overallScore)/100"))
-                                    .font(.system(size: 11))
+                                        ? "· X-Ray \(store.pcbLayout.stackup.badgeLabel) · Z₀ \(Int(report.impedanceSummary.outerMicrostripZ0Ohm.rounded())) Ω"
+                                        : "· \(store.pcbLayout.stackup.badgeLabel) · \(store.pcbLayout.placements.count) parts · \(report.overallScore)/100"))
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
                             .background(.ultraThinMaterial, in: Capsule())
                             .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
 
@@ -162,10 +165,10 @@ struct PCB3DCanvasView: View {
                         Spacer()
 
                         HStack {
-                            Text("Click switches/buttons or orbit · Scroll/pinch to zoom · Option-drag to pan · Double-click to reset")
-                                .font(.system(size: 11))
+                            Text("Orbit · Scroll zoom · ⌥-drag pan · 2× click reset")
+                                .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
                                 .background(.ultraThinMaterial, in: Capsule())
                                 .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
@@ -201,35 +204,7 @@ struct PCB3DCanvasView: View {
     private var toolbar3D: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                // 1. Camera view presets
-                HStack(spacing: 2) {
-                    ForEach(CameraPreset.allCases) { preset in
-                        let active = cameraPreset == preset
-                        Button {
-                            cameraPreset = preset
-                            cameraRequestToken += 1
-                        } label: {
-                            Text(preset == .isometric ? "Iso" : preset.rawValue)
-                                .font(.system(size: 11, weight: active ? .semibold : .regular))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
-                                .foregroundStyle(active ? palette.accent : .primary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("\(preset.rawValue) camera angle")
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(2.5)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
-
-                Divider().frame(height: 18)
-
-                // 2. Single 3-Mode Render Lens: 3D | Thermal | X-Ray
+                // 1. Single 3-Mode Render Lens: 3D | Thermal | X-Ray
                 HStack(spacing: 2) {
                     renderModeChip("3D", icon: "cube.fill", active: !thermalMode && !xRayMode, tint: palette.accent) {
                         thermalMode = false
@@ -249,49 +224,57 @@ struct PCB3DCanvasView: View {
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
-                // Animated 3D Current Flow Pulses toggle
-                Button {
-                    currentFlowMode.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 10))
-                        Text("Flow")
-                            .font(.system(size: 11, weight: currentFlowMode ? .semibold : .medium))
-                            .lineLimit(1)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(currentFlowMode ? palette.currentCue.opacity(0.24) : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(currentFlowMode ? palette.currentCue.opacity(0.7) : palette.borderSubtle, lineWidth: 1))
-                    .foregroundStyle(currentFlowMode ? palette.currentCue : .secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Animate glowing current pulses traveling through copper traces (and inner layers in X-Ray mode)")
-
-                // 3. Compact Board Finish & Turntable Popover
+                // 2. Unified View & Finish Popover (Camera presets, Flow animation, Solder mask & Turntable)
                 Button {
                     showFinishPopover = true
                 } label: {
                     HStack(spacing: 5) {
                         Circle()
                             .fill(store.pcbLayout.solderMask.color)
-                            .frame(width: 11, height: 11)
-                            .overlay(Circle().stroke(Color.white.opacity(0.6), lineWidth: 1))
-                        Text("Finish")
+                            .frame(width: 9.5, height: 9.5)
+                            .overlay(Circle().stroke(Color.white.opacity(0.6), lineWidth: 0.8))
+                        Text("View")
                             .font(.system(size: 11, weight: .medium))
                             .lineLimit(1)
+                        if currentFlowMode || autoSpin {
+                            Circle()
+                                .fill(palette.accent)
+                                .frame(width: 5, height: 5)
+                        }
                     }
                     .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Solder mask finish & turntable spin")
+                .help("Camera presets, copper current flow animation, solder mask finish & turntable spin")
                 .popover(isPresented: $showFinishPopover) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Board Appearance")
-                            .font(.system(size: 13, weight: .bold))
+                    VStack(alignment: .leading, spacing: 11) {
+                        Text("Camera Angle")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            ForEach(CameraPreset.allCases) { preset in
+                                let active = cameraPreset == preset
+                                Button {
+                                    cameraPreset = preset
+                                    cameraRequestToken += 1
+                                } label: {
+                                    Text(preset.rawValue)
+                                        .font(.system(size: 11, weight: active ? .semibold : .regular))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 4)
+                                        .background(active ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+                                        .foregroundStyle(active ? palette.accent : .primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Divider()
+
+                        Text("Solder Mask — \(store.pcbLayout.solderMask.rawValue)")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.secondary)
                         HStack(spacing: 8) {
                             ForEach(SolderMaskFinish.allCases) { finish in
                                 Button {
@@ -312,21 +295,23 @@ struct PCB3DCanvasView: View {
                                 .help(finish.rawValue)
                             }
                         }
-                        Text(store.pcbLayout.solderMask.rawValue)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+
                         Divider()
+
+                        Toggle("Animated Current Flow", isOn: $currentFlowMode)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 12, weight: .medium))
                         Toggle("Turntable Spin", isOn: $autoSpin)
                             .toggleStyle(.checkbox)
                             .font(.system(size: 12, weight: .medium))
                     }
                     .padding(14)
-                    .frame(width: 210)
+                    .frame(width: 236)
                 }
 
                 Divider().frame(height: 18)
 
-                // 4. Consolidated Export Menu
+                // 3. Consolidated Fab & Export Menu
                 Menu {
                     Button {
                         store.activeModal = .smartBOM
@@ -345,25 +330,25 @@ struct PCB3DCanvasView: View {
                         Label("Export 1:1 Printable PDF…", systemImage: "printer")
                     }
                 } label: {
-                    Label("Export", systemImage: "arrow.down.doc")
-                        .font(.system(size: 11, weight: .semibold))
+                    Label("Fab", systemImage: "shippingbox")
+                        .font(.system(size: 11, weight: .medium))
                         .lineLimit(1)
                 }
                 .menuStyle(.borderedButton)
                 .controlSize(.small)
                 .fixedSize()
 
-                // 5. Live simulation Run / Pause right on the 3D bench
+                // 4. Calm Run / Pause toggle right on the 3D bench
                 Button {
                     store.togglePlayPause()
                 } label: {
                     let isPaused = store.snapshot?.paused ?? false
                     Label(isPaused ? "Run" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
                         .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isPaused ? palette.positive : palette.warning)
                         .lineLimit(1)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint((store.snapshot?.paused ?? false) ? palette.positive : palette.warning)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .fixedSize(horizontal: true, vertical: false)
             }
