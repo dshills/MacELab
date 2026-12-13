@@ -2341,4 +2341,30 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(tab1.store.isActiveTab)
         XCTAssertEqual(mgr.activeStore.snapshot?.example?.info.id, "led")
     }
+
+    func testLightAndDarkStudioThemesCatalogAndResolution() {
+        XCTAssertEqual(AppAppearance.lightThemes.count, 5, "Should provide 5 curated Light themes")
+        XCTAssertEqual(AppAppearance.darkThemes.count, 5, "Should provide 5 curated Dark themes")
+        XCTAssertEqual(AppAppearance.allCases.count, 11, "System + 5 Light + 5 Dark = 11 appearance choices")
+
+        for theme in AppAppearance.lightThemes {
+            XCTAssertTrue(theme.isLightTheme)
+            XCTAssertEqual(theme.preferredColorScheme, .light)
+            let p = StudioPalette.resolve(theme, systemScheme: .dark)
+            XCTAssertFalse(p.isDark, "\(theme.label) must resolve to a light palette even when macOS is dark")
+            XCTAssertEqual(p.traceColors.count, 6)
+        }
+
+        for theme in AppAppearance.darkThemes {
+            XCTAssertTrue(theme.isDarkTheme)
+            XCTAssertEqual(theme.preferredColorScheme, .dark)
+            let p = StudioPalette.resolve(theme, systemScheme: .light)
+            XCTAssertTrue(p.isDark, "\(theme.label) must resolve to a dark palette even when macOS is light")
+            XCTAssertEqual(p.traceColors.count, 6)
+        }
+
+        XCTAssertNil(AppAppearance.system.preferredColorScheme)
+        XCTAssertFalse(StudioPalette.resolve(.system, systemScheme: .light).isDark)
+        XCTAssertTrue(StudioPalette.resolve(.system, systemScheme: .dark).isDark)
+    }
 }

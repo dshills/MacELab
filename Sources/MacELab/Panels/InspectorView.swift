@@ -1099,30 +1099,39 @@ private struct DocumentTabContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Appearance
+            // Appearance & Studio Themes
             VStack(alignment: .leading, spacing: 8) {
-                Text("APPEARANCE")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .tracking(0.7)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("THEMES")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .tracking(0.7)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(store.appearance.label)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                }
 
+                // System automatic
+                inspectorThemeButton(.system)
+
+                Text("Light")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                    ForEach(AppAppearance.allCases) { theme in
-                        let active = store.appearance == theme
-                        Button {
-                            store.appearance = theme
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: theme.iconName)
-                                Text(theme.label)
-                            }
-                            .font(.system(size: 12, weight: active ? .semibold : .regular))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(active ? palette.accentSoft : palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(active ? palette.accent : palette.borderSubtle, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
+                    ForEach(AppAppearance.lightThemes) { theme in
+                        inspectorThemeButton(theme)
+                    }
+                }
+
+                Text("Dark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                    ForEach(AppAppearance.darkThemes) { theme in
+                        inspectorThemeButton(theme)
                     }
                 }
             }
@@ -1343,6 +1352,29 @@ private struct DocumentTabContent: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    private func inspectorThemeButton(_ theme: AppAppearance) -> some View {
+        let active = store.appearance == theme
+        return Button {
+            store.appearance = theme
+        } label: {
+            HStack(spacing: 6) {
+                ThemeSwatchChip(theme: theme)
+                Text(theme.label)
+                    .font(.system(size: 11, weight: active ? .semibold : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity)
+            .background(active ? palette.accentSoft : palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(active ? palette.accent : palette.borderSubtle, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help(theme.shortDescription)
     }
 
     private func updateDisplay(

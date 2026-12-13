@@ -64,7 +64,7 @@ struct PCB3DCanvasView: View {
                         cameraPreset: cameraPreset,
                         cameraRequestToken: cameraRequestToken,
                         autoSpin: autoSpin,
-                        isDarkPalette: palette.isDark
+                        stageBackgroundColor: NSColor(palette.canvasBackground)
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -351,7 +351,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
     let cameraPreset: PCB3DCanvasView.CameraPreset
     let cameraRequestToken: Int
     let autoSpin: Bool
-    let isDarkPalette: Bool
+    let stageBackgroundColor: NSColor
 
     final class Coordinator {
         let scene = SCNScene()
@@ -951,9 +951,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         view.autoenablesDefaultLighting = false
         view.preferredFramesPerSecond = 60
         view.isPlaying = true
-        view.backgroundColor = isDarkPalette
-            ? NSColor(red: 0.045, green: 0.068, blue: 0.085, alpha: 1.0)
-            : NSColor(red: 0.92, green: 0.94, blue: 0.96, alpha: 1.0)
+        view.backgroundColor = stageBackgroundColor
 
         coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)
         coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness, xRayMode: xRayMode)
@@ -967,9 +965,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
     func updateNSView(_ nsView: SCNView, context: Context) {
         let coord = context.coordinator
-        nsView.backgroundColor = isDarkPalette
-            ? NSColor(red: 0.045, green: 0.068, blue: 0.085, alpha: 1.0)
-            : NSColor(red: 0.92, green: 0.94, blue: 0.96, alpha: 1.0)
+        nsView.backgroundColor = stageBackgroundColor
 
         // Incremental updates ONLY — never replaces nsView.scene or resets user camera orbit on live simulation polls!
         coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)

@@ -393,9 +393,34 @@ private struct MacELabCommands: Commands {
             }
             .keyboardShortcut("t", modifiers: [.command, .option])
             Divider()
-            Menu("Appearance") {
-                ForEach(AppAppearance.allCases) { theme in
-                    Button(theme.label) { store?.appearance = theme }
+            Menu("Appearance & Themes") {
+                Button {
+                    store?.appearance = .system
+                    tabManager?.syncAppearanceAcrossTabs(.system)
+                } label: {
+                    Label(AppAppearance.system.label, systemImage: store?.appearance == .system ? "checkmark" : AppAppearance.system.iconName)
+                }
+                Divider()
+                Section("Light Themes") {
+                    ForEach(AppAppearance.lightThemes) { theme in
+                        Button {
+                            store?.appearance = theme
+                            tabManager?.syncAppearanceAcrossTabs(theme)
+                        } label: {
+                            Label(theme.label, systemImage: store?.appearance == theme ? "checkmark" : theme.iconName)
+                        }
+                    }
+                }
+                Divider()
+                Section("Dark Themes") {
+                    ForEach(AppAppearance.darkThemes) { theme in
+                        Button {
+                            store?.appearance = theme
+                            tabManager?.syncAppearanceAcrossTabs(theme)
+                        } label: {
+                            Label(theme.label, systemImage: store?.appearance == theme ? "checkmark" : theme.iconName)
+                        }
+                    }
                 }
             }
         }

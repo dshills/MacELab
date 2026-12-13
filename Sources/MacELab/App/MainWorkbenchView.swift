@@ -11,6 +11,7 @@ struct MainWorkbenchView: View {
     @State private var inspectorWidth: CGFloat = 310
     @State private var dragBaseInstrumentHeight: CGFloat?
     @State private var headerWidth: CGFloat = 1440
+    @State private var showThemePopover = false
 
     private var palette: StudioPalette {
         StudioPalette.resolve(store.appearance, systemScheme: systemScheme)
@@ -358,25 +359,24 @@ struct MainWorkbenchView: View {
                 .fixedSize()
                 .help("Share Schematic or Open New Window")
 
-                // Theme quick cycle menu
-                Menu {
-                    ForEach(AppAppearance.allCases) { theme in
-                        Button {
-                            store.appearance = theme
-                            tabManager?.syncAppearanceAcrossTabs(theme)
-                        } label: {
-                            Label(theme.label, systemImage: store.appearance == theme ? "checkmark" : theme.iconName)
-                        }
-                    }
+                // Visual Studio Theme Picker (System + 5 Light Themes + 5 Dark Themes)
+                Button {
+                    showThemePopover = true
                 } label: {
                     Image(systemName: store.appearance.iconName)
                         .font(.system(size: 12.5))
+                        .foregroundStyle(palette.accent)
                         .frame(width: 28, height: 26)
                         .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("Appearance (System · Light · Dark · Apollo)")
+                .buttonStyle(.plain)
+                .help("Themes (\(store.appearance.label)) — Light & Dark Studio Palettes")
+                .popover(isPresented: $showThemePopover, arrowEdge: .bottom) {
+                    ThemePickerPopover(selected: store.appearance, palette: palette) { theme in
+                        store.appearance = theme
+                        tabManager?.syncAppearanceAcrossTabs(theme)
+                    }
+                }
 
                 Button("Open") {
                     if let tabManager {

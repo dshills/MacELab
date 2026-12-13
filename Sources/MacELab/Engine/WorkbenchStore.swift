@@ -152,7 +152,12 @@ final class WorkbenchStore: ObservableObject {
 
     // UI state
     @Published var appearance: AppAppearance {
-        didSet { UserDefaults.standard.set(appearance.rawValue, forKey: "MacELab.appearance") }
+        didSet {
+            UserDefaults.standard.set(appearance.rawValue, forKey: "MacELab.appearance")
+            if oldValue != appearance {
+                NotificationCenter.default.post(name: .macELabAppearanceChanged, object: self, userInfo: ["appearance": appearance.rawValue])
+            }
+        }
     }
     @Published var activeTool: CanvasTool = .select
     @Published var placementRotation: Int = 0
@@ -222,6 +227,7 @@ final class WorkbenchStore: ObservableObject {
     private var lastGeneration: UInt64?
     private var pollTask: Task<Void, Never>?
     private var commandQueueTail: Task<Void, Never>?
+    private var appearanceObserver: NSObjectProtocol?
     private var busyCount: Int = 0
 
     init(
@@ -235,6 +241,18 @@ final class WorkbenchStore: ObservableObject {
         let saved = UserDefaults.standard.string(forKey: "MacELab.appearance") ?? AppAppearance.apollo.rawValue
         self.appearance = AppAppearance(rawValue: saved) ?? .apollo
         self.showLiveTelemetryBadges = UserDefaults.standard.bool(forKey: "MacELab.showLiveTelemetryBadges")
+        self.appearanceObserver = NotificationCenter.default.addObserver(
+            forName: .macELabAppearanceChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let raw = note.userInfo?["appearance"] as? String,
+                  let next = AppAppearance(rawValue: raw) else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.appearance != next else { return }
+                self.appearance = next
+            }
+        }
     }
 
     // MARK: - Lifecycle
@@ -267,6 +285,10 @@ final class WorkbenchStore: ObservableObject {
     func detachWindow() {
         pollTask?.cancel()
         pollTask = nil
+        if let obs = appearanceObserver {
+            NotificationCenter.default.removeObserver(obs)
+            appearanceObserver = nil
+        }
         stopAudioPlayback()
     }
 
