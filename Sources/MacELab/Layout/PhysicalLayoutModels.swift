@@ -464,12 +464,19 @@ struct BreadboardLayout: Codable, Equatable, Sendable {
     var circuitSignature: String = ""
 }
 
+enum BreadboardIssueFix: Equatable, Sendable {
+    case addJumper(from: BreadboardHole, to: BreadboardHole, colorHex: String, netID: String)
+    case removeJumper(id: String)
+}
+
 struct BreadboardIssue: Identifiable, Equatable, Sendable {
     let id = UUID()
     let severity: String // "error" | "warning"
     let title: String
     let detail: String
     let highlightComponentID: String?
+    var netID: String? = nil
+    var fix: BreadboardIssueFix? = nil
 }
 
 // MARK: - Guided Step-by-Step Breadboard Build Plan

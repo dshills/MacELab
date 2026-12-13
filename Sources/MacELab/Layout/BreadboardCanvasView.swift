@@ -34,6 +34,10 @@ struct BreadboardCanvasView: View {
     @State private var dragStartCol: Int = 1
     @State private var dragPreviewCol: Int?
     @State private var dragPreviewLower: Bool?
+    @State private var draggingPotID: String?
+    @State private var draggingPotStartWiper: Double = 0.5
+    @State private var draggingPotLiveWiper: Double = 0.5
+    @State private var lastPotSendAt: Date = .distantPast
     @State private var selectedJumperID: String?
 
     // 3D Camera state (Zoom, Pan in board pitch units, Tilt 0..55°, Yaw -35..+35°)
@@ -672,19 +676,66 @@ struct BreadboardCanvasView: View {
 
                 if showIssuesPopover {
                     ForEach(currentIssues.prefix(4)) { issue in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(issue.title).font(.system(size: 11.5, weight: .semibold))
-                            Text(issue.detail)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                        HStack(alignment: .top, spacing: 6) {
+                            Button {
+                                store.breadboardMismatchNetID = issue.netID
+                                if let cid = issue.highlightComponentID {
+                                    store.selectObject(cid)
+                                    if let pl = store.breadboardLayout.placements.first(where: { $0.componentID == cid }) {
+                                        focusOnColumn(pl.anchorCol, columns: store.breadboardLayout.size.columns)
+                                    }
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(issue.title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.primary)
+                                    Text(issue.detail)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+
+                            if issue.fix != nil {
+                                Button("Fix") {
+                                    store.applyBreadboardFix(issue)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(palette.positive)
+                                .controlSize(.mini)
+                                .help("Surgically fix this single wire without rebuilding your breadboard")
+                            }
                         }
                         .padding(.top, 2)
                     }
+                    if !store.isSplitViewActive {
+                        Button {
+                            store.breadboardMismatchNetID = currentIssues.first?.netID
+                            store.openSplitPreset(primary: .schematic, secondary: .breadboard)
+                        } label: {
+                            Label("Compare Side-by-Side with Schematic", systemImage: "rectangle.split.2x1")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .buttonStyle(.link)
+                        .padding(.top, 2)
+                    }
                 } else if let first = currentIssues.first {
-                    Text(first.title)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text(first.title)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if first.fix != nil {
+                            Spacer(minLength: 4)
+                            Button("Fix Wire") {
+                                store.applyBreadboardFix(first)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(palette.positive)
+                            .controlSize(.mini)
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 11)
@@ -915,16 +966,34 @@ struct BreadboardCanvasView: View {
                 }
 
                 if moved > 4 {
-                    if draggingPartID == nil && panGestureStart == nil {
+                    if draggingPartID == nil && draggingPotID == nil && panGestureStart == nil {
                         if let hitPart = hitTestPart(at: value.startLocation, geom: geom) {
-                            draggingPartID = hitPart.componentID
-                            dragStartCol = hitPart.anchorCol
-                            store.selectObject(hitPart.componentID)
+                            // Dragging on an already-selected potentiometer directly turns its wiper knob live!
+                            if let comp = store.pcbAnalysis.componentsByID[hitPart.componentID],
+                               comp.kind == "potentiometer",
+                               store.snapshot?.selected == comp.id {
+                                draggingPotID = comp.id
+                                let w = comp.wiperPosition ?? 0.5
+                                draggingPotStartWiper = w
+                                draggingPotLiveWiper = w
+                            } else {
+                                draggingPartID = hitPart.componentID
+                                dragStartCol = hitPart.anchorCol
+                                store.selectObject(hitPart.componentID)
+                            }
                         } else {
                             panGestureStart = panPitch
                         }
                     }
-                    if draggingPartID != nil, let boardPt = geom.unprojectToBoard(value.location) {
+                    if let potID = draggingPotID {
+                        let nextW = max(0.0, min(1.0, draggingPotStartWiper + Double(value.translation.width) / 110.0))
+                        draggingPotLiveWiper = nextW
+                        let now = Date()
+                        if now.timeIntervalSince(lastPotSendAt) >= 0.05 {
+                            lastPotSendAt = now
+                            store.setPotentiometerWiper(potID, position: nextW)
+                        }
+                    } else if draggingPartID != nil, let boardPt = geom.unprojectToBoard(value.location) {
                         dragPreviewCol = geom.nearestColumn(atBoardX: boardPt.x)
                         dragPreviewLower = boardPt.y > 0
                     } else if let startPan = panGestureStart {
@@ -937,12 +1006,20 @@ struct BreadboardCanvasView: View {
             }
             .onEnded { value in
                 let moved = hypot(value.translation.width, value.translation.height)
+                let finishedPot = draggingPotID
+                let finalPotWiper = draggingPotLiveWiper
                 defer {
                     draggingPartID = nil
                     dragPreviewCol = nil
                     dragPreviewLower = nil
+                    draggingPotID = nil
                     panGestureStart = nil
                     orbitGestureStart = nil
+                }
+
+                if let potID = finishedPot {
+                    store.setPotentiometerWiper(potID, position: finalPotWiper)
+                    return
                 }
 
                 if orbitGestureStart != nil { return }
@@ -1626,11 +1703,20 @@ struct BreadboardCanvasView: View {
                 context.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(Color(red: 0.16, green: 0.44, blue: 0.78).opacity(alpha)))
                 let dialR = r * 0.64
                 context.fill(Path(ellipseIn: CGRect(x: center3D.x - dialR, y: center3D.y - dialR, width: dialR * 2, height: dialR * 2)), with: .color(.white.opacity(0.92 * alpha)))
-                let angle = -Double.pi * 0.75 + (comp.wiperPosition ?? 0.5) * Double.pi * 1.5
+                let livePos = (draggingPotID == comp.id) ? draggingPotLiveWiper : (comp.wiperPosition ?? 0.5)
+                let angle = -Double.pi * 0.75 + livePos * Double.pi * 1.5
                 var slot = Path()
                 slot.move(to: center3D)
                 slot.addLine(to: CGPoint(x: center3D.x + cos(angle) * dialR * 0.85, y: center3D.y + sin(angle) * dialR * 0.85))
                 context.stroke(slot, with: .color(Color(red: 0.16, green: 0.44, blue: 0.78).opacity(alpha)), lineWidth: 2.2)
+                if draggingPotID == comp.id {
+                    let badge = Text("\(Int((livePos * 100).rounded()))%")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                    let pill = CGRect(x: center3D.x - 18, y: center3D.y - r - 18, width: 36, height: 15)
+                    context.fill(Path(roundedRect: pill, cornerRadius: 4), with: .color(palette.accent))
+                    context.draw(badge, at: CGPoint(x: pill.midX, y: pill.midY), anchor: .center)
+                }
 
             default:
                 if comp.kind == "dc-motor" {

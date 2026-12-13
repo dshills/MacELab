@@ -73,21 +73,32 @@ struct BreadboardGuideSidebarView: View {
                                 .foregroundStyle(palette.warning)
                         }
                         ForEach(currentIssues.prefix(3)) { issue in
-                            Button {
-                                if let cid = issue.highlightComponentID {
-                                    store.selectObject(cid)
-                                    if let pl = store.breadboardLayout.placements.first(where: { $0.componentID == cid }) {
-                                        store.focusBreadboard(col: pl.anchorCol)
+                            HStack(spacing: 5) {
+                                Button {
+                                    store.breadboardMismatchNetID = issue.netID
+                                    if let cid = issue.highlightComponentID {
+                                        store.selectObject(cid)
+                                        if let pl = store.breadboardLayout.placements.first(where: { $0.componentID == cid }) {
+                                            store.focusBreadboard(col: pl.anchorCol)
+                                        }
                                     }
+                                } label: {
+                                    Text("• \(issue.title)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                            } label: {
-                                Text("• \(issue.title)")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                .buttonStyle(.plain)
+
+                                if issue.fix != nil {
+                                    Button("Fix") {
+                                        store.applyBreadboardFix(issue)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                     .padding(8)

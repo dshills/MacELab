@@ -2505,4 +2505,61 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(report.worstSeverity, "overload", "0.48 W resistor must trigger 1/4 W overload warning")
         XCTAssertTrue(report.advice.contains("1/2 W"), "Overload advice should recommend upgrading wattage")
     }
+
+    @MainActor
+    func testBreadboardSurgicalWireAutoFixAndMismatchSync() async throws {
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-bbfix-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        _ = await store.runCommand("example.load", params: ["id": .string("555-flasher"), "discard_changes": .bool(true)])
+        store.autoBuildBreadboard()
+        XCTAssertTrue(store.breadboardIssues.isEmpty, "Auto-built 555-flasher should start with 0 issues")
+
+        let originalPlacements = store.breadboardLayout.placements
+
+        // 1. Delete one jumper -> verifier detects missing jumper with a 1-click surgical fix & netID
+        XCTAssertFalse(store.breadboardLayout.jumpers.isEmpty)
+        store.breadboardLayout.jumpers.removeLast()
+        let missingIssues = store.breadboardIssues
+        XCTAssertFalse(missingIssues.isEmpty, "Removing a jumper must produce a wiring issue")
+        let fixable = try XCTUnwrap(missingIssues.first(where: { $0.fix != nil }), "Missing jumper issue must provide a 1-click surgical fix")
+        XCTAssertNotNil(fixable.netID, "Missing jumper issue should tag its schematic netID for Split View highlighting")
+
+        // Apply surgical fix -> must restore 0 issues WITHOUT resetting custom part placements!
+        store.applyBreadboardFix(fixable)
+        XCTAssertTrue(store.breadboardIssues.isEmpty, "Surgical wire fix must resolve the missing connection cleanly")
+        XCTAssertEqual(store.breadboardLayout.placements, originalPlacements, "Surgical fix must preserve all user part placements")
+
+        // 2. Deliberately inject a shorting jumper between two different nets -> verifier offers removeJumper fix
+        let netInfo = store.pcbAnalysis.netInfo
+        let supplyPl = store.breadboardLayout.placements.first(where: { pl in
+            pl.pinHoles.contains(where: { netInfo.terminalToNet["\(pl.componentID).\($0.key)"] == netInfo.supplyNetID })
+        })
+        let gndPl = store.breadboardLayout.placements.first(where: { pl in
+            pl.pinHoles.contains(where: { netInfo.terminalToNet["\(pl.componentID).\($0.key)"] == netInfo.groundNetID })
+        })
+        if let sHole = supplyPl?.pinHoles.first(where: { netInfo.terminalToNet["\(supplyPl!.componentID).\($0.key)"] == netInfo.supplyNetID })?.value,
+           let gHole = gndPl?.pinHoles.first(where: { netInfo.terminalToNet["\(gndPl!.componentID).\($0.key)"] == netInfo.groundNetID })?.value {
+            store.addBreadboardJumper(from: sHole, to: gHole, colorHex: "#EF4444")
+            let shortIssues = store.breadboardIssues
+            let shortIssue = try XCTUnwrap(shortIssues.first(where: { $0.severity == "error" && $0.fix != nil }), "Short circuit must expose a removeJumper fix")
+            store.applyBreadboardFix(shortIssue)
+            XCTAssertTrue(store.breadboardIssues.isEmpty, "Removing the shorting jumper must clear the short cleanly")
+        }
+    }
 }

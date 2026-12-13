@@ -1736,6 +1736,8 @@ struct SchematicCanvasView: View {
         let displayWires = Dictionary(uniqueKeysWithValues: (store.snapshot?.display?.wires ?? []).map { ($0.id, $0) })
         let useVoltageColor = store.snapshot?.display?.preferences.voltageColor == true
         let diagWires = Set((store.snapshot?.diagnosticPresentation?.items ?? []).flatMap { $0.wires ?? [] })
+        let mismatchNet = store.breadboardMismatchNetID
+        let termToNet = mismatchNet != nil ? store.pcbAnalysis.netInfo.terminalToNet : [:]
 
         for wire in wires {
             guard wire.points.count >= 2 else { continue }
@@ -1748,19 +1750,21 @@ struct SchematicCanvasView: View {
             let isSelected = store.snapshot?.selected == wire.id || store.selectedIDs.contains(wire.id)
             let isHovered = hoveredWireID == wire.id
             let isDiag = diagWires.contains(wire.id)
+            let isBBMismatch = mismatchNet != nil && (termToNet[wire.from] == mismatchNet || termToNet[wire.to] == mismatchNet)
 
             var strokeColor = palette.schematicWire
             if useVoltageColor, let hex = displayWires[wire.id]?.color, let parsed = Color(hex: hex) {
                 strokeColor = parsed
             }
             if isDiag { strokeColor = palette.warning }
+            if isBBMismatch { strokeColor = palette.danger }
             if isSelected { strokeColor = palette.selectionGlow }
 
-            if isSelected || isHovered {
+            if isSelected || isHovered || isBBMismatch {
                 context.stroke(
                     path,
-                    with: .color(strokeColor.opacity(0.28)),
-                    style: StrokeStyle(lineWidth: (isSelected ? 7.5 : 5.5), lineCap: .round, lineJoin: .round)
+                    with: .color(strokeColor.opacity(isBBMismatch ? 0.42 : 0.28)),
+                    style: StrokeStyle(lineWidth: (isSelected || isBBMismatch ? 7.5 : 5.5), lineCap: .round, lineJoin: .round)
                 )
             }
 

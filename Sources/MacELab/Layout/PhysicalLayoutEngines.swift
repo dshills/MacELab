@@ -947,14 +947,56 @@ enum BreadboardWiringChecker {
             }
         }
 
+        // Precompute occupied holes & strip->direct-net map for surgical 1-click fixes
+        var occupiedHoles: Set<BreadboardHole> = Set(layout.placements.flatMap { $0.pinHoles.values })
+        for j in layout.jumpers {
+            occupiedHoles.insert(j.from)
+            occupiedHoles.insert(j.to)
+        }
+        var directStripNets: [String: Set<String>] = [:]
+        var termToHole: [String: BreadboardHole] = [:]
+        for pl in layout.placements {
+            for (term, hole) in pl.pinHoles {
+                let ref = "\(pl.componentID).\(term)"
+                termToHole[ref] = hole
+                if let n = netInfo.terminalToNet[ref] {
+                    directStripNets[hole.stripID, default: []].insert(n)
+                }
+            }
+        }
+        func pickOpenHole(on rep: BreadboardHole) -> BreadboardHole {
+            if rep.isPowerRail { return rep }
+            for r in [1, 3, 0, 4, 2] {
+                let cand = BreadboardHole(zone: rep.zone, col: rep.col, row: r)
+                if !occupiedHoles.contains(cand) { return cand }
+            }
+            return rep
+        }
+
         // Check unintended shorts between two different schematic nets
-        for (_, nets) in rootToSchematicNets where nets.count > 1 {
-            let list = nets.sorted().joined(separator: " & ")
+        for (root, nets) in rootToSchematicNets where nets.count > 1 {
+            let sortedNets = nets.sorted()
+            let list = sortedNets.joined(separator: " & ")
+            // Identify a jumper in this connected component that bridges two different nets
+            var shortingJumperID: String?
+            for j in layout.jumpers where find(j.from.stripID) == root {
+                let nA = directStripNets[j.from.stripID] ?? []
+                let nB = directStripNets[j.to.stripID] ?? []
+                if !nA.isEmpty && !nB.isEmpty && nA.isDisjoint(with: nB) {
+                    shortingJumperID = j.id
+                    break
+                }
+            }
+            if shortingJumperID == nil {
+                shortingJumperID = layout.jumpers.last(where: { find($0.from.stripID) == root })?.id
+            }
             issues.append(BreadboardIssue(
                 severity: "error",
                 title: "Short circuit between \(list)",
                 detail: "Pins belonging to different schematic nets (\(list)) are electrically joined on the breadboard. Separate their strips or remove the shorting jumper.",
-                highlightComponentID: nil
+                highlightComponentID: nil,
+                netID: sortedNets.first,
+                fix: shortingJumperID.map { .removeJumper(id: $0) }
             ))
         }
 
@@ -964,11 +1006,35 @@ enum BreadboardWiringChecker {
             let roots = Set(placedTerms.compactMap { termToRoot[$0] })
             if roots.count > 1 {
                 let firstPart = placedTerms.first.map { String($0.split(separator: ".").first ?? "") }
+                // Find the two closest disconnected holes on this net for a 1-click surgical jumper fix!
+                let holesByRoot = Dictionary(grouping: placedTerms.compactMap { term -> (root: String, hole: BreadboardHole)? in
+                    guard let r = termToRoot[term], let h = termToHole[term] else { return nil }
+                    return (r, h)
+                }, by: \.root)
+                let rootKeys = holesByRoot.keys.sorted()
+                var fix: BreadboardIssueFix?
+                if rootKeys.count >= 2,
+                   let grpA = holesByRoot[rootKeys[0]],
+                   let grpB = holesByRoot[rootKeys[1]] {
+                    var best: (a: BreadboardHole, b: BreadboardHole, d: Double)?
+                    for ea in grpA {
+                        for eb in grpB {
+                            let d = hypot(Double(ea.hole.col - eb.hole.col), ea.hole.pitchY - eb.hole.pitchY)
+                            if best == nil || d < best!.d { best = (ea.hole, eb.hole, d) }
+                        }
+                    }
+                    if let best {
+                        let color = netID == netInfo.supplyNetID ? "#EF4444" : (netID == netInfo.groundNetID ? "#1E293B" : "#38BDF8")
+                        fix = .addJumper(from: pickOpenHole(on: best.a), to: pickOpenHole(on: best.b), colorHex: color, netID: netID)
+                    }
+                }
                 issues.append(BreadboardIssue(
                     severity: "warning",
                     title: "Missing jumper on net \(netID)",
                     detail: "\(placedTerms.joined(separator: ", ")) should be connected together, but sit on \(roots.count) separate strips.",
-                    highlightComponentID: firstPart
+                    highlightComponentID: firstPart,
+                    netID: netID,
+                    fix: fix
                 ))
             }
         }

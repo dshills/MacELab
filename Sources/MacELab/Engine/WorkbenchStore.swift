@@ -193,6 +193,7 @@ final class WorkbenchStore: ObservableObject {
     @Published var breadboardActiveStepIndex = 0
     @Published var breadboardCompletedStepIDs: Set<String> = []
     @Published var breadboardHighlightedNetID: String? = nil
+    @Published var breadboardMismatchNetID: String? = nil
     @Published var breadboardFocusTargetCol: Int? = nil
     @Published var breadboardFocusToken: Int = 0
     @Published var dmmEnabled = false
@@ -2010,6 +2011,27 @@ final class WorkbenchStore: ObservableObject {
     func removeBreadboardJumper(id: String) {
         breadboardLayout.jumpers.removeAll { $0.id == id }
         savePhysicalLayouts()
+    }
+
+    /// Surgically resolves a single breadboard wiring issue (missing jumper or shorting wire)
+    /// without resetting the user's custom breadboard placement.
+    func applyBreadboardFix(_ issue: BreadboardIssue) {
+        guard let fix = issue.fix else { return }
+        switch fix {
+        case .addJumper(let from, let to, let colorHex, let netID):
+            let nextNum = breadboardLayout.jumpers.count + 1
+            let jid = "JF\(nextNum)"
+            breadboardLayout.jumpers.append(BreadboardJumper(id: jid, from: from, to: to, colorHex: colorHex, netID: netID))
+            breadboardMismatchNetID = nil
+            savePhysicalLayouts()
+            focusBreadboard(col: (from.col + to.col) / 2)
+            notify("Fixed \(netID): added jumper \(from.label) → \(to.label)")
+        case .removeJumper(let id):
+            breadboardLayout.jumpers.removeAll { $0.id == id }
+            breadboardMismatchNetID = nil
+            savePhysicalLayouts()
+            notify("Removed shorting jumper \(id)")
+        }
     }
 
     func autoPlacePCB() {
