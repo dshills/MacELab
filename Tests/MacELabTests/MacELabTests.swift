@@ -2562,4 +2562,65 @@ final class MacELabTests: XCTestCase {
             XCTAssertTrue(store.breadboardIssues.isEmpty, "Removing the shorting jumper must clear the short cleanly")
         }
     }
+
+    @MainActor
+    func testCircuitExplainerStagesAndWhatIfExperiments() async throws {
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-explainer-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        // 1. Simple LED circuit -> Power, Resistive, Output stages + resistor What-If experiments
+        _ = await store.runCommand("example.load", params: ["id": .string("led"), "discard_changes": .bool(true)])
+        let ledReport = CircuitExplainerEngine.analyze(snapshot: store.snapshot)
+        XCTAssertGreaterThanOrEqual(ledReport.stages.count, 3, "LED circuit should decompose into power, resistor, and LED stages")
+        XCTAssertFalse(ledReport.experiments.isEmpty, "LED circuit should produce guided What-If experiments")
+        let allLedStageParts = Set(ledReport.stages.flatMap(\.componentIDs))
+        XCTAssertEqual(allLedStageParts, Set(store.snapshot?.components.map(\.id) ?? []), "Every component must appear in a stage")
+
+        // 2. RC Charging circuit -> executes a real live before/after What-If comparison against the Go engine
+        _ = await store.runCommand("example.load", params: ["id": .string("rc"), "discard_changes": .bool(true)])
+        let rcReport = CircuitExplainerEngine.analyze(snapshot: store.snapshot)
+        XCTAssertGreaterThanOrEqual(rcReport.stages.count, 2, "RC circuit should decompose cleanly into stages")
+        let rcExp = try XCTUnwrap(rcReport.experiments.first(where: { !$0.probeID.isEmpty }), "RC circuit must offer a probe-backed What-If experiment")
+
+        let client = try XCTUnwrap(store.client)
+        let guards = try XCTUnwrap(store.currentGuards)
+        let cmp = try await client.compareChange(
+            part: rcExp.partID,
+            value: rcExp.proposedValueText,
+            probe: rcExp.probeID,
+            durationS: rcExp.durationS,
+            revision: guards.revision,
+            generation: guards.generation
+        )
+        XCTAssertFalse(cmp.before.isEmpty, "Live What-If comparison must return baseline waveform points")
+        XCTAssertFalse(cmp.after.isEmpty, "Live What-If comparison must return trial waveform points")
+        let summary = CircuitExplainerEngine.summarizeComparison(cmp)
+        XCTAssertFalse(summary.plainSummary.isEmpty, "Comparison summary must generate a plain-language takeaway")
+
+        // 3. 555 Flasher & Full Class-AB Amplifier -> audio amp gets dedicated 5-stage hi-fi breakdown
+        _ = await store.runCommand("example.load", params: ["id": .string("555-flasher"), "discard_changes": .bool(true)])
+        let timerReport = CircuitExplainerEngine.analyze(snapshot: store.snapshot)
+        XCTAssertTrue(timerReport.stages.contains(where: { $0.title.contains("555") }), "555 circuit should get tailored 555 stage explanation")
+
+        _ = await store.runCommand("example.load", params: ["id": .string("full-class-ab"), "discard_changes": .bool(true)])
+        let ampReport = CircuitExplainerEngine.analyze(snapshot: store.snapshot)
+        XCTAssertEqual(ampReport.archetype, .audioPowerAmp, "Class-AB amplifier should be classified as Audio Power Amp")
+        XCTAssertGreaterThanOrEqual(ampReport.stages.count, 4, "Class-AB amp should break into split power, preamp, VAS/bias, output, and load stages")
+        XCTAssertEqual(Set(ampReport.stages.flatMap(\.componentIDs)), Set(store.snapshot?.components.map(\.id) ?? []), "All 41 Class-AB parts must be accounted for across stages")
+    }
 }

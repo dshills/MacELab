@@ -197,6 +197,7 @@ final class WorkbenchStore: ObservableObject {
     @Published var breadboardFocusTargetCol: Int? = nil
     @Published var breadboardFocusToken: Int = 0
     @Published var dmmEnabled = false
+    @Published var showCircuitExplainer = false
     @Published var dmmMode: DMMMode = .voltsDC
     @Published var dmmArmedProbe: DMMProbeColor = .red
     @Published var dmmRedProbe: DMMProbeTarget? = nil

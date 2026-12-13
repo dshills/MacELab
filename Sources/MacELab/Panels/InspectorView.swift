@@ -738,6 +738,34 @@ private struct InspectTabContent: View {
                     .padding(8)
                     .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
                 }
+
+                // Interactive Stage-by-Stage Explainer & Guided What-If Labs launch card
+                Button {
+                    store.showCircuitExplainer = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.accent)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Explain This Circuit & What-If Labs")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            Text("Step through stages & run 1-click before/after experiments")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.accent.opacity(0.35), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
             }
 
             // Diagnostics / Circuit Checks

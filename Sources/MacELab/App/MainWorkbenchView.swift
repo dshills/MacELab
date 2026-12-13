@@ -522,6 +522,31 @@ struct MainWorkbenchView: View {
                     ElectronicsCalculatorsPopover(store: store, palette: palette)
                 }
 
+                Button {
+                    store.showCircuitExplainer.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        if !compact {
+                            Text("Explain")
+                                .font(.system(size: 12, weight: store.showCircuitExplainer ? .bold : .medium))
+                                .lineLimit(1)
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, compact ? 7 : 9)
+                    .padding(.vertical, 5)
+                    .background(store.showCircuitExplainer ? palette.accentSoft : palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(store.showCircuitExplainer ? palette.accent : palette.borderSubtle, lineWidth: 1))
+                    .foregroundStyle(store.showCircuitExplainer ? palette.accent : .primary)
+                }
+                .buttonStyle(.plain)
+                .help("Explain This Circuit stage-by-stage & run guided What-If waveform labs")
+                .popover(isPresented: $store.showCircuitExplainer, arrowEdge: .bottom) {
+                    CircuitExplainerPopover(store: store, palette: palette)
+                }
+
                 headerButton("Projects", icon: "folder", iconOnly: compact) {
                     store.activeModal = .projects
                 }
