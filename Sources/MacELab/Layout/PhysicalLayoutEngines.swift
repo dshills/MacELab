@@ -93,40 +93,58 @@ enum PhysicalNetlistHelper {
             }
         }
 
-        // Estimate component power dissipation (V * I)
+        // Estimate steady-state RMS component power dissipation (V_rms * I_rms).
+        // Avoids 15 Hz instantaneous AC phase jitter on live transient simulations (e.g. Class-AB sine waves)
+        // so thermal maps and Engineering Audit scores remain physically steady unless the circuit changes.
         var compPower: [String: Double] = [:]
-        let readings = snap.measurementInspection?.readings ?? []
         var vMap: [String: Double] = [:]
         var iMap: [String: Double] = [:]
-        for r in readings {
-            guard let val = r.value, val.isFinite else { continue }
-            if r.probe.id.hasPrefix("v:") {
-                vMap[String(r.probe.id.dropFirst(2))] = val
-            } else if r.probe.id.hasPrefix("i:") {
-                iMap[String(r.probe.id.dropFirst(2))] = val
-            }
-        }
+        let isOscillatingLive = !snap.paused && (snap.mixed != nil || snap.transient != nil)
+
         if let traces = snap.scope?.traces {
             for tr in traces {
-                let peak = tr.points.compactMap(\.value).map(abs).max() ?? 0
+                let vals = tr.points.compactMap(\.value).filter(\.isFinite)
+                guard !vals.isEmpty else { continue }
+                let sumSq = vals.reduce(0.0) { $0 + $1 * $1 }
+                let rms = sqrt(sumSq / Double(vals.count))
+                // Quantize slightly so sliding scope window edges never jitter thermal scores
+                let stableRMS = (rms * 40.0).rounded() / 40.0
                 if tr.probe.id.hasPrefix("v:") {
                     let id = String(tr.probe.id.dropFirst(2))
-                    vMap[id] = max(abs(vMap[id] ?? 0), peak)
+                    vMap[id] = max(abs(vMap[id] ?? 0), stableRMS)
                 } else if tr.probe.id.hasPrefix("i:") {
                     let id = String(tr.probe.id.dropFirst(2))
-                    iMap[id] = max(abs(iMap[id] ?? 0), peak)
+                    iMap[id] = max(abs(iMap[id] ?? 0), stableRMS)
+                }
+            }
+        }
+        // Only incorporate single-instant inspection readings when NOT running an oscillating live transient
+        if !isOscillatingLive {
+            let readings = snap.measurementInspection?.readings ?? []
+            for r in readings {
+                guard let val = r.value, val.isFinite else { continue }
+                if r.probe.id.hasPrefix("v:") {
+                    let id = String(r.probe.id.dropFirst(2))
+                    if vMap[id] == nil { vMap[id] = abs(val) }
+                } else if r.probe.id.hasPrefix("i:") {
+                    let id = String(r.probe.id.dropFirst(2))
+                    if iMap[id] == nil { iMap[id] = abs(val) }
                 }
             }
         }
         for comp in snap.components {
+            var rawW: Double?
             if let v = vMap[comp.id], let i = iMap[comp.id] {
-                compPower[comp.id] = abs(v * i)
+                rawW = abs(v * i)
             } else if comp.kind == "resistor", let rVal = comp.value, rVal > 0 {
                 if let i = iMap[comp.id] {
-                    compPower[comp.id] = i * i * rVal
+                    rawW = i * i * rVal
                 } else if let v = vMap[comp.id] {
-                    compPower[comp.id] = (v * v) / rVal
+                    rawW = (v * v) / rVal
                 }
+            }
+            if let w = rawW, w > 1e-4 {
+                compPower[comp.id] = (w * 20.0).rounded() / 20.0 // 50 mW thermal quantization
             }
         }
 

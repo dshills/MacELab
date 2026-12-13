@@ -21,6 +21,7 @@ struct PCB3DCanvasView: View {
     @State private var autoSpin = false
     @State private var thermalMode = false
     @State private var xRayMode = false
+    @State private var showFinishPopover = false
 
     private var physicsReport: PCBPhysicsReport {
         PCBPhysicsAnalyzer.analyze(layout: store.pcbLayout, snapshot: store.snapshot)
@@ -166,8 +167,8 @@ struct PCB3DCanvasView: View {
 
     private var toolbar3D: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                // Camera view presets (triggers smooth animated glide without destroying scene)
+            HStack(spacing: 8) {
+                // 1. Camera view presets
                 HStack(spacing: 2) {
                     ForEach(CameraPreset.allCases) { preset in
                         let active = cameraPreset == preset
@@ -175,135 +176,136 @@ struct PCB3DCanvasView: View {
                             cameraPreset = preset
                             cameraRequestToken += 1
                         } label: {
-                            Text(preset.rawValue)
-                                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                            Text(preset == .isometric ? "Iso" : preset.rawValue)
+                                .font(.system(size: 11, weight: active ? .semibold : .regular))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 9)
+                                .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
                                 .foregroundStyle(active ? palette.accent : .primary)
                         }
                         .buttonStyle(.plain)
+                        .help("\(preset.rawValue) camera angle")
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(3)
+                .padding(2.5)
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
                 Divider().frame(height: 18)
 
-                // Solder mask live swatches (updates FR-4 material in place without camera reset)
-                HStack(spacing: 6) {
-                    Text("Mask")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    ForEach(SolderMaskFinish.allCases) { finish in
-                        Button {
-                            store.pcbLayout.solderMask = finish
-                            store.savePhysicalLayouts()
-                        } label: {
-                            Circle()
-                                .fill(finish.color)
-                                .frame(width: 17, height: 17)
-                                .overlay(
-                                    Circle().stroke(
-                                        store.pcbLayout.solderMask == finish ? Color.white : Color.white.opacity(0.25),
-                                        lineWidth: store.pcbLayout.solderMask == finish ? 2 : 1
-                                    )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .help(finish.rawValue)
+                // 2. Single 3-Mode Render Lens: 3D | Thermal | X-Ray
+                HStack(spacing: 2) {
+                    renderModeChip("3D", icon: "cube.fill", active: !thermalMode && !xRayMode, tint: palette.accent) {
+                        thermalMode = false
+                        xRayMode = false
+                    }
+                    renderModeChip("Thermal", icon: "flame.fill", active: thermalMode, tint: Color(red: 0.94, green: 0.38, blue: 0.12)) {
+                        thermalMode = true
+                        xRayMode = false
+                    }
+                    renderModeChip("X-Ray", icon: "square.stack.3d.up.fill", active: xRayMode, tint: Color(red: 0.42, green: 0.60, blue: 0.98)) {
+                        xRayMode = true
+                        thermalMode = false
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(palette.surfaceSubtle, in: Capsule())
-                .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+                .padding(2.5)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
-                Toggle("Turntable Spin", isOn: $autoSpin)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .lineLimit(1)
+                // 3. Compact Board Finish & Turntable Popover
+                Button {
+                    showFinishPopover = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(store.pcbLayout.solderMask.color)
+                            .frame(width: 11, height: 11)
+                            .overlay(Circle().stroke(Color.white.opacity(0.6), lineWidth: 1))
+                        Text("Finish")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                    }
                     .fixedSize(horizontal: true, vertical: false)
-
-                Button {
-                    thermalMode.toggle()
-                    if thermalMode { xRayMode = false }
-                } label: {
-                    Label(thermalMode ? "Thermal IR: ON" : "Thermal IR", systemImage: "flame.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .lineLimit(1)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(thermalMode ? Color(red: 0.94, green: 0.38, blue: 0.12) : palette.surfaceSubtle)
-                .foregroundStyle(thermalMode ? .white : .primary)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-                .help("Toggle 3D Infrared Thermal Camera heatmap on the FR-4 board")
-
-                Button {
-                    xRayMode.toggle()
-                    if xRayMode { thermalMode = false }
-                } label: {
-                    Label(xRayMode ? "X-Ray: ON" : "X-Ray", systemImage: "square.stack.3d.up.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .lineLimit(1)
+                .help("Solder mask finish & turntable spin")
+                .popover(isPresented: $showFinishPopover) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Board Appearance")
+                            .font(.system(size: 13, weight: .bold))
+                        HStack(spacing: 8) {
+                            ForEach(SolderMaskFinish.allCases) { finish in
+                                Button {
+                                    store.pcbLayout.solderMask = finish
+                                    store.savePhysicalLayouts()
+                                } label: {
+                                    Circle()
+                                        .fill(finish.color)
+                                        .frame(width: 22, height: 22)
+                                        .overlay(
+                                            Circle().stroke(
+                                                store.pcbLayout.solderMask == finish ? Color.white : Color.white.opacity(0.25),
+                                                lineWidth: store.pcbLayout.solderMask == finish ? 2.2 : 1
+                                            )
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .help(finish.rawValue)
+                            }
+                        }
+                        Text(store.pcbLayout.solderMask.rawValue)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Divider()
+                        Toggle("Turntable Spin", isOn: $autoSpin)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .padding(14)
+                    .frame(width: 210)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(xRayMode ? Color(red: 0.42, green: 0.60, blue: 0.98) : palette.surfaceSubtle)
-                .foregroundStyle(xRayMode ? .white : .primary)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-                .help("See through the FR-4 core to inspect internal 4-Layer & 6-Layer copper planes and traces")
 
                 Divider().frame(height: 18)
 
-                Button {
-                    store.canvasMode = .pcb
+                // 4. Consolidated Export Menu
+                Menu {
+                    Button {
+                        store.activeModal = .smartBOM
+                    } label: {
+                        Label("Smart BOM & Parts List…", systemImage: "list.bullet.rectangle")
+                    }
+                    Divider()
+                    Button {
+                        store.exportGerberZip()
+                    } label: {
+                        Label("Export Gerber + Drill + CPL (.zip)…", systemImage: "shippingbox")
+                    }
+                    Button {
+                        store.exportTrueScaleLayoutPDF()
+                    } label: {
+                        Label("Export 1:1 Printable PDF…", systemImage: "printer")
+                    }
                 } label: {
-                    Label("Edit 2D PCB", systemImage: "cpu")
-                        .font(.system(size: 11.5, weight: .medium))
+                    Label("Export", systemImage: "arrow.down.doc")
+                        .font(.system(size: 11, weight: .semibold))
                         .lineLimit(1)
                 }
-                .buttonStyle(.bordered)
+                .menuStyle(.borderedButton)
                 .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
+                .fixedSize()
 
-                Button {
-                    store.activeModal = .smartBOM
-                } label: {
-                    Label("BOM", systemImage: "list.bullet.rectangle")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-
-                Button {
-                    store.exportGerberZip()
-                } label: {
-                    Label("Export Gerbers…", systemImage: "shippingbox")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(palette.accent)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-
-                // Live simulation Run / Pause right on the 3D bench
+                // 5. Live simulation Run / Pause right on the 3D bench
                 Button {
                     store.togglePlayPause()
                 } label: {
                     let isPaused = store.snapshot?.paused ?? false
                     Label(isPaused ? "Run" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .lineLimit(1)
                 }
                 .buttonStyle(.borderedProminent)
@@ -312,12 +314,29 @@ struct PCB3DCanvasView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.vertical, 6)
         }
         .background(palette.sidebarBackground)
         .overlay(alignment: .bottom) {
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
         }
+    }
+
+    private func renderModeChip(_ title: String, icon: String, active: Bool, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 10))
+                Text(title)
+                    .font(.system(size: 11, weight: active ? .semibold : .regular))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(active ? tint.opacity(0.22) : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .foregroundStyle(active ? tint : .secondary)
+        }
+        .buttonStyle(.plain)
     }
 }
 

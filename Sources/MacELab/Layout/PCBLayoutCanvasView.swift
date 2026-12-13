@@ -23,8 +23,9 @@ struct PCBLayoutCanvasView: View {
     @State private var activeLayer: PCBLayer = .frontCopper
     @State private var viewMode: PCBViewMode = .cad
     @State private var visibility = PCBLayerVisibility()
-    @State private var showLayersPopover = false
     @State private var showBoardSetupPopover = false
+    @State private var boardPopoverTab: Int = 0
+    @State private var toolbarWidth: CGFloat = 1000
     @State private var showPhysicsAdvisorPopover = false
     @State private var showDRCEndpoints = false
 
@@ -234,10 +235,13 @@ struct PCBLayoutCanvasView: View {
                     .allowsHitTesting(false)
 
                     // Overlay HUDs (inset below top/left millimeter rulers)
+                    // Score and DRC are stacked vertically on the top-left so score changes NEVER shift or bounce DRC.
                     VStack {
                         HStack(alignment: .top, spacing: 8) {
-                            engineeringScorePill(report: currentPhysics)
-                            drcStatusBanner(issues: currentViolations)
+                            VStack(alignment: .leading, spacing: 6) {
+                                engineeringScorePill(report: currentPhysics)
+                                drcStatusBanner(issues: currentViolations)
+                            }
                             Spacer()
                             VStack(alignment: .trailing, spacing: 6) {
                                 if let selID = store.snapshot?.selected,
@@ -344,9 +348,11 @@ struct PCBLayoutCanvasView: View {
     // MARK: - Top Pro CAD Toolbar
 
     private var pcbToolbar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                // Undo / Redo cluster
+        let compactTools = toolbarWidth < 880
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                // 1. Undo / Redo + CAD Tool cluster
                 HStack(spacing: 2) {
                     Button {
                         store.undoPCB()
@@ -377,158 +383,93 @@ struct PCBLayoutCanvasView: View {
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
 
-                // CAD Tool cluster
                 HStack(spacing: 2) {
-                    pcbToolBtn("Move", icon: "cursorarrow", active: activeTool == .move) {
+                    pcbToolBtn("Move", icon: "cursorarrow", active: activeTool == .move, compact: compactTools) {
                         activeTool = .move
                         routingNetID = nil; routingPoints = []
                     }
-                    pcbToolBtn("Trace", icon: "point.topleft.down.to.point.bottomright.curvepath", active: activeTool == .route) {
+                    pcbToolBtn("Trace", icon: "point.topleft.down.to.point.bottomright.curvepath", active: activeTool == .route, compact: compactTools) {
                         activeTool = .route
                         selectedTraceID = nil
                     }
-                    pcbToolBtn("Via", icon: "circle.circle", active: activeTool == .via) {
+                    pcbToolBtn("Via", icon: "circle.circle", active: activeTool == .via, compact: compactTools) {
                         activeTool = .via
                         routingNetID = nil; routingPoints = []
                     }
-                    pcbToolBtn("Measure", icon: "ruler", active: activeTool == .measure) {
+                    pcbToolBtn("Measure", icon: "ruler", active: activeTool == .measure, compact: compactTools) {
                         activeTool = .measure
                         routingNetID = nil; routingPoints = []
                     }
                 }
-                .padding(3)
+                .padding(2.5)
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
-                // Active Copper Layer toggle (F.Cu red / Inner layers on 4L & 6L / B.Cu blue)
-                HStack(spacing: 2) {
-                    layerChip(.frontCopper, dot: Color(red: 0.92, green: 0.30, blue: 0.28))
-                    if store.pcbLayout.stackup.hasDedicatedGroundPlane {
-                        layerChip(.innerPower, dot: Color(red: 0.96, green: 0.68, blue: 0.20))
-                    }
-                    if store.pcbLayout.stackup == .sixLayer {
-                        layerChip(.innerSignal3, dot: Color(red: 0.72, green: 0.44, blue: 0.98))
-                        layerChip(.innerPower4, dot: Color(red: 0.98, green: 0.50, blue: 0.22))
-                    }
-                    layerChip(.backCopper, dot: Color(red: 0.28, green: 0.62, blue: 0.98))
-                }
-                .padding(2)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
-
-                // Layer visibility popover
-                Button {
-                    showLayersPopover = true
-                } label: {
-                    Label("Layers", systemImage: "square.3.layers.3d.top.filled")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .popover(isPresented: $showLayersPopover) {
-                    layersVisibilityPopover
-                }
-
-                // Trace width picker
+                // 2. Unified Active Copper Layer & Trace Width menu
                 Menu {
-                    ForEach([0.20, 0.25, 0.35, 0.65, 1.20], id: \.self) { w in
-                        Button {
-                            store.mutatePCBLayout { $0.defaultTraceWidthMM = w }
-                        } label: {
-                            let label: String = {
-                                switch w {
-                                case 0.20: return " (Fine)"
-                                case 0.25: return " (Signal)"
-                                case 0.35: return " (Default)"
-                                case 0.65: return " (Power)"
-                                default:   return " (High Current)"
-                                }
-                            }()
-                            Text(String(format: "%.2f mm%@", w, label))
-                        }
-                    }
-                } label: {
-                    Text(String(format: "%.2f mm", store.pcbLayout.defaultTraceWidthMM))
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("Active copper trace width")
-
-                Divider().frame(height: 18)
-
-                // Primary 1-Click Automated Physics Layout (Domain Place + EMI/Thermal A* Route + Thermal/GND Vias)
-                Button {
-                    store.autoOptimizePCB()
-                    routingNetID = nil; routingPoints = []
-                } label: {
-                    Label("Auto-Layout", systemImage: "wand.and.stars")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(palette.accent)
-                .controlSize(.small)
-                .help("Automated industry-standard layout: EMI/Thermal domain placement, 2-layer A* routing & via stitching (⇧⌘L)")
-
-                // Strategy Presets & Individual Layout Steps Menu
-                Menu {
-                    Section("Optimization Strategy") {
-                        ForEach(PCBLayoutStrategy.allCases) { strat in
+                    Section("Active Copper Layer") {
+                        ForEach(availableRoutingLayers, id: \.self) { layer in
                             Button {
-                                store.autoOptimizePCB(strategy: strat)
-                                routingNetID = nil; routingPoints = []
+                                activeLayer = layer
                             } label: {
                                 Label(
-                                    strat.rawValue,
-                                    systemImage: store.pcbLayoutStrategy == strat ? "checkmark.circle.fill" : "circle"
+                                    layer.displayName,
+                                    systemImage: activeLayer == layer ? "checkmark.circle.fill" : "circle"
                                 )
                             }
                         }
                     }
                     Divider()
-                    Button {
-                        store.autoPlacePCB()
-                        routingNetID = nil; routingPoints = []
-                    } label: {
-                        Label("Physics Auto-Place Only", systemImage: "square.grid.3x3")
-                    }
-                    Button {
-                        store.autoRoutePCB()
-                        routingNetID = nil; routingPoints = []
-                    } label: {
-                        Label("EMI / 3W A* Auto-Route Only", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
-                    }
-                    Button {
-                        store.stitchPCBVias()
-                    } label: {
-                        Label("Stitch Thermal & GND Vias", systemImage: "circle.grid.cross")
+                    Section("Trace Width") {
+                        ForEach([0.20, 0.25, 0.35, 0.65, 1.20], id: \.self) { w in
+                            Button {
+                                store.mutatePCBLayout { $0.defaultTraceWidthMM = w }
+                            } label: {
+                                let label: String = {
+                                    switch w {
+                                    case 0.20: return " (Fine)"
+                                    case 0.25: return " (Signal)"
+                                    case 0.35: return " (Default)"
+                                    case 0.65: return " (Power)"
+                                    default:   return " (High Current)"
+                                    }
+                                }()
+                                let isSelected = abs(store.pcbLayout.defaultTraceWidthMM - w) < 0.005
+                                Label(
+                                    String(format: "%.2f mm%@", w, label),
+                                    systemImage: isSelected ? "checkmark" : ""
+                                )
+                            }
+                        }
                     }
                 } label: {
-                    HStack(spacing: 3) {
-                        Text(store.pcbLayoutStrategy.rawValue)
-                            .font(.system(size: 10.5, weight: .medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(layerDotColor(for: activeLayer))
+                            .frame(width: 7, height: 7)
+                        Text(activeLayer.rawValue)
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text(String(format: "%.2fmm", store.pcbLayout.defaultTraceWidthMM))
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 6)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help("Choose automated layout optimization strategy or run individual stages")
+                .help("Choose active copper layer and trace width")
 
-                Toggle("GND Pour", isOn: Binding(
-                    get: { store.pcbLayout.groundPourEnabled },
-                    set: { val in store.mutatePCBLayout { $0.groundPourEnabled = val } }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11, weight: .medium))
+                Divider().frame(height: 18)
 
-                // 4-Mode Physics Visualization Lens: CAD | Thermal | EMI | Preview
+                // 3. Compact 4-Mode Physics Visualization Lens: CAD | Thermal | EMI | Preview
                 HStack(spacing: 2) {
                     ForEach(PCBViewMode.allCases) { mode in
                         let active = viewMode == mode
@@ -539,7 +480,7 @@ struct PCBLayoutCanvasView: View {
                         } label: {
                             HStack(spacing: 3) {
                                 Image(systemName: viewModeIcon(mode)).font(.system(size: 9.5))
-                                Text(mode.rawValue)
+                                Text(shortViewModeLabel(mode))
                                     .font(.system(size: 10.5, weight: active ? .semibold : .regular))
                                     .lineLimit(1)
                             }
@@ -550,48 +491,103 @@ struct PCBLayoutCanvasView: View {
                             .foregroundStyle(active ? palette.accent : .secondary)
                         }
                         .buttonStyle(.plain)
+                        .help(mode.rawValue)
                     }
                 }
                 .padding(2)
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
 
+                Divider().frame(height: 18)
+
+                // 4. Split Auto-Layout Button + Strategy / Stages Dropdown
+                HStack(spacing: 0) {
+                    Button {
+                        store.autoOptimizePCB()
+                        routingNetID = nil; routingPoints = []
+                    } label: {
+                        Label("Auto-Layout", systemImage: "wand.and.stars")
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4.5)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.isDark ? Color.black.opacity(0.9) : Color.white)
+                    .help("Automated layout (\(store.pcbLayoutStrategy.rawValue)): EMI/Thermal placement, multi-layer routing & via stitching (⇧⌘L)")
+
+                    Rectangle()
+                        .fill(Color.black.opacity(0.18))
+                        .frame(width: 1, height: 15)
+
+                    Menu {
+                        Section("Optimization Strategy") {
+                            ForEach(PCBLayoutStrategy.allCases) { strat in
+                                Button {
+                                    store.autoOptimizePCB(strategy: strat)
+                                    routingNetID = nil; routingPoints = []
+                                } label: {
+                                    Label(
+                                        strat.rawValue,
+                                        systemImage: store.pcbLayoutStrategy == strat ? "checkmark.circle.fill" : "circle"
+                                    )
+                                }
+                            }
+                        }
+                        Divider()
+                        Button {
+                            store.autoPlacePCB()
+                            routingNetID = nil; routingPoints = []
+                        } label: {
+                            Label("Physics Auto-Place Only", systemImage: "square.grid.3x3")
+                        }
+                        Button {
+                            store.autoRoutePCB()
+                            routingNetID = nil; routingPoints = []
+                        } label: {
+                            Label("EMI / 3W A* Auto-Route Only", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                        }
+                        Button {
+                            store.stitchPCBVias()
+                        } label: {
+                            Label("Stitch Thermal & GND Vias", systemImage: "circle.grid.cross")
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(palette.isDark ? Color.black.opacity(0.85) : Color.white)
+                            .frame(width: 22, height: 22)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Layout strategy (\(store.pcbLayoutStrategy.rawValue)) & individual stages")
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .background(palette.accent, in: RoundedRectangle(cornerRadius: 6.5))
+
+                // 5. Unified Board Popover (Layers + Stackup + GND Pour + Rules) & Export Menu
                 Button {
                     showBoardSetupPopover = true
                 } label: {
-                    Label("Rules", systemImage: "slider.horizontal.3")
+                    Label("Board", systemImage: "square.3.layers.3d.top.filled")
                         .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Board dimensions, solder mask & DRC design rules")
+                .fixedSize(horizontal: true, vertical: false)
+                .help("Layers, GND pour, stackup (2L/4L/6L), assembly mode & DRC design rules")
                 .popover(isPresented: $showBoardSetupPopover) {
-                    boardSetupAndRulesPopover
+                    unifiedBoardAndLayersPopover
                 }
-
-                Divider().frame(height: 18)
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        store.canvasMode = .pcb3D
-                    }
-                } label: {
-                    Label("3D", systemImage: "cube.transparent")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button {
-                    store.activeModal = .smartBOM
-                } label: {
-                    Label("BOM", systemImage: "list.bullet.rectangle")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
                 Menu {
+                    Button {
+                        store.activeModal = .smartBOM
+                    } label: {
+                        Label("Smart BOM & Parts List…", systemImage: "list.bullet.rectangle")
+                    }
+                    Divider()
                     Button {
                         store.exportGerberZip()
                     } label: {
@@ -610,53 +606,102 @@ struct PCBLayoutCanvasView: View {
                         Label("Clear All Traces & Vias", systemImage: "trash")
                     }
                 } label: {
-                    Label("Fab Export", systemImage: "arrow.down.doc")
+                    Label("Export", systemImage: "arrow.down.doc")
                         .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .menuStyle(.borderedButton)
                 .controlSize(.small)
                 .fixedSize()
+                .help("Smart BOM, Gerber fab package & 1:1 printable PDF")
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.vertical, 6)
         }
-        .background(palette.sidebarBackground)
+        .background(
+            GeometryReader { geo in
+                palette.sidebarBackground
+                    .onAppear { toolbarWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, w in toolbarWidth = w }
+            }
+        )
         .overlay(alignment: .bottom) {
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
         }
     }
 
-    private func pcbToolBtn(_ title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private var availableRoutingLayers: [PCBLayer] {
+        switch store.pcbLayout.stackup {
+        case .twoLayer:
+            return [.frontCopper, .backCopper]
+        case .fourLayer:
+            return [.frontCopper, .innerPower, .backCopper]
+        case .sixLayer:
+            return [.frontCopper, .innerPower, .innerSignal3, .innerPower4, .backCopper]
+        }
+    }
+
+    private func layerDotColor(for layer: PCBLayer) -> Color {
+        switch layer {
+        case .frontCopper:  return Color(red: 0.92, green: 0.30, blue: 0.28)
+        case .innerGround:  return Color(red: 0.20, green: 0.76, blue: 0.60)
+        case .innerPower:   return Color(red: 0.96, green: 0.68, blue: 0.20)
+        case .innerSignal3: return Color(red: 0.72, green: 0.44, blue: 0.98)
+        case .innerPower4:  return Color(red: 0.98, green: 0.50, blue: 0.22)
+        case .backCopper:   return Color(red: 0.28, green: 0.62, blue: 0.98)
+        }
+    }
+
+    private func shortViewModeLabel(_ mode: PCBViewMode) -> String {
+        switch mode {
+        case .cad:       return "CAD"
+        case .thermal:   return "Thermal"
+        case .emi:       return "EMI"
+        case .realistic: return "Preview"
+        }
+    }
+
+    private func pcbToolBtn(_ title: String, icon: String, active: Bool, compact: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 10.5))
-                Text(title)
-                    .font(.system(size: 11, weight: active ? .semibold : .regular))
-                    .lineLimit(1)
+                Image(systemName: icon).font(.system(size: compact ? 11.5 : 10.5))
+                if !compact {
+                    Text(title)
+                        .font(.system(size: 11, weight: active ? .semibold : .regular))
+                        .lineLimit(1)
+                }
             }
             .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
+            .frame(minWidth: compact ? 24 : nil, minHeight: 20)
+            .padding(.horizontal, compact ? 4 : 7)
+            .padding(.vertical, 3.5)
             .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
             .foregroundStyle(active ? palette.accent : .primary)
         }
         .buttonStyle(.plain)
+        .help(title)
     }
 
-    private func layerChip(_ layer: PCBLayer, dot: Color) -> some View {
-        Button {
-            activeLayer = layer
-        } label: {
-            HStack(spacing: 4) {
-                Circle().fill(dot).frame(width: 7, height: 7)
-                Text(layer.rawValue).font(.system(size: 10.5, weight: activeLayer == layer ? .bold : .regular, design: .monospaced))
+    // MARK: - Unified Board, Layers & Design Rules Popover
+
+    private var unifiedBoardAndLayersPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Section", selection: $boardPopoverTab) {
+                Text("Layers").tag(0)
+                Text("Board & Rules").tag(1)
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3.5)
-            .background(activeLayer == layer ? dot.opacity(0.22) : .clear, in: RoundedRectangle(cornerRadius: 5))
-            .foregroundStyle(activeLayer == layer ? .primary : .secondary)
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+
+            if boardPopoverTab == 0 {
+                layersVisibilityPopover
+            } else {
+                boardSetupAndRulesPopover
+            }
         }
-        .buttonStyle(.plain)
+        .frame(width: 328)
     }
 
     // MARK: - Layers Visibility Popover
@@ -690,11 +735,19 @@ struct PCBLayoutCanvasView: View {
 
             Divider()
 
+            Toggle("Enable Copper GND Pour / Plane", isOn: Binding(
+                get: { store.pcbLayout.groundPourEnabled },
+                set: { val in store.mutatePCBLayout { $0.groundPourEnabled = val } }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.system(size: 12, weight: .medium))
+
             Toggle("Dim Inactive Copper Layer", isOn: $visibility.dimInactiveLayer)
+                .toggleStyle(.checkbox)
                 .font(.system(size: 12, weight: .medium))
         }
-        .padding(14)
-        .frame(width: 265)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
     }
 
     private func layerToggleRow(_ title: String, swatch: Color, isOn: Binding<Bool>) -> some View {
@@ -869,8 +922,8 @@ struct PCBLayoutCanvasView: View {
                 }
             }
         }
-        .padding(14)
-        .frame(width: 330)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
     }
 
     private func rulePresetButton(_ title: String, rules: PCBDesignRules) -> some View {
@@ -2126,6 +2179,7 @@ struct PCBLayoutCanvasView: View {
                     .foregroundStyle(tone)
                 Text("Score \(report.overallScore)")
                     .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(tone)
                 Text(report.archetype.shortLabel)
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -2150,6 +2204,7 @@ struct PCBLayoutCanvasView: View {
                     )
                 Text("· T \(report.thermalScore) · EMI \(report.emiScore) · GND \(report.groundIntegrityScore)")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10)
