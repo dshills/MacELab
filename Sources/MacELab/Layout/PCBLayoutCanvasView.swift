@@ -59,21 +59,10 @@ struct PCBLayoutCanvasView: View {
 
     private let rulerThickness: CGFloat = 20
 
-    private var netInfo: PhysicalNetInfo {
-        PhysicalNetlistHelper.buildNetInfo(from: store.snapshot)
-    }
-
-    private var ratsnest: [PCBRatsnestLine] {
-        PCBAutoLayoutEngine.computeRatsnest(layout: store.pcbLayout, snapshot: store.snapshot)
-    }
-
-    private var drcViolations: [PCBDrcViolation] {
-        PCBDrcEngine.runDRC(layout: store.pcbLayout, snapshot: store.snapshot)
-    }
-
-    private var physicsReport: PCBPhysicsReport {
-        PCBPhysicsAnalyzer.analyze(layout: store.pcbLayout, snapshot: store.snapshot)
-    }
+    private var netInfo: PhysicalNetInfo { store.pcbAnalysis.netInfo }
+    private var ratsnest: [PCBRatsnestLine] { store.pcbAnalysis.ratsnest }
+    private var drcViolations: [PCBDrcViolation] { store.pcbAnalysis.drcViolations }
+    private var physicsReport: PCBPhysicsReport { store.pcbAnalysis.physicsReport }
 
     private var activeRouteSegments: [PCBPointMM] {
         guard activeTool == .route, routingNetID != nil, let last = routingPoints.last else {
@@ -807,204 +796,22 @@ struct PCBLayoutCanvasView: View {
         .toggleStyle(.checkbox)
     }
 
-    // MARK: - Board Setup & Design Rules Popover
+    // MARK: - Board Setup & Design Rules Popover (Shared with PCB Inspector)
 
     private var boardSetupAndRulesPopover: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("Board & Fab Design Rules")
                 .font(.system(size: 14, weight: .bold))
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text("PCB Layer Stackup")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Picker("Stackup", selection: Binding(
-                    get: { store.pcbLayout.stackup },
-                    set: { nextStack in
-                        store.mutatePCBLayout { $0.stackup = nextStack }
-                        if nextStack == .twoLayer && !activeLayer.isOuter {
-                            activeLayer = .frontCopper
-                        } else if nextStack == .fourLayer && (activeLayer == .innerSignal3 || activeLayer == .innerPower4) {
-                            activeLayer = .frontCopper
-                        }
-                        store.autoRoutePCB()
-                    }
-                )) {
-                    Text("2-Layer").tag(PCBStackup.twoLayer)
-                    Text("4-Layer").tag(PCBStackup.fourLayer)
-                    Text("6-Layer").tag(PCBStackup.sixLayer)
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Assembly Technology")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Picker("Assembly", selection: Binding(
-                    get: { store.pcbLayout.assemblyMode },
-                    set: { nextMode in
-                        store.mutatePCBLayout {
-                            $0.assemblyMode = nextMode
-                            $0.isUserCustomized = false
-                        }
-                        store.autoOptimizePCB(strategy: .balanced)
-                    }
-                )) {
-                    ForEach(PCBAssemblyMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                Text(store.pcbLayout.assemblyMode.subtitle)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Width (mm)").font(.system(size: 11)).foregroundStyle(.secondary)
-                    Stepper(value: Binding(
-                        get: { store.pcbLayout.widthMM },
-                        set: { v in store.mutatePCBLayout { $0.widthMM = max(30, min(240, v)) } }
-                    ), in: 30...240, step: 5) {
-                        Text("\(Int(store.pcbLayout.widthMM)) mm").font(.system(size: 12, design: .monospaced))
-                    }
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Height (mm)").font(.system(size: 11)).foregroundStyle(.secondary)
-                    Stepper(value: Binding(
-                        get: { store.pcbLayout.heightMM },
-                        set: { v in store.mutatePCBLayout { $0.heightMM = max(25, min(180, v)) } }
-                    ), in: 25...180, step: 5) {
-                        Text("\(Int(store.pcbLayout.heightMM)) mm").font(.system(size: 12, design: .monospaced))
-                    }
-                }
-            }
-
-            Toggle("M3 Corner Mounting Holes (3.2 mm drill)", isOn: Binding(
-                get: { store.pcbLayout.mountingHoles },
-                set: { v in store.mutatePCBLayout { $0.mountingHoles = v } }
-            ))
-            .font(.system(size: 12))
-
-            Toggle("Copper Teardrops (IPC-6012 pad/via fillets)", isOn: Binding(
-                get: { store.pcbLayout.teardropsEnabled },
-                set: { v in store.mutatePCBLayout { $0.teardropsEnabled = v } }
-            ))
-            .font(.system(size: 12))
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Solder Mask Finish (2D & 3D Preview)")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    ForEach(SolderMaskFinish.allCases) { finish in
-                        Button {
-                            store.mutatePCBLayout { $0.solderMask = finish }
-                        } label: {
-                            Circle()
-                                .fill(finish.color)
-                                .frame(width: 22, height: 22)
-                                .overlay(
-                                    Circle().stroke(
-                                        store.pcbLayout.solderMask == finish ? Color.white : Color.white.opacity(0.25),
-                                        lineWidth: store.pcbLayout.solderMask == finish ? 2.2 : 1
-                                    )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .help(finish.rawValue)
-                    }
-                }
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 7) {
-                Text("Fab Design Rules (DRC)")
-                    .font(.system(size: 12, weight: .bold))
-
-                HStack(spacing: 5) {
-                    rulePresetButton("Beginner", rules: .beginnerSafe)
-                    rulePresetButton("Standard Fab", rules: .standardFab)
-                    rulePresetButton("High Density", rules: .highDensity)
-                }
-
-                VStack(spacing: 5) {
-                    ruleStepperRow(
-                        title: "Min Trace Width",
-                        value: store.pcbLayout.designRules.minTraceWidthMM,
-                        range: 0.10...0.60,
-                        step: 0.05
-                    ) { v in
-                        var r = store.pcbLayout.designRules; r.minTraceWidthMM = v
-                        store.updatePCBDesignRules(r)
-                    }
-                    ruleStepperRow(
-                        title: "Copper Clearance",
-                        value: store.pcbLayout.designRules.minClearanceMM,
-                        range: 0.10...0.60,
-                        step: 0.05
-                    ) { v in
-                        var r = store.pcbLayout.designRules; r.minClearanceMM = v
-                        store.updatePCBDesignRules(r)
-                    }
-                    ruleStepperRow(
-                        title: "Board Edge Keepout",
-                        value: store.pcbLayout.designRules.edgeClearanceMM,
-                        range: 0.50...3.50,
-                        step: 0.25
-                    ) { v in
-                        var r = store.pcbLayout.designRules; r.edgeClearanceMM = v
-                        store.updatePCBDesignRules(r)
-                    }
+            PCBBoardRulesFormView(store: store, palette: palette) { nextStack in
+                if nextStack == .twoLayer && !activeLayer.isOuter {
+                    activeLayer = .frontCopper
+                } else if nextStack == .fourLayer && (activeLayer == .innerSignal3 || activeLayer == .innerPower4) {
+                    activeLayer = .frontCopper
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 14)
-    }
-
-    private func rulePresetButton(_ title: String, rules: PCBDesignRules) -> some View {
-        let active = store.pcbLayout.designRules == rules
-        return Button {
-            store.updatePCBDesignRules(rules)
-        } label: {
-            Text(title)
-                .font(.system(size: 11, weight: active ? .semibold : .regular))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
-                .background(active ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(active ? palette.accent : palette.borderSubtle, lineWidth: 1))
-                .foregroundStyle(active ? palette.accent : .primary)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func ruleStepperRow(
-        title: String,
-        value: Double,
-        range: ClosedRange<Double>,
-        step: Double,
-        onChange: @escaping (Double) -> Void
-    ) -> some View {
-        HStack {
-            Text(title).font(.system(size: 11.5)).foregroundStyle(.secondary)
-            Spacer()
-            Stepper(value: Binding(
-                get: { value },
-                set: { onChange(($0 * 100).rounded() / 100) }
-            ), in: range, step: step) {
-                Text(String(format: "%.2f mm", value))
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .frame(width: 58, alignment: .trailing)
-            }
-            .controlSize(.mini)
-        }
     }
 
     private func liveHoverProbeSummary(netInfo: PhysicalNetInfo, report: PCBPhysicsReport) -> String? {
@@ -1574,7 +1381,7 @@ struct PCBLayoutCanvasView: View {
     }
 
     private func hitTestFootprint(at ptMM: PCBPointMM) -> PCBPlacement? {
-        let compsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
+        let compsByID = store.pcbAnalysis.componentsByID
         for pl in store.pcbLayout.placements.reversed() {
             guard let comp = compsByID[pl.componentID] else { continue }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
@@ -1589,8 +1396,9 @@ struct PCBLayoutCanvasView: View {
     }
 
     private func hitTestPad(at ptMM: PCBPointMM, radiusMM: Double = 1.9) -> (point: PCBPointMM, netID: String?)? {
-        let compsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
-        let info = netInfo
+        let analysis = store.pcbAnalysis
+        let compsByID = analysis.componentsByID
+        let info = analysis.netInfo
         var best: (point: PCBPointMM, netID: String?, dist: Double)?
         for pl in store.pcbLayout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
@@ -1679,16 +1487,23 @@ struct PCBLayoutCanvasView: View {
 
     private func drawGridMM(in context: inout GraphicsContext, geom: PCBGeometry) {
         guard !realisticPreview else { return }
-        let stepMM: Double = geom.pxPerMM >= 16 ? 1.27 : 2.54
+        let stepMM: Double = geom.pxPerMM >= 16 ? 1.27 : (geom.pxPerMM >= 7 ? 2.54 : 5.08)
+        let visTL = geom.screenToMM(CGPoint(x: rulerThickness, y: rulerThickness))
+        let visBR = geom.screenToMM(CGPoint(x: geom.canvasSize.width, y: geom.canvasSize.height))
+        let startX = max(stepMM, ceil(visTL.x / stepMM) * stepMM)
+        let endX = min(store.pcbLayout.widthMM - 0.01, visBR.x)
+        let startY = max(stepMM, ceil(visTL.y / stepMM) * stepMM)
+        let endY = min(store.pcbLayout.heightMM - 0.01, visBR.y)
+        guard startX <= endX && startY <= endY else { return }
+
         var dots = Path()
-        var x = stepMM
-        while x < store.pcbLayout.widthMM {
-            var y = stepMM
-            while y < store.pcbLayout.heightMM {
-                let sp = geom.mmToScreen(PCBPointMM(x: x, y: y))
-                if sp.x >= rulerThickness && sp.y >= rulerThickness && sp.x <= geom.canvasSize.width && sp.y <= geom.canvasSize.height {
-                    dots.addRect(CGRect(x: sp.x - 0.55, y: sp.y - 0.55, width: 1.1, height: 1.1))
-                }
+        var x = startX
+        while x <= endX {
+            let sx = geom.boardRect.minX + CGFloat(x) * geom.pxPerMM
+            var y = startY
+            while y <= endY {
+                let sy = geom.boardRect.minY + CGFloat(y) * geom.pxPerMM
+                dots.addRect(CGRect(x: sx - 0.55, y: sy - 0.55, width: 1.1, height: 1.1))
                 y += stepMM
             }
             x += stepMM
@@ -2373,7 +2188,7 @@ struct PCBLayoutCanvasView: View {
                 }
             }
 
-            stackupCrossSectionCard(stackup: store.pcbLayout.stackup, imp: report.impedanceSummary)
+            PCBStackupCrossSectionView(stackup: store.pcbLayout.stackup, imp: report.impedanceSummary, palette: palette, showHeaderMetadata: true)
 
             Divider()
 
@@ -2455,63 +2270,6 @@ struct PCBLayoutCanvasView: View {
         .frame(width: 390)
     }
 
-    private func stackupCrossSectionCard(stackup: PCBStackup, imp: PCBImpedanceSummary) -> some View {
-        let layers: [(name: String, role: String, color: Color)] = {
-            switch stackup {
-            case .twoLayer:
-                return [
-                    ("F.Cu", "Signal + Power (35 µm)", Color(red: 0.94, green: 0.32, blue: 0.28)),
-                    ("B.Cu", "Solid GND Pour (35 µm)", Color(red: 0.26, green: 0.64, blue: 0.98))
-                ]
-            case .fourLayer:
-                return [
-                    ("F.Cu", "Signals H (35 µm)", Color(red: 0.94, green: 0.32, blue: 0.28)),
-                    ("In1.Cu", "Solid GND Plane", Color(red: 0.24, green: 0.84, blue: 0.62)),
-                    ("In2.Cu", "Split Power Zones", Color(red: 0.96, green: 0.68, blue: 0.20)),
-                    ("B.Cu", "Signals V / Back SMD", Color(red: 0.26, green: 0.64, blue: 0.98))
-                ]
-            case .sixLayer:
-                return [
-                    ("F.Cu", "Signals H (35 µm)", Color(red: 0.94, green: 0.32, blue: 0.28)),
-                    ("In1.Cu", "Solid GND Plane", Color(red: 0.24, green: 0.84, blue: 0.62)),
-                    ("In2.Cu", "Inner Signal H (Stripline)", Color(red: 0.96, green: 0.68, blue: 0.20)),
-                    ("In3.Cu", "Inner Signal V (Stripline)", Color(red: 0.72, green: 0.44, blue: 0.98)),
-                    ("In4.Cu", "Split Power Plane", Color(red: 0.98, green: 0.50, blue: 0.22)),
-                    ("B.Cu", "Signals V / Back SMD", Color(red: 0.26, green: 0.64, blue: 0.98))
-                ]
-            }
-        }()
-
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text("STACKUP CROSS-SECTION (\(stackup.shortLabel) · 1.6 mm FR-4 εr=\(String(format: "%.1f", imp.erFR4)))")
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(String(format: "h=%.2fmm", imp.referenceHeightMM))
-                    .font(.system(size: 8.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-            ForEach(Array(layers.enumerated()), id: \.offset) { _, ly in
-                HStack(spacing: 6) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(ly.color)
-                        .frame(width: 26, height: 5)
-                    Text(ly.name)
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .frame(width: 42, alignment: .leading)
-                    Text(ly.role)
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-            }
-        }
-        .padding(7)
-        .background(palette.surfaceSubtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 0.8))
-    }
-
     private func scoreBarRow(_ title: String, score: Int) -> some View {
         let tone = scoreTone(score)
         return HStack(spacing: 8) {
@@ -2585,7 +2343,7 @@ struct PCBLayoutCanvasView: View {
     }
 
     private func drawFootprints(in context: inout GraphicsContext, geom: PCBGeometry, netInfo: PhysicalNetInfo) {
-        let compsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
+        let compsByID = store.pcbAnalysis.componentsByID
         let activeNet = highlightedNetID ?? routingNetID
 
         for pl in store.pcbLayout.placements {

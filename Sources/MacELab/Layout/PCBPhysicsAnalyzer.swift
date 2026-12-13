@@ -523,9 +523,14 @@ enum PCBPhysicsAnalyzer {
 
     // MARK: - Full Physics Audit (Thermal Diffusion + EMI / Loop / 3W / Ground Return)
 
-    static func analyze(layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> PCBPhysicsReport {
+    static func analyze(
+        layout: PCBLayout,
+        snapshot: WorkbenchSnapshot?,
+        precomputedNetInfo: PhysicalNetInfo? = nil,
+        precomputedDRC: [PCBDrcViolation]? = nil
+    ) -> PCBPhysicsReport {
         guard let snap = snapshot, !layout.placements.isEmpty else { return .empty }
-        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        let netInfo = precomputedNetInfo ?? PhysicalNetlistHelper.buildNetInfo(from: snap)
         let cls = classify(snapshot: snap, netInfo: netInfo)
         let topo = PCBSignalFlowAnalyzer.analyze(snapshot: snap, netInfo: netInfo)
         let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
@@ -603,22 +608,26 @@ enum PCBPhysicsAnalyzer {
         }
 
         // 3. Current Loop Area & Loop Inductance Analysis (Henry Ott small-loop EMI model)
+        let tracesByNet = Dictionary(grouping: layout.traces, by: \.netID)
+        var padPtsByNet: [String: [PCBPointMM]] = [:]
+        for pl in layout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            for pad in fp.pads {
+                if let n = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"] {
+                    padPtsByNet[n, default: []].append(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl))
+                }
+            }
+        }
         var currentLoops: [PCBCurrentLoopInfo] = []
         var totalLoopArea = 0.0
         for (netID, nClass) in cls.netClasses where nClass == .switchingAggressor || nClass == .highCurrent || nClass == .powerRail {
             var pts: [PCBPointMM] = []
-            for tr in layout.traces where tr.netID == netID {
+            for tr in (tracesByNet[netID] ?? []) {
                 pts.append(contentsOf: tr.points)
             }
             if pts.count < 3 {
-                // Include pad coordinates so even pre-routed or 2-point loops estimate span
-                for pl in layout.placements {
-                    guard let comp = compsByID[pl.componentID] else { continue }
-                    let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
-                    for pad in fp.pads where netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"] == netID {
-                        pts.append(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl))
-                    }
-                }
+                pts.append(contentsOf: padPtsByNet[netID] ?? [])
             }
             let hull = convexHull(pts)
             let area = polygonArea(hull)
@@ -720,12 +729,30 @@ enum PCBPhysicsAnalyzer {
             }
         }
 
-        // 4c. 3W Crosstalk Rule & Cross-Layer Broadside Coupling (Henry Ott EMC rule)
+        // 4c. 3W Crosstalk Rule & Cross-Layer Broadside Coupling (AABB-accelerated Henry Ott EMC rule)
+        var traceAABBs: [(minX: Double, maxX: Double, minY: Double, maxY: Double)] = []
+        traceAABBs.reserveCapacity(layout.traces.count)
+        for tr in layout.traces {
+            if let first = tr.points.first {
+                var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+                for pt in tr.points.dropFirst() {
+                    if pt.x < minX { minX = pt.x }
+                    if pt.x > maxX { maxX = pt.x }
+                    if pt.y < minY { minY = pt.y }
+                    if pt.y > maxY { maxY = pt.y }
+                }
+                traceAABBs.append((minX, maxX, minY, maxY))
+            } else {
+                traceAABBs.append((0, 0, 0, 0))
+            }
+        }
         var crosstalkCount = 0
         for i in 0..<layout.traces.count {
             let a = layout.traces[i]
             guard a.points.count >= 2 else { continue }
             let classA = cls.netClasses[a.netID] ?? .signal
+            guard classA == .switchingAggressor || classA == .sensitiveAnalog else { continue }
+            let aBB = traceAABBs[i]
             for j in (i + 1)..<layout.traces.count {
                 let b = layout.traces[j]
                 guard a.netID != b.netID, b.points.count >= 2 else { continue }
@@ -735,9 +762,14 @@ enum PCBPhysicsAnalyzer {
                     || (classB == .switchingAggressor && classA == .sensitiveAnalog)
                     || (classA == .switchingAggressor && classB == .switchingAggressor)
                 guard isAggressorVictim else { continue }
+                let bBB = traceAABBs[j]
 
                 if a.layer == b.layer {
                     let rule3W = max(a.widthMM, b.widthMM) * 3.0
+                    if bBB.maxX + rule3W < aBB.minX || bBB.minX - rule3W > aBB.maxX ||
+                       bBB.maxY + rule3W < aBB.minY || bBB.minY - rule3W > aBB.maxY {
+                        continue
+                    }
                     if let hitPt = parallelProximityHit(a.points, b.points, maxGapMM: rule3W, minParallelMM: 4.5) {
                         crosstalkCount += 1
                         emiPenalty += 9
@@ -756,7 +788,12 @@ enum PCBPhysicsAnalyzer {
                     }
                 } else if layout.stackup == .twoLayer {
                     // Broadside cross-layer parallel run (on 4-layer boards, In1.Cu & In2.Cu planes shield F.Cu from B.Cu!)
-                    if let hitPt = parallelProximityHit(a.points, b.points, maxGapMM: max(a.widthMM, b.widthMM) * 1.5, minParallelMM: 5.5) {
+                    let broadGap = max(a.widthMM, b.widthMM) * 1.5
+                    if bBB.maxX + broadGap < aBB.minX || bBB.minX - broadGap > aBB.maxX ||
+                       bBB.maxY + broadGap < aBB.minY || bBB.minY - broadGap > aBB.maxY {
+                        continue
+                    }
+                    if let hitPt = parallelProximityHit(a.points, b.points, maxGapMM: broadGap, minParallelMM: 5.5) {
                         crosstalkCount += 1
                         emiPenalty += 8
                         if crosstalkCount <= 3 {
@@ -842,9 +879,10 @@ enum PCBPhysicsAnalyzer {
         }
 
         // 4f. Decoupling Capacitor Proximity Check (≤ 12 mm from target IC)
+        let placementsByID = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.componentID, $0) })
         for (capID, parentID) in cls.decouplingParents {
-            guard let capPl = layout.placements.first(where: { $0.componentID == capID }),
-                  let icPl = layout.placements.first(where: { $0.componentID == parentID }) else { continue }
+            guard let capPl = placementsByID[capID],
+                  let icPl = placementsByID[parentID] else { continue }
             let d = hypot(capPl.xMM - icPl.xMM, capPl.yMM - icPl.yMM)
             if d > 14.0 {
                 emiPenalty += 10
@@ -934,14 +972,16 @@ enum PCBPhysicsAnalyzer {
 
         // 4h. Professional Audio & Analog Layout Checks (Signal Flow, Star Ground, Thermal Bias Tracking, High-Z Length)
         var flowPenalty = 0
-        let placementsByID = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.componentID, $0) })
 
         // Compute Star Ground Hub at the centroid of high-current power-ground returns
         let powerGndPts = topo.powerGroundPartIDs.compactMap { placementsByID[$0] }.map { PCBPointMM(x: $0.xMM, y: $0.yMM) }
-        let starGroundHub: PCBPointMM? = powerGndPts.isEmpty ? nil : PCBPointMM(
-            x: powerGndPts.map(\.x).reduce(0, +) / Double(powerGndPts.count),
-            y: powerGndPts.map(\.y).reduce(0, +) / Double(powerGndPts.count)
-        )
+        let starGroundHub: PCBPointMM? = {
+            guard !powerGndPts.isEmpty else { return nil }
+            var sx = 0.0, sy = 0.0
+            for pt in powerGndPts { sx += pt.x; sy += pt.y }
+            let inv = 1.0 / Double(powerGndPts.count)
+            return PCBPointMM(x: sx * inv, y: sy * inv)
+        }()
 
         // Check Signal-Flow Monotonicity (Input left -> Output right)
         let inputXs = layout.placements.filter { topo.stageKind[$0.componentID] == .input }.map(\.xMM)
@@ -1277,7 +1317,7 @@ enum PCBPhysicsAnalyzer {
         )
 
         // 6. Combine into 0..100 Engineering Sub-Scores & Overall Board Score
-        let drc = PCBDrcEngine.runDRC(layout: layout, snapshot: snap)
+        let drc = precomputedDRC ?? PCBDrcEngine.runDRC(layout: layout, snapshot: snap, precomputedNetInfo: netInfo)
         let drcErrors = drc.filter { $0.severity == "error" }.count
         let drcWarnings = drc.filter { $0.severity != "error" }.count
         let mfgScore = max(0, 100 - drcErrors * 18 - drcWarnings * 6)
@@ -1496,8 +1536,9 @@ enum PCBPhysicsAnalyzer {
 
     /// Generates a comprehensive Markdown Engineering Design Review report included inside the Gerber ZIP.
     static func designReviewMarkdown(title: String, layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> String {
-        let report = analyze(layout: layout, snapshot: snapshot)
-        let drc = PCBDrcEngine.runDRC(layout: layout, snapshot: snapshot)
+        let netInfo = snapshot.map { PhysicalNetlistHelper.buildNetInfo(from: $0) }
+        let drc = PCBDrcEngine.runDRC(layout: layout, snapshot: snapshot, precomputedNetInfo: netInfo)
+        let report = analyze(layout: layout, snapshot: snapshot, precomputedNetInfo: netInfo, precomputedDRC: drc)
         let drcErrors = drc.filter { $0.severity == "error" }.count
         let drcWarnings = drc.filter { $0.severity != "error" }.count
 

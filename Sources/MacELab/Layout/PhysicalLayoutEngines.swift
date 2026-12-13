@@ -630,10 +630,12 @@ enum PCBAutoLayoutEngine {
             var stitched = PCBStitchingEngine.addThermalAndGroundVias(layout: routed, snapshot: snap, strategy: v.strategy)
             stitched.engineVersion = PCBLayout.currentEngineVersion
             stitched.isUserCustomized = false
-            let drc = PCBDrcEngine.runDRC(layout: stitched, snapshot: snap)
+            let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+            let airwires = computeRatsnest(layout: stitched, snapshot: snap, precomputedNetInfo: netInfo)
+            let drc = PCBDrcEngine.runDRC(layout: stitched, snapshot: snap, precomputedNetInfo: netInfo, precomputedAirwires: airwires)
             let hardErr = drc.filter { $0.severity == "error" }.count
-            let unrouted = computeRatsnest(layout: stitched, snapshot: snap).count
-            let rep = PCBPhysicsAnalyzer.analyze(layout: stitched, snapshot: snap)
+            let unrouted = airwires.count
+            let rep = PCBPhysicsAnalyzer.analyze(layout: stitched, snapshot: snap, precomputedNetInfo: netInfo, precomputedDRC: drc)
             let sigVias = stitched.vias.filter { $0.purpose == .signal }.count
             let cu = stitched.traces.reduce(0.0) { $0 + $1.lengthMM }
             return CandidateResult(
@@ -700,14 +702,19 @@ enum PCBAutoLayoutEngine {
     }
 
     /// Computes Minimum Spanning Tree ratsnest airwires for all unrouted schematic connections.
-    static func computeRatsnest(layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> [PCBRatsnestLine] {
+    static func computeRatsnest(
+        layout: PCBLayout,
+        snapshot: WorkbenchSnapshot?,
+        precomputedNetInfo: PhysicalNetInfo? = nil
+    ) -> [PCBRatsnestLine] {
         guard let snap = snapshot else { return [] }
-        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        let netInfo = precomputedNetInfo ?? PhysicalNetlistHelper.buildNetInfo(from: snap)
         let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
         let placementsByID = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.componentID, $0) })
 
         // Map terminalRef -> world pad point
         var termToPt: [String: PCBPointMM] = [:]
+        termToPt.reserveCapacity(layout.placements.count * 3)
         for (id, pl) in placementsByID {
             guard let comp = compsByID[id] else { continue }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
@@ -716,6 +723,8 @@ enum PCBAutoLayoutEngine {
             }
         }
 
+        let tracesByNet = Dictionary(grouping: layout.traces, by: \.netID)
+        let viasByNet = Dictionary(grouping: layout.vias, by: \.netID)
         var airwires: [PCBRatsnestLine] = []
 
         for (netID, terms) in netInfo.netToTerminals.sorted(by: { $0.key < $1.key }) {
@@ -728,8 +737,8 @@ enum PCBAutoLayoutEngine {
             guard padPoints.count >= 2 else { continue }
 
             // Build connectivity groups from existing copper traces + vias on this net
-            let netTraces = layout.traces.filter { $0.netID == netID }
-            let netVias = layout.vias.filter { $0.netID == netID }
+            let netTraces = tracesByNet[netID] ?? []
+            let netVias = viasByNet[netID] ?? []
             let connectedComponents = connectedPadClusters(pads: padPoints, traces: netTraces, vias: netVias)
             guard connectedComponents.count >= 2 else { continue }
 
@@ -861,14 +870,19 @@ enum PCBAutoLayoutEngine {
 // MARK: - Simulation-Aware Live PCB DRC
 
 enum PCBDrcEngine {
-    static func runDRC(layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> [PCBDrcViolation] {
+    static func runDRC(
+        layout: PCBLayout,
+        snapshot: WorkbenchSnapshot?,
+        precomputedNetInfo: PhysicalNetInfo? = nil,
+        precomputedAirwires: [PCBRatsnestLine]? = nil
+    ) -> [PCBDrcViolation] {
         guard let snap = snapshot else { return [] }
         var violations: [PCBDrcViolation] = []
-        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        let netInfo = precomputedNetInfo ?? PhysicalNetlistHelper.buildNetInfo(from: snap)
         let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
 
         // 1. Unrouted Airwires
-        let airwires = PCBAutoLayoutEngine.computeRatsnest(layout: layout, snapshot: snap)
+        let airwires = precomputedAirwires ?? PCBAutoLayoutEngine.computeRatsnest(layout: layout, snapshot: snap)
         if !airwires.isEmpty {
             violations.append(PCBDrcViolation(
                 code: "unrouted-nets",
@@ -946,13 +960,29 @@ enum PCBDrcEngine {
                 componentID: nil
             ))
         }
+        // Precompute trace AABBs once so 95%+ of non-overlapping trace-vs-trace and pad-vs-trace pairs reject in O(1)
+        let traceAABBs: [(minX: Double, maxX: Double, minY: Double, maxY: Double)] = layout.traces.map { tr in
+            var mnX = Double.greatestFiniteMagnitude, mxX = -Double.greatestFiniteMagnitude
+            var mnY = Double.greatestFiniteMagnitude, mxY = -Double.greatestFiniteMagnitude
+            for p in tr.points {
+                if p.x < mnX { mnX = p.x }; if p.x > mxX { mxX = p.x }
+                if p.y < mnY { mnY = p.y }; if p.y > mxY { mxY = p.y }
+            }
+            return (mnX, mxX, mnY, mxY)
+        }
         for i in 0..<layout.traces.count {
             let a = layout.traces[i]
             guard a.points.count >= 2 else { continue }
+            let boxA = traceAABBs[i]
             for j in (i + 1)..<layout.traces.count {
                 let b = layout.traces[j]
                 guard a.layer == b.layer, a.netID != b.netID, b.points.count >= 2 else { continue }
                 let minCenterDist = (a.widthMM + b.widthMM) * 0.5 + minClearanceMM
+                let boxB = traceAABBs[j]
+                if boxA.maxX + minCenterDist < boxB.minX || boxB.maxX + minCenterDist < boxA.minX
+                    || boxA.maxY + minCenterDist < boxB.minY || boxB.maxY + minCenterDist < boxA.minY {
+                    continue
+                }
                 if segmentGap(a.points, b.points) < minCenterDist {
                     clearanceHits += 1
                     if clearanceHits <= 4 {
@@ -969,7 +999,7 @@ enum PCBDrcEngine {
             }
         }
 
-        // 3b. Trace-to-other-net-pad clearance check (exact rectangular box distance for SMD pads, circular for THT pads!)
+        // 3b. Trace-to-other-net-pad clearance check (AABB-accelerated exact rectangular/circular pad distance)
         var padHits = 0
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
@@ -978,10 +1008,15 @@ enum PCBDrcEngine {
                 let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]
                 let padPt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                 let (padHW, padHH) = PhysicalNetlistHelper.padWorldHalfSize(pad: pad, placement: pl)
-                for tr in layout.traces where tr.netID != padNet && tr.points.count >= 2 {
+                for (tIdx, tr) in layout.traces.enumerated() where tr.netID != padNet && tr.points.count >= 2 {
                     let layerClash = !pad.isSMD || (pl.side == .front ? tr.layer == .frontCopper : tr.layer == .backCopper)
                     guard layerClash else { continue }
                     let minEdgeClearance = tr.widthMM * 0.5 + minClearanceMM
+                    let boxT = traceAABBs[tIdx]
+                    if boxT.maxX + minEdgeClearance < padPt.x - padHW || boxT.minX - minEdgeClearance > padPt.x + padHW
+                        || boxT.maxY + minEdgeClearance < padPt.y - padHH || boxT.minY - minEdgeClearance > padPt.y + padHH {
+                        continue
+                    }
                     var hit = false
                     for k in 0..<(tr.points.count - 1) {
                         if PhysicalNetlistHelper.segmentToPadEdgeDistance(

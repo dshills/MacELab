@@ -609,10 +609,47 @@ enum PCBPhysicsPlacer {
             channelGap: clearanceGap, clampFn: clampPosition
         )
 
-        // 3. Stage 2 — Master-Designer Multi-Objective Cost Function
+        // 3. Stage 2 — Master-Designer Multi-Objective Cost Function (Precomputed flat tables for fast inner loop)
         let thermalWeight: Double = strategy == .maxThermal ? 2.1 : (strategy == .compact ? 0.7 : 1.0)
         let emiWeight: Double = strategy == .ultraLowEMI ? 2.2 : (strategy == .compact ? 0.75 : 1.0)
         let stageFlowWeight: Double = topo.isAudioPowerAmp ? 1.85 : (parts.count >= 8 ? 0.95 : 0.45)
+        let partCount = parts.count
+        let hotSpread: Double = strategy == .maxThermal ? 22.0 : 16.5
+        let emiSep: Double = strategy == .ultraLowEMI ? 24.0 : 19.0
+        let maxSpecialDist: Double = max(max(hotSpread, emiSep), 16.5)
+        let isSMPS = topo.archetype == .switchingSMPS
+        let fluxSensitiveKinds: Set<String> = ["pwm-controller", "pulse-source", "timer555", "opamp", "comparator"]
+
+        let isAudioLoadPart: [Bool] = parts.map { topo.isAudioPowerAmp && topo.stageKind[$0.id] == .loadPower && !$0.isPowerSideSupply }
+        let isHotPart: [Bool] = parts.map(\.isHot)
+        let isTempSensPart: [Bool] = parts.map(\.isTempSensitive)
+        let isThermalTrackPart: [Bool] = parts.map(\.isThermalTracker)
+        let isSwitchingPart: [Bool] = parts.map { $0.domain == .switchingEMI }
+        let isAnalogPart: [Bool] = parts.map { $0.domain == .sensitiveAnalog }
+        let isMagIndPart: [Bool] = parts.map(\.isMagneticInductor)
+        let isFluxSensPart: [Bool] = (0..<partCount).map { idx in
+            isSMPS && !tightBoundSet.contains(idx) && (isAnalogPart[idx] || fluxSensitiveKinds.contains(parts[idx].comp.kind))
+        }
+        let hasPairPhysics: [Bool] = (0..<partCount).map { idx in
+            isHotPart[idx] || isTempSensPart[idx] || isThermalTrackPart[idx]
+                || isSwitchingPart[idx] || isAnalogPart[idx]
+                || (isSMPS && (isMagIndPart[idx] || isFluxSensPart[idx]))
+        }
+        let motorLoadIndices: [Int] = (0..<partCount).filter { idx in
+            let c = parts[idx].comp
+            return (c.kind == "dc-motor" || (c.kind == "resistor" && (c.value ?? 1000) <= 100))
+                && abs(parts[idx].targetStageX - 0.56) < 0.08
+        }
+        let partTargetX: [Double] = parts.map { marginX + usableW * $0.targetStageX }
+        let partDesiredRailY: [Double] = parts.map { midY - $0.targetRailY * (usableH * 0.36) }
+        let bindingScale: Double = partCount >= 45 ? 1.85 : 1.0
+
+        var curHW = [Double](repeating: 0, count: partCount)
+        var curHH = [Double](repeating: 0, count: partCount)
+        for i in 0..<partCount {
+            let hs = halfSize(i, rot: rots[i])
+            curHW[i] = hs.hw; curHH[i] = hs.hh
+        }
 
         func totalCost() -> Double {
             var cost = 0.0
@@ -630,68 +667,65 @@ enum PCBPhysicsPlacer {
             }
 
             // 3b. Unidirectional Left → Right Signal Flow & Split-Rail Vertical Discipline
-            for i in 0..<parts.count {
+            let stageSlackX = usableW * 0.08
+            let roomSlackY = usableH * 0.18
+            for i in 0..<partCount {
                 let p = parts[i]
-                let desiredX = marginX + usableW * p.targetStageX
-                let dxStage = abs(xs[i] - desiredX)
-                if dxStage > usableW * 0.08 {
-                    cost += (dxStage - usableW * 0.08) * stageFlowWeight
+                let dxStage = abs(xs[i] - partTargetX[i])
+                if dxStage > stageSlackX {
+                    cost += (dxStage - stageSlackX) * stageFlowWeight
                 }
                 if topo.isSplitRail && abs(p.targetRailY) > 0.25 {
-                    let desiredY = midY - p.targetRailY * (usableH * 0.36)
                     let wrongSide = (p.targetRailY > 0 && ys[i] > midY) || (p.targetRailY < 0 && ys[i] < midY)
-                    cost += abs(ys[i] - desiredY) * (wrongSide ? 2.8 : 0.75)
+                    cost += abs(ys[i] - partDesiredRailY[i]) * (wrongSide ? 2.8 : 0.75)
                 }
                 // Decoupling capacitor proximity (strong knee before 14 mm audit limit!)
                 if let parentIdx = p.decouplingParentIdx {
-                    let d = hypot(xs[i] - xs[parentIdx], ys[i] - ys[parentIdx])
+                    let dx = xs[i] - xs[parentIdx], dy = ys[i] - ys[parentIdx]
+                    let d = (dx * dx + dy * dy).squareRoot()
                     if d > 7.5 { cost += (d - 7.5) * 22.0 * emiWeight }
                     if d > 12.5 { cost += (d - 12.5) * 45.0 * emiWeight }
                 }
                 // Subsystem Room floorplan cohesion (keeps multi-subsystem boards organized in crisp engineering blocks!)
                 if useSubsystemFloorplan, let rIdx = roomIndexByPart[i] {
-                    let rc = roomCenters[rIdx]
-                    let dyRoom = abs(ys[i] - rc.y)
-                    if dyRoom > usableH * 0.18 {
-                        cost += (dyRoom - usableH * 0.18) * 1.65
+                    let dyRoom = abs(ys[i] - roomCenters[rIdx].y)
+                    if dyRoom > roomSlackY {
+                        cost += (dyRoom - roomSlackY) * 1.65
                     }
                 }
             }
 
             // 3c. Horizontal Matched Pairs (Differential Pair Q1/Q2, Current Mirror Q3/Q4)
             for (a, b) in horizPairs {
-                let d = hypot(xs[a] - xs[b], ys[a] - ys[b])
+                let dx = xs[a] - xs[b], dy = ys[a] - ys[b]
+                let d = (dx * dx + dy * dy).squareRoot()
                 if d > 9.5 { cost += (d - 9.5) * 14.0 }
-                // Reward identical Y row alignment!
-                cost += abs(ys[a] - ys[b]) * 4.5
+                cost += abs(dy) * 4.5
             }
 
             // 3d. Complementary Push-Pull Mirror Symmetry (Q11↔Q12, Q6↔Q7, RBD1↔RBD2, RE1↔RE2)
             for pair in compPairs {
-                // Same X column + mirror-symmetric Y around board midline!
                 cost += abs(xs[pair.upper] - xs[pair.lower]) * 3.8
                 let mirrorErr = abs((ys[pair.upper] - midY) + (ys[pair.lower] - midY))
                 cost += mirrorErr * 3.2
-                // Upper must remain above midline, lower below midline
                 if ys[pair.upper] >= midY - 3.0 { cost += 60.0 }
                 if ys[pair.lower] <= midY + 3.0 { cost += 60.0 }
             }
 
             // 3e. Tight Analog/Thermal/SMPS/Flyback Bindings (stronger knee for dense complex boards!)
             for b in bindings {
-                let d = hypot(xs[b.part] - xs[b.anchor], ys[b.part] - ys[b.anchor])
-                if d > b.maxDist {
-                    let scale = parts.count >= 45 ? 1.85 : 1.0
-                    cost += (d - b.maxDist) * b.weight * scale
+                let dx = xs[b.part] - xs[b.anchor], dy = ys[b.part] - ys[b.anchor]
+                let d2 = dx * dx + dy * dy
+                if d2 > b.maxDist * b.maxDist {
+                    cost += (d2.squareRoot() - b.maxDist) * b.weight * bindingScale
                 }
             }
 
             // 3e2. Archetype-Specific Master-Designer Constraints
-            // (a) Galvanic Isolation Barrier: barrier straddles midX, primary strictly left, secondary strictly right!
             if topo.hasIsolationBarrier {
-                for i in 0..<parts.count {
+                for i in 0..<partCount {
                     let p = parts[i]
-                    let (hw, _) = halfSize(i, rot: rots[i])
+                    let hw = curHW[i]
                     if p.isIsolationBarrier {
                         cost += abs(xs[i] - midX) * 18.0
                     } else if p.isPrimarySide && (xs[i] + hw) > (midX - 4.2) {
@@ -702,25 +736,23 @@ enum PCBPhysicsPlacer {
                 }
             }
 
-            // (b) H-Bridge Symmetric "H" Geometry: Left Leg left of load, Right Leg right of load!
             if topo.archetype == .motorHBridge && compPairs.count == 2 {
                 let leftLegX = (xs[compPairs[0].upper] + xs[compPairs[0].lower]) * 0.5
                 let rightLegX = (xs[compPairs[1].upper] + xs[compPairs[1].lower]) * 0.5
                 if rightLegX < leftLegX + 16.0 {
                     cost += (leftLegX + 16.0 - rightLegX) * 10.0
                 }
-                for i in 0..<parts.count where parts[i].comp.kind == "dc-motor" || (parts[i].comp.kind == "resistor" && (parts[i].comp.value ?? 1000) <= 100) {
-                    if abs(parts[i].targetStageX - 0.56) < 0.08 {
-                        let centerX = (leftLegX + rightLegX) * 0.5
-                        cost += abs(xs[i] - centerX) * 4.5
-                        cost += abs(ys[i] - midY) * 3.5
-                    }
+                let centerX = (leftLegX + rightLegX) * 0.5
+                for idx in motorLoadIndices {
+                    cost += abs(xs[idx] - centerX) * 4.5
+                    cost += abs(ys[idx] - midY) * 3.5
                 }
             }
 
-            // (c) Front-Panel LED Bit-Bank & Operator Switch Row Alignment (Digital / Counters)
             if ledBankIndices.count >= 2 {
-                let avgY = ledBankIndices.map { ys[$0] }.reduce(0, +) / Double(ledBankIndices.count)
+                var sumY = 0.0
+                for idx in ledBankIndices { sumY += ys[idx] }
+                let avgY = sumY / Double(ledBankIndices.count)
                 for k in 0..<ledBankIndices.count {
                     let idx = ledBankIndices[k]
                     cost += abs(ys[idx] - avgY) * 32.0
@@ -733,14 +765,14 @@ enum PCBPhysicsPlacer {
                 }
             }
             if controlRowIndices.count >= 2 {
-                let avgY = controlRowIndices.map { ys[$0] }.reduce(0, +) / Double(controlRowIndices.count)
-                for k in 0..<controlRowIndices.count {
-                    let idx = controlRowIndices[k]
+                var sumY = 0.0
+                for idx in controlRowIndices { sumY += ys[idx] }
+                let avgY = sumY / Double(controlRowIndices.count)
+                for idx in controlRowIndices {
                     cost += abs(ys[idx] - avgY) * 12.0
                 }
             }
 
-            // (d) Parallel Bus Alignment & Pin-Ordered Series Resistor Arrays (e.g., U3 -> RS1..RS7 -> DS1!)
             for bus in busIndexGroups {
                 cost += abs(ys[bus.src] - ys[bus.dst]) * 4.5
                 if bus.series.count >= 3 {
@@ -759,13 +791,15 @@ enum PCBPhysicsPlacer {
             }
 
             // 3f. Pairwise Overlaps, Mounting Holes, Thermal Spreading & EMI Isolation
-            for i in 0..<parts.count {
-                let pi = parts[i]
-                let (hwi, hhi) = halfSize(i, rot: rots[i])
+            let rightSupplyLimit = boardW - marginX - 10.0
+            let minLoadX = boardW * 0.74
+            for i in 0..<partCount {
+                let xi = xs[i], yi = ys[i]
+                let hwi = curHW[i], hhi = curHH[i]
 
                 for hole in mountCorners {
-                    let dx = abs(xs[i] - hole.x)
-                    let dy = abs(ys[i] - hole.y)
+                    let dx = abs(xi - hole.x)
+                    let dy = abs(yi - hole.y)
                     let reqX = hwi + 3.2
                     let reqY = hhi + 3.2
                     if dx < reqX && dy < reqY {
@@ -773,59 +807,58 @@ enum PCBPhysicsPlacer {
                     }
                 }
 
-                // Hot component perimeter cooling (power devices near edge for airflow/heatsinking)
-                if pi.isHot {
-                    let edgeDist = min(min(xs[i] - marginX, boardW - marginX - xs[i]),
-                                       min(ys[i] - marginY, boardH - marginY - ys[i]))
-                    cost += max(0, edgeDist - 9.0) * 1.15 * thermalWeight
-                }
-
-                // Douglas Self rule: power-side supplies (VP/VN) & audio speaker load (RL) stay anchored near the output/right edge!
-                if pi.isPowerSideSupply {
-                    let distFromRight = max(0, (boardW - marginX - 10.0) - xs[i])
-                    cost += distFromRight * 2.5
-                }
-                if topo.isAudioPowerAmp && topo.stageKind[pi.id] == .loadPower && !pi.isPowerSideSupply {
-                    let minLoadX = boardW * 0.74
-                    if xs[i] < minLoadX {
-                        cost += (minLoadX - xs[i]) * 8.0
+                let iHot = isHotPart[i]
+                if iHot {
+                    let edgeDist = min(min(xi - marginX, boardW - marginX - xi),
+                                       min(yi - marginY, boardH - marginY - yi))
+                    if edgeDist > 9.0 {
+                        cost += (edgeDist - 9.0) * 1.15 * thermalWeight
                     }
                 }
+                if parts[i].isPowerSideSupply && xi < rightSupplyLimit {
+                    cost += (rightSupplyLimit - xi) * 2.5
+                }
+                if isAudioLoadPart[i] && xi < minLoadX {
+                    cost += (minLoadX - xi) * 8.0
+                }
 
-                for j in (i + 1)..<parts.count {
-                    let pj = parts[j]
-                    let (hwj, hhj) = halfSize(j, rot: rots[j])
-                    let dx = abs(xs[i] - xs[j])
-                    let dy = abs(ys[i] - ys[j])
-                    let reqX = hwi + hwj + clearanceGap
-                    let reqY = hhi + hhj + clearanceGap
+                let iSpecial = hasPairPhysics[i]
+                let iTempSens = isTempSensPart[i]
+                let iTrack = isThermalTrackPart[i]
+                let iSw = isSwitchingPart[i]
+                let iAn = isAnalogPart[i]
+                let iMag = isMagIndPart[i]
+                let iFlux = isFluxSensPart[i]
 
-                    if dx < reqX && dy < reqY {
-                        let ox = reqX - dx
-                        let oy = reqY - dy
-                        cost += 2600.0 + (ox * oy) * 300.0
-                    }
-
-                    let dist = hypot(dx, dy)
-
-                    // Thermal spreading between hot parts (NOTE: NEVER repel thermal tracker Q10 from hot output!)
-                    let isThermalTrackPair = (pi.isThermalTracker && pj.isHot) || (pj.isThermalTracker && pi.isHot)
-                    if !isThermalTrackPair {
-                        let hotSpread = strategy == .maxThermal ? 22.0 : 16.5
-                        if pi.isHot && pj.isHot && dist < hotSpread {
-                            cost += (hotSpread - dist) * 7.5 * thermalWeight
-                        }
-                        if (pi.isHot && pj.isTempSensitive) || (pj.isHot && pi.isTempSensitive) {
-                            if dist < 16.5 {
-                                cost += (16.5 - dist) * 11.5 * thermalWeight
-                            }
+                for j in (i + 1)..<partCount {
+                    let dx = abs(xi - xs[j])
+                    let dy = abs(yi - ys[j])
+                    let reqX = hwi + curHW[j] + clearanceGap
+                    if dx < reqX {
+                        let reqY = hhi + curHH[j] + clearanceGap
+                        if dy < reqY {
+                            cost += 2600.0 + (reqX - dx) * (reqY - dy) * 300.0
                         }
                     }
 
-                    // EMI Spatial Partitioning (Switching vs Sensitive Analog — hard knee below 13.5 mm!)
-                    let emiSep = strategy == .ultraLowEMI ? 24.0 : 19.0
-                    if (pi.domain == .switchingEMI && pj.domain == .sensitiveAnalog)
-                        || (pj.domain == .switchingEMI && pi.domain == .sensitiveAnalog) {
+                    guard iSpecial && hasPairPhysics[j] && dx < maxSpecialDist && dy < maxSpecialDist else { continue }
+
+                    let jHot = isHotPart[j]
+                    let isThermalTrackPair = (iTrack && jHot) || (isThermalTrackPart[j] && iHot)
+                    let needsHotHot = !isThermalTrackPair && iHot && jHot
+                    let needsHotSens = !isThermalTrackPair && ((iHot && isTempSensPart[j]) || (jHot && iTempSens))
+                    let needsEMI = (iSw && isAnalogPart[j]) || (isSwitchingPart[j] && iAn)
+                    let needsFlux = isSMPS && ((iMag && isFluxSensPart[j]) || (isMagIndPart[j] && iFlux))
+                    guard needsHotHot || needsHotSens || needsEMI || needsFlux else { continue }
+
+                    let dist = (dx * dx + dy * dy).squareRoot()
+                    if needsHotHot && dist < hotSpread {
+                        cost += (hotSpread - dist) * 7.5 * thermalWeight
+                    }
+                    if needsHotSens && dist < 16.5 {
+                        cost += (16.5 - dist) * 11.5 * thermalWeight
+                    }
+                    if needsEMI {
                         if dist < emiSep {
                             cost += (emiSep - dist) * 8.5 * emiWeight
                         }
@@ -833,16 +866,8 @@ enum PCBPhysicsPlacer {
                             cost += (13.5 - dist) * 28.0 * emiWeight
                         }
                     }
-
-                    // SMPS Switching Inductor Magnetic Flux Keepout (repel sensitive/controller parts from switching L, keeping hot loop tight!)
-                    if topo.archetype == .switchingSMPS {
-                        let iIsFlux = pi.isMagneticInductor && !tightBoundSet.contains(j)
-                            && (pj.domain == .sensitiveAnalog || ["pwm-controller", "pulse-source", "timer555", "opamp", "comparator"].contains(pj.comp.kind))
-                        let jIsFlux = pj.isMagneticInductor && !tightBoundSet.contains(i)
-                            && (pi.domain == .sensitiveAnalog || ["pwm-controller", "pulse-source", "timer555", "opamp", "comparator"].contains(pi.comp.kind))
-                        if (iIsFlux || jIsFlux) && dist < 14.0 {
-                            cost += (14.0 - dist) * 5.5 * emiWeight
-                        }
+                    if needsFlux && dist < 14.0 {
+                        cost += (14.0 - dist) * 5.5 * emiWeight
                     }
                 }
             }
@@ -992,9 +1017,12 @@ enum PCBPhysicsPlacer {
                 }
             } else {
                 let oldRot = rots[i], oldX = xs[i], oldY = ys[i]
+                let oldHW = curHW[i], oldHH = curHH[i]
                 let newRot = (oldRot + 90 * (1 + rng.nextInt(3))) % 360
                 let cand = clampPosition(oldX, oldY, idx: i, rot: newRot)
+                let newHS = halfSize(i, rot: newRot)
                 rots[i] = newRot; xs[i] = cand.0; ys[i] = cand.1
+                curHW[i] = newHS.hw; curHH[i] = newHS.hh
                 let newCost = totalCost()
                 let delta = newCost - currentCost
                 if delta <= 0 || rng.nextDouble() < exp(-delta / max(0.05, temp)) {
@@ -1002,6 +1030,7 @@ enum PCBPhysicsPlacer {
                     if newCost < bestCost { bestCost = newCost; bestXS = xs; bestYS = ys; bestRots = rots }
                 } else {
                     rots[i] = oldRot; xs[i] = oldX; ys[i] = oldY
+                    curHW[i] = oldHW; curHH[i] = oldHH
                 }
             }
             temp *= cooling

@@ -178,7 +178,14 @@ final class WorkbenchStore: ObservableObject {
     @Published var splitSecondaryMode: WorkspaceCanvasMode? = nil
     @Published var splitPaneRatio: CGFloat = 0.50
     @Published var breadboardLayout = BreadboardLayout()
-    @Published var pcbLayout = PCBLayout()
+    @Published var pcbLayout = PCBLayout() {
+        didSet {
+            pcbLayoutRevision &+= 1
+            cachedPCBAnalysis = nil
+        }
+    }
+    private(set) var pcbLayoutRevision: UInt64 = 0
+    private var cachedPCBAnalysis: (key: String, value: PCBAnalysisSnapshot)?
     @Published var pcbLayoutStrategy: PCBLayoutStrategy = .balanced
     @Published var canUndoPCB = false
     @Published var canRedoPCB = false
@@ -563,6 +570,34 @@ final class WorkbenchStore: ObservableObject {
     }
 
     // MARK: - Computed Helpers
+
+    // MARK: - Memoized PCB Analysis Cache (eliminates redundant per-frame physics/DRC solves across 2D, 3D, Navigator & Inspector)
+
+    struct PCBAnalysisSnapshot {
+        let componentsByID: [String: ComponentModel]
+        let netInfo: PhysicalNetInfo
+        let ratsnest: [PCBRatsnestLine]
+        let drcViolations: [PCBDrcViolation]
+        let physicsReport: PCBPhysicsReport
+    }
+
+    var pcbAnalysis: PCBAnalysisSnapshot {
+        let snap = snapshot
+        let eRev = snap?.electricalRevision ?? 0
+        let pausedFlag = (snap?.paused ?? true) ? 1 : 0
+        let key = "\(pcbLayoutRevision)|\(pcbLayout.circuitSignature)|\(snap?.revision ?? 0)|\(eRev)|\(snap?.components.count ?? 0)|\(snap?.wires.count ?? 0)|\(snap?.example?.info.id ?? "")|\(pausedFlag)"
+        if let cached = cachedPCBAnalysis, cached.key == key {
+            return cached.value
+        }
+        let compsByID = Dictionary(uniqueKeysWithValues: (snap?.components ?? []).map { ($0.id, $0) })
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        let ratsnest = PCBAutoLayoutEngine.computeRatsnest(layout: pcbLayout, snapshot: snap, precomputedNetInfo: netInfo)
+        let drc = PCBDrcEngine.runDRC(layout: pcbLayout, snapshot: snap, precomputedNetInfo: netInfo, precomputedAirwires: ratsnest)
+        let report = PCBPhysicsAnalyzer.analyze(layout: pcbLayout, snapshot: snap, precomputedNetInfo: netInfo, precomputedDRC: drc)
+        let bundle = PCBAnalysisSnapshot(componentsByID: compsByID, netInfo: netInfo, ratsnest: ratsnest, drcViolations: drc, physicsReport: report)
+        cachedPCBAnalysis = (key, bundle)
+        return bundle
+    }
 
     /// Full example catalog combining all ELab live-simulated examples and large-scale 6-layer industrial PCB references.
     var allExamples: [ExampleInfo] {
@@ -1869,7 +1904,7 @@ final class WorkbenchStore: ObservableObject {
         }
         pcbLayout = PCBAutoLayoutEngine.autoRoute(layout: pcbLayout, snapshot: snapshot)
         savePhysicalLayouts()
-        let remaining = PCBAutoLayoutEngine.computeRatsnest(layout: pcbLayout, snapshot: snapshot).count
+        let remaining = pcbAnalysis.ratsnest.count
         notify("Auto-routed \(pcbLayout.traces.count) traces & \(pcbLayout.vias.count) vias (\(remaining) unrouted)")
     }
 
@@ -1878,8 +1913,9 @@ final class WorkbenchStore: ObservableObject {
         pushPCBUndo()
         pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: snapshot, existing: pcbLayout, strategy: pcbLayoutStrategy)
         savePhysicalLayouts()
-        let report = PCBPhysicsAnalyzer.analyze(layout: pcbLayout, snapshot: snapshot)
-        let remaining = PCBAutoLayoutEngine.computeRatsnest(layout: pcbLayout, snapshot: snapshot).count
+        let analysis = pcbAnalysis
+        let report = analysis.physicsReport
+        let remaining = analysis.ratsnest.count
         notify("\(pcbLayoutStrategy.rawValue): Score \(report.overallScore)/100 (Thermal \(report.thermalScore) · EMI \(report.emiScore) · \(remaining) unrouted)")
     }
 

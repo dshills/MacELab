@@ -27,17 +27,12 @@ struct PCBNavigatorSidebarView: View {
     @State private var partFilter: PartFilter = .all
     @State private var searchText = ""
 
-    private var netInfo: PhysicalNetInfo {
-        PhysicalNetlistHelper.buildNetInfo(from: store.snapshot)
-    }
-
-    private var physicsReport: PCBPhysicsReport {
-        PCBPhysicsAnalyzer.analyze(layout: store.pcbLayout, snapshot: store.snapshot)
-    }
+    private var netInfo: PhysicalNetInfo { store.pcbAnalysis.netInfo }
+    private var physicsReport: PCBPhysicsReport { store.pcbAnalysis.physicsReport }
 
     private var ratsnestByNet: [String: Int] {
         var counts: [String: Int] = [:]
-        for line in PCBAutoLayoutEngine.computeRatsnest(layout: store.pcbLayout, snapshot: store.snapshot) {
+        for line in store.pcbAnalysis.ratsnest {
             counts[line.netID, default: 0] += 1
         }
         return counts
