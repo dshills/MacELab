@@ -230,22 +230,8 @@ struct PCBInspectorView: View {
                             tint: palette.accent
                         )
                     }
-                    HStack {
-                        Text("Thermal Resistance θJA")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(Int(thermal.thetaJA.rounded())) °C/W")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    }
-                    HStack {
-                        Text("Stitched Thermal Vias")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(thermal.thermalViaCount)")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    }
+                    keyValRow("Thermal Resistance θJA", "\(Int(thermal.thetaJA.rounded())) °C/W")
+                    keyValRow("Stitched Thermal Vias", "\(thermal.thermalViaCount)")
                 }
                 .padding(10)
                 .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
@@ -321,22 +307,10 @@ struct PCBInspectorView: View {
                 Text(hlNet)
                     .font(.system(size: 13.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(palette.accent)
-                HStack {
-                    Text("Connected Pins"); Spacer()
-                    Text("\(pins)").font(.system(size: 11, weight: .semibold, design: .monospaced))
-                }.font(.system(size: 11)).foregroundStyle(.secondary)
-                HStack {
-                    Text("Routed Copper Length"); Spacer()
-                    Text(String(format: "%.1f mm", lenMM)).font(.system(size: 11, weight: .semibold, design: .monospaced))
-                }.font(.system(size: 11)).foregroundStyle(.secondary)
-                HStack {
-                    Text("Peak Current"); Spacer()
-                    Text(EngineeringFormat.value(peakA, unit: "A")).font(.system(size: 11, weight: .semibold, design: .monospaced))
-                }.font(.system(size: 11)).foregroundStyle(.secondary)
-                HStack {
-                    Text("IPC-2221 Min Width"); Spacer()
-                    Text(String(format: "%.2f mm", minW)).font(.system(size: 11, weight: .semibold, design: .monospaced))
-                }.font(.system(size: 11)).foregroundStyle(.secondary)
+                keyValRow("Connected Pins", "\(pins)")
+                keyValRow("Routed Copper Length", String(format: "%.1f mm", lenMM))
+                keyValRow("Peak Current", EngineeringFormat.value(peakA, unit: "A"))
+                keyValRow("IPC-2221 Min Width", String(format: "%.2f mm", minW))
             }
             .padding(10)
             .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
@@ -388,26 +362,10 @@ struct PCBInspectorView: View {
         let dfm = report.dfmReport
         VStack(alignment: .leading, spacing: 6) {
             sectionTitle("DFM & PROTOTYPE COST")
-            HStack {
-                Text("Fab Tier"); Spacer()
-                Text(dfm.fabTier).font(.system(size: 11, weight: .semibold))
-            }.font(.system(size: 11)).foregroundStyle(.secondary)
-            HStack {
-                Text("Board Area · Drills"); Spacer()
-                Text(String(format: "%.1f cm² · %d holes", dfm.boardAreaCM2, dfm.totalDrillCount))
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-            }.font(.system(size: 11)).foregroundStyle(.secondary)
-            HStack {
-                Text("Min Annular Ring"); Spacer()
-                Text(String(format: "%.2f mm", dfm.minAnnularRingMM))
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-            }.font(.system(size: 11)).foregroundStyle(.secondary)
-            HStack {
-                Text("Est. 5-Board Prototype"); Spacer()
-                Text(String(format: "$%.0f USD", dfm.estimated5BoardCostUSD))
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(palette.positive)
-            }.font(.system(size: 11)).foregroundStyle(.secondary)
+            keyValRow("Fab Tier", dfm.fabTier, mono: false)
+            keyValRow("Board Area · Drills", String(format: "%.1f cm² · %d holes", dfm.boardAreaCM2, dfm.totalDrillCount))
+            keyValRow("Min Annular Ring", String(format: "%.2f mm", dfm.minAnnularRingMM))
+            keyValRow("Est. 5-Board Prototype", String(format: "$%.0f USD", dfm.estimated5BoardCostUSD), valueColor: palette.positive)
         }
         .padding(10)
         .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
@@ -540,6 +498,16 @@ struct PCBInspectorView: View {
             .font(.system(size: 10, weight: .bold))
             .tracking(0.6)
             .foregroundStyle(.secondary)
+    }
+
+    private func keyValRow(_ label: String, _ value: String, mono: Bool = true, valueColor: Color? = nil) -> some View {
+        HStack {
+            Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.system(size: 10.5, weight: .semibold, design: mono ? .monospaced : .default))
+                .foregroundStyle(valueColor ?? .primary)
+        }
     }
 }
 

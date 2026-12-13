@@ -177,7 +177,14 @@ final class WorkbenchStore: ObservableObject {
     @Published var canvasMode: WorkspaceCanvasMode = .schematic
     @Published var splitSecondaryMode: WorkspaceCanvasMode? = nil
     @Published var splitPaneRatio: CGFloat = 0.50
-    @Published var breadboardLayout = BreadboardLayout()
+    @Published var breadboardLayout = BreadboardLayout() {
+        didSet {
+            breadboardLayoutRevision &+= 1
+            cachedBreadboardIssues = nil
+        }
+    }
+    private var breadboardLayoutRevision: UInt64 = 0
+    private var cachedBreadboardIssues: (key: String, value: [BreadboardIssue])?
     @Published var pcbLayout = PCBLayout() {
         didSet {
             pcbLayoutRevision &+= 1
@@ -597,6 +604,17 @@ final class WorkbenchStore: ObservableObject {
         let bundle = PCBAnalysisSnapshot(componentsByID: compsByID, netInfo: netInfo, ratsnest: ratsnest, drcViolations: drc, physicsReport: report)
         cachedPCBAnalysis = (key, bundle)
         return bundle
+    }
+
+    var breadboardIssues: [BreadboardIssue] {
+        let snap = snapshot
+        let key = "\(breadboardLayoutRevision)|\(breadboardLayout.circuitSignature)|\(snap?.revision ?? 0)|\(snap?.components.count ?? 0)|\(snap?.wires.count ?? 0)"
+        if let cached = cachedBreadboardIssues, cached.key == key {
+            return cached.value
+        }
+        let issues = BreadboardWiringChecker.check(layout: breadboardLayout, snapshot: snap)
+        cachedBreadboardIssues = (key, issues)
+        return issues
     }
 
     /// Full example catalog combining all ELab live-simulated examples and large-scale 6-layer industrial PCB references.

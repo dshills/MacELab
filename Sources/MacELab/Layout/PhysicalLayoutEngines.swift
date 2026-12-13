@@ -624,18 +624,35 @@ enum PCBAutoLayoutEngine {
             let copperMM: Double
         }
 
+        // Precompute shared circuit topology & physics classification ONCE for all portfolio workers!
+        let sharedNetInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        let sharedCls = PCBPhysicsAnalyzer.classify(snapshot: snap, netInfo: sharedNetInfo)
+        let sharedTopo = PCBSignalFlowAnalyzer.analyze(snapshot: snap, netInfo: sharedNetInfo)
+
         func evaluate(_ v: (name: String, strategy: PCBLayoutStrategy, salt: UInt64)) -> CandidateResult {
-            let placed = PCBPhysicsPlacer.autoPlace(from: snap, existing: existing, strategy: v.strategy, seedSalt: v.salt)
-            let routed = PCBAStarRouter.routeAll(layout: placed, snapshot: snap)
-            var stitched = PCBStitchingEngine.addThermalAndGroundVias(layout: routed, snapshot: snap, strategy: v.strategy)
+            let placed = PCBPhysicsPlacer.autoPlace(
+                from: snap, existing: existing, strategy: v.strategy, seedSalt: v.salt,
+                precomputedNetInfo: sharedNetInfo, precomputedClassification: sharedCls, precomputedTopology: sharedTopo
+            )
+            let routed = PCBAStarRouter.routeAll(
+                layout: placed, snapshot: snap,
+                precomputedNetInfo: sharedNetInfo, precomputedClassification: sharedCls, precomputedTopology: sharedTopo
+            )
+            var stitched = PCBStitchingEngine.addThermalAndGroundVias(
+                layout: routed, snapshot: snap, strategy: v.strategy,
+                precomputedNetInfo: sharedNetInfo, precomputedClassification: sharedCls, precomputedTopology: sharedTopo
+            )
             stitched.engineVersion = PCBLayout.currentEngineVersion
             stitched.isUserCustomized = false
-            let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
-            let airwires = computeRatsnest(layout: stitched, snapshot: snap, precomputedNetInfo: netInfo)
-            let drc = PCBDrcEngine.runDRC(layout: stitched, snapshot: snap, precomputedNetInfo: netInfo, precomputedAirwires: airwires)
+            let airwires = computeRatsnest(layout: stitched, snapshot: snap, precomputedNetInfo: sharedNetInfo)
+            let drc = PCBDrcEngine.runDRC(layout: stitched, snapshot: snap, precomputedNetInfo: sharedNetInfo, precomputedAirwires: airwires)
             let hardErr = drc.filter { $0.severity == "error" }.count
             let unrouted = airwires.count
-            let rep = PCBPhysicsAnalyzer.analyze(layout: stitched, snapshot: snap, precomputedNetInfo: netInfo, precomputedDRC: drc)
+            let rep = PCBPhysicsAnalyzer.analyze(
+                layout: stitched, snapshot: snap,
+                precomputedNetInfo: sharedNetInfo, precomputedDRC: drc,
+                precomputedClassification: sharedCls, precomputedTopology: sharedTopo
+            )
             let sigVias = stitched.vias.filter { $0.purpose == .signal }.count
             let cu = stitched.traces.reduce(0.0) { $0 + $1.lengthMM }
             return CandidateResult(
@@ -897,12 +914,7 @@ enum PCBDrcEngine {
         // 2. Parts outside board outline, mounting-hole keepout & per-side overlapping courtyards
         let rules = layout.designRules
         var rects: [(id: String, side: PCBBoardSide, rect: CGRect, center: PCBPointMM)] = []
-        let mountCorners: [PCBPointMM] = layout.mountingHoles ? [
-            PCBPointMM(x: 4.0, y: 4.0),
-            PCBPointMM(x: layout.widthMM - 4.0, y: 4.0),
-            PCBPointMM(x: layout.widthMM - 4.0, y: layout.heightMM - 4.0),
-            PCBPointMM(x: 4.0, y: layout.heightMM - 4.0)
-        ] : []
+        let mountCorners = layout.mountingHoleCenters
 
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
@@ -961,15 +973,7 @@ enum PCBDrcEngine {
             ))
         }
         // Precompute trace AABBs once so 95%+ of non-overlapping trace-vs-trace and pad-vs-trace pairs reject in O(1)
-        let traceAABBs: [(minX: Double, maxX: Double, minY: Double, maxY: Double)] = layout.traces.map { tr in
-            var mnX = Double.greatestFiniteMagnitude, mxX = -Double.greatestFiniteMagnitude
-            var mnY = Double.greatestFiniteMagnitude, mxY = -Double.greatestFiniteMagnitude
-            for p in tr.points {
-                if p.x < mnX { mnX = p.x }; if p.x > mxX { mxX = p.x }
-                if p.y < mnY { mnY = p.y }; if p.y > mxY { mxY = p.y }
-            }
-            return (mnX, mxX, mnY, mxY)
-        }
+        let traceAABBs = layout.traces.map(\.aabb)
         for i in 0..<layout.traces.count {
             let a = layout.traces[i]
             guard a.points.count >= 2 else { continue }
@@ -1083,7 +1087,7 @@ enum PCBDrcEngine {
             let a1 = ptsA[i], a2 = ptsA[i + 1]
             for j in 0..<(ptsB.count - 1) {
                 let b1 = ptsB[j], b2 = ptsB[j + 1]
-                if segmentsIntersect(a1, a2, b1, b2) { return 0 }
+                if PCB45Miter.segmentsIntersect(a1, a2, b1, b2) { return 0 }
                 best = min(best, PCBAutoLayoutEngine.distToSegment(p: a1, a: b1, b: b2))
                 best = min(best, PCBAutoLayoutEngine.distToSegment(p: a2, a: b1, b: b2))
                 best = min(best, PCBAutoLayoutEngine.distToSegment(p: b1, a: a1, b: a2))
@@ -1091,15 +1095,6 @@ enum PCBDrcEngine {
             }
         }
         return best
-    }
-
-    private static func segmentsIntersect(_ p1: PCBPointMM, _ p2: PCBPointMM, _ p3: PCBPointMM, _ p4: PCBPointMM) -> Bool {
-        func ccw(_ a: PCBPointMM, _ b: PCBPointMM, _ c: PCBPointMM) -> Double {
-            (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-        }
-        let d1 = ccw(p3, p4, p1), d2 = ccw(p3, p4, p2)
-        let d3 = ccw(p1, p2, p3), d4 = ccw(p1, p2, p4)
-        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
     }
 }
 

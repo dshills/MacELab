@@ -527,12 +527,14 @@ enum PCBPhysicsAnalyzer {
         layout: PCBLayout,
         snapshot: WorkbenchSnapshot?,
         precomputedNetInfo: PhysicalNetInfo? = nil,
-        precomputedDRC: [PCBDrcViolation]? = nil
+        precomputedDRC: [PCBDrcViolation]? = nil,
+        precomputedClassification: CircuitClassification? = nil,
+        precomputedTopology: PCBTopologyPlan? = nil
     ) -> PCBPhysicsReport {
         guard let snap = snapshot, !layout.placements.isEmpty else { return .empty }
         let netInfo = precomputedNetInfo ?? PhysicalNetlistHelper.buildNetInfo(from: snap)
-        let cls = classify(snapshot: snap, netInfo: netInfo)
-        let topo = PCBSignalFlowAnalyzer.analyze(snapshot: snap, netInfo: netInfo)
+        let cls = precomputedClassification ?? classify(snapshot: snap, netInfo: netInfo)
+        let topo = precomputedTopology ?? PCBSignalFlowAnalyzer.analyze(snapshot: snap, netInfo: netInfo)
         let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
 
         let thermalVias = layout.vias.filter { $0.purpose == .thermal }
@@ -730,22 +732,7 @@ enum PCBPhysicsAnalyzer {
         }
 
         // 4c. 3W Crosstalk Rule & Cross-Layer Broadside Coupling (AABB-accelerated Henry Ott EMC rule)
-        var traceAABBs: [(minX: Double, maxX: Double, minY: Double, maxY: Double)] = []
-        traceAABBs.reserveCapacity(layout.traces.count)
-        for tr in layout.traces {
-            if let first = tr.points.first {
-                var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
-                for pt in tr.points.dropFirst() {
-                    if pt.x < minX { minX = pt.x }
-                    if pt.x > maxX { maxX = pt.x }
-                    if pt.y < minY { minY = pt.y }
-                    if pt.y > maxY { maxY = pt.y }
-                }
-                traceAABBs.append((minX, maxX, minY, maxY))
-            } else {
-                traceAABBs.append((0, 0, 0, 0))
-            }
-        }
+        let traceAABBs = layout.traces.map(\.aabb)
         var crosstalkCount = 0
         for i in 0..<layout.traces.count {
             let a = layout.traces[i]
@@ -1275,7 +1262,11 @@ enum PCBPhysicsAnalyzer {
             let a = drillHoles[i]
             for j in (i + 1)..<drillHoles.count {
                 let b = drillHoles[j]
-                if hypot(a.pt.x - b.pt.x, a.pt.y - b.pt.y) - (a.r + b.r) < 0.22 {
+                let lim = a.r + b.r + 0.22
+                let dx = a.pt.x - b.pt.x
+                if abs(dx) >= lim { continue }
+                let dy = a.pt.y - b.pt.y
+                if abs(dy) < lim && dx * dx + dy * dy < lim * lim {
                     drillViolations += 1
                 }
             }

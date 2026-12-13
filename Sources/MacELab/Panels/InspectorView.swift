@@ -508,85 +508,38 @@ private struct InspectTabContent: View {
             .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
 
         case "potentiometer":
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    sectionHeader("Wiper Position")
-                    Spacer()
-                    Text("\(Int((wiperValue * 100).rounded()))%")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.accent)
-                }
-                Slider(value: $wiperValue, in: 0...1) { editing in
-                    if !editing {
-                        Task {
-                            await store.runCommand("potentiometer.wiper.set", params: [
-                                "id": .string(comp.id),
-                                "position": .number(wiperValue)
-                            ])
-                        }
-                    }
-                }
-            }
-            .padding(10)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-
+            liveSliderCard("Wiper Position", display: "\(Int((wiperValue * 100).rounded()))%", value: $wiperValue, range: 0...1, compID: comp.id, command: "potentiometer.wiper.set", paramKey: "position")
         case "ldr":
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    sectionHeader("Illuminance")
-                    Spacer()
-                    Text("\(Int(lightLux)) lux")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.accent)
-                }
-                Slider(value: $lightLux, in: 0...10000) { editing in
-                    if !editing {
-                        Task { await store.runCommand("sensor.light.set", params: ["id": .string(comp.id), "illuminance_lux": .number(lightLux)]) }
-                    }
-                }
-            }
-            .padding(10)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-
+            liveSliderCard("Illuminance", display: "\(Int(lightLux)) lux", value: $lightLux, range: 0...10000, compID: comp.id, command: "sensor.light.set", paramKey: "illuminance_lux")
         case "photodiode":
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    sectionHeader("Incident Optical Power")
-                    Spacer()
-                    Text("\(Int(photodiodeUW)) µW")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.accent)
-                }
-                Slider(value: $photodiodeUW, in: 0...500) { editing in
-                    if !editing {
-                        Task { await store.runCommand("photodiode.light.set", params: ["id": .string(comp.id), "incident_light_uw": .number(photodiodeUW)]) }
-                    }
-                }
-            }
-            .padding(10)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-
+            liveSliderCard("Incident Optical Power", display: "\(Int(photodiodeUW)) µW", value: $photodiodeUW, range: 0...500, compID: comp.id, command: "photodiode.light.set", paramKey: "incident_light_uw")
         case "thermistor":
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    sectionHeader("Temperature")
-                    Spacer()
-                    Text("\(Int(tempC)) °C")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.accent)
-                }
-                Slider(value: $tempC, in: -20...120) { editing in
-                    if !editing {
-                        Task { await store.runCommand("sensor.temperature.set", params: ["id": .string(comp.id), "temperature_c": .number(tempC)]) }
-                    }
-                }
-            }
-            .padding(10)
-            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
-
+            liveSliderCard("Temperature", display: "\(Int(tempC)) °C", value: $tempC, range: -20...120, compID: comp.id, command: "sensor.temperature.set", paramKey: "temperature_c")
         default:
             EmptyView()
         }
+    }
+
+    private func liveSliderCard(
+        _ title: String, display: String, value: Binding<Double>, range: ClosedRange<Double>,
+        compID: String, command: String, paramKey: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                sectionHeader(title)
+                Spacer()
+                Text(display)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.accent)
+            }
+            Slider(value: value, in: range) { editing in
+                if !editing {
+                    Task { await store.runCommand(command, params: ["id": .string(compID), paramKey: .number(value.wrappedValue)]) }
+                }
+            }
+        }
+        .padding(10)
+        .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
     }
 
     private func applyStartupCondition(_ comp: ComponentModel) {

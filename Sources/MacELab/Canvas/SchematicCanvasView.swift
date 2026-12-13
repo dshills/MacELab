@@ -92,24 +92,35 @@ struct SchematicCanvasView: View {
                 ZStack {
                     palette.canvasBackground
 
-                    // Main Retina vector Canvas (60Hz TimelineView active only when live current motion is enabled)
-                    TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !shouldAnimateCurrent)) { timeline in
-                        let animTime = timeline.date.timeIntervalSinceReferenceDate
-                        Canvas { context, size in
-                            drawGrid(in: &context, size: size)
-                            drawAlignmentGuides(in: &context, size: size)
-                            drawWires(in: &context, size: size)
-                            drawCurrentMarkers(in: &context, size: size, animationTime: shouldAnimateCurrent ? animTime : nil)
-                            drawSheetPorts(in: &context, size: size)
-                            drawParts(in: &context, size: size)
-                            drawPinnedReadings(in: &context, size: size)
-                            drawWirePreview(in: &context, size: size)
-                            drawPlacementGhost(in: &context, size: size)
-                            drawDropGhost(in: &context, size: size)
-                            drawMarquee(in: &context)
+                    // Static Retina vector Canvas (redraws ONLY when circuit/viewport/hover changes, NOT at 60Hz!)
+                    Canvas { context, size in
+                        drawGrid(in: &context, size: size)
+                        drawAlignmentGuides(in: &context, size: size)
+                        drawWires(in: &context, size: size)
+                        if !shouldAnimateCurrent {
+                            drawCurrentMarkers(in: &context, size: size, animationTime: nil)
                         }
+                        drawSheetPorts(in: &context, size: size)
+                        drawParts(in: &context, size: size)
+                        drawPinnedReadings(in: &context, size: size)
+                        drawWirePreview(in: &context, size: size)
+                        drawPlacementGhost(in: &context, size: size)
+                        drawDropGhost(in: &context, size: size)
+                        drawMarquee(in: &context)
                     }
                     .drawingGroup(opaque: false)
+                    .overlay {
+                        if shouldAnimateCurrent {
+                            // Lightweight 60Hz overlay draws ONLY batched current chevrons (2 draw calls/frame!)
+                            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                                let animTime = timeline.date.timeIntervalSinceReferenceDate
+                                Canvas { context, size in
+                                    drawCurrentMarkers(in: &context, size: size, animationTime: animTime)
+                                }
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
                         switch phase {
@@ -1746,6 +1757,27 @@ struct SchematicCanvasView: View {
     private func drawCurrentMarkers(in context: inout GraphicsContext, size: CGSize, animationTime: TimeInterval?) {
         guard let prefs = store.snapshot?.display?.preferences, prefs.currentCues else { return }
 
+        let sz = 5.6 * min(max(zoom, 0.75), 1.35)
+        let haloR = sz * 1.45
+        var baseArrow = Path()
+        baseArrow.move(to: CGPoint(x: sz, y: 0))
+        baseArrow.addLine(to: CGPoint(x: -sz * 0.75, y: -sz * 0.65))
+        baseArrow.addLine(to: CGPoint(x: -sz * 0.35, y: 0))
+        baseArrow.addLine(to: CGPoint(x: -sz * 0.75, y: sz * 0.65))
+        baseArrow.closeSubpath()
+
+        var haloPath = Path()
+        var arrowPath = Path()
+
+        @inline(__always)
+        func appendChevron(worldPt: CGPoint, angle: Double, glow: Bool) {
+            let center = worldToScreen(worldPt, size: size)
+            if glow {
+                haloPath.addEllipse(in: CGRect(x: center.x - haloR, y: center.y - haloR, width: haloR * 2, height: haloR * 2))
+            }
+            arrowPath.addPath(baseArrow, transform: CGAffineTransform(translationX: center.x, y: center.y).rotated(by: angle))
+        }
+
         // Smooth 60Hz interpolated current chevrons along each conducting wire when running & motion enabled
         if let animTime = animationTime,
            let wires = store.scene?.wires,
@@ -1758,8 +1790,8 @@ struct SchematicCanvasView: View {
                 let signedI = rawCurrent * electronFlip
                 let absI = abs(signedI)
 
-                // Compute cumulative polyline segment lengths in world units
                 var segLengths: [Double] = []
+                segLengths.reserveCapacity(wire.points.count - 1)
                 var totalLen = 0.0
                 for i in 0..<(wire.points.count - 1) {
                     let a = wire.points[i], b = wire.points[i + 1]
@@ -1769,7 +1801,6 @@ struct SchematicCanvasView: View {
                 }
                 guard totalLen > 12 else { continue }
 
-                // Logarithmic speed curve so µA drifts softly, mA glides crisply, A zips briskly
                 let speedWorldPerSec = min(170.0, max(18.0, log10(1.0 + absI / 1e-4) * 58.0))
                 let spacingWorld = 64.0
                 let rawOffset = (animTime * speedWorldPerSec).truncatingRemainder(dividingBy: spacingWorld)
@@ -1779,28 +1810,24 @@ struct SchematicCanvasView: View {
                 while dist < totalLen {
                     if let sample = samplePolyline(points: wire.points, segLengths: segLengths, atDistance: dist) {
                         let angle = signedI >= 0 ? sample.angle : (sample.angle + .pi)
-                        drawChevron(in: &context, worldPt: sample.point, angle: angle, size: size, glow: true)
+                        appendChevron(worldPt: sample.point, angle: angle, glow: true)
                     }
                     dist += spacingWorld
                 }
             }
-            return
+        } else if let markers = store.scene?.markers, !markers.isEmpty {
+            // Static directional chevrons (paused, reduced motion, or currentMotion == false)
+            for marker in markers {
+                let angle: Double
+                if let a = marker.angle { angle = a }
+                else if let dx = marker.dx, let dy = marker.dy { angle = atan2(dy, dx) }
+                else { angle = 0 }
+                appendChevron(worldPt: CGPoint(x: marker.point.x, y: marker.point.y), angle: angle, glow: false)
+            }
         }
 
-        // Static directional chevrons (paused, reduced motion, or currentMotion == false)
-        guard let markers = store.scene?.markers, !markers.isEmpty else { return }
-        for marker in markers {
-            let angle: Double
-            if let a = marker.angle {
-                angle = a
-            } else if let dx = marker.dx, let dy = marker.dy {
-                angle = atan2(dy, dx)
-            } else {
-                angle = 0
-            }
-            let pt = marker.point
-            drawChevron(in: &context, worldPt: CGPoint(x: pt.x, y: pt.y), angle: angle, size: size, glow: false)
-        }
+        if !haloPath.isEmpty { context.fill(haloPath, with: .color(palette.currentCue.opacity(0.22))) }
+        if !arrowPath.isEmpty { context.fill(arrowPath, with: .color(palette.currentCue)) }
     }
 
     private func samplePolyline(points: [ELabPoint], segLengths: [Double], atDistance d: Double) -> (point: CGPoint, angle: Double)? {
@@ -1816,27 +1843,6 @@ struct SchematicCanvasView: View {
             remaining -= l
         }
         return nil
-    }
-
-    private func drawChevron(in context: inout GraphicsContext, worldPt: CGPoint, angle: Double, size: CGSize, glow: Bool) {
-        let center = worldToScreen(worldPt, size: size)
-        let sz = 5.6 * min(max(zoom, 0.75), 1.35)
-        var arrow = Path()
-        arrow.move(to: CGPoint(x: sz, y: 0))
-        arrow.addLine(to: CGPoint(x: -sz * 0.75, y: -sz * 0.65))
-        arrow.addLine(to: CGPoint(x: -sz * 0.35, y: 0))
-        arrow.addLine(to: CGPoint(x: -sz * 0.75, y: sz * 0.65))
-        arrow.closeSubpath()
-
-        let t = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: angle)
-        if glow {
-            let haloR = sz * 1.45
-            context.fill(
-                Path(ellipseIn: CGRect(x: center.x - haloR, y: center.y - haloR, width: haloR * 2, height: haloR * 2)),
-                with: .color(palette.currentCue.opacity(0.22))
-            )
-        }
-        context.fill(arrow.applying(t), with: .color(palette.currentCue))
     }
 
     private func drawSheetPorts(in context: inout GraphicsContext, size: CGSize) {

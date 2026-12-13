@@ -24,9 +24,7 @@ struct BreadboardCanvasView: View {
 
     private let jumperSwatches = ["#EF4444", "#1E293B", "#38BDF8", "#F59E0B", "#22C55E", "#A855F7", "#EC4899"]
 
-    private var issues: [BreadboardIssue] {
-        BreadboardWiringChecker.check(layout: store.breadboardLayout, snapshot: store.snapshot)
-    }
+    private var issues: [BreadboardIssue] { store.breadboardIssues }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -582,8 +580,8 @@ struct BreadboardCanvasView: View {
 
         func addHole(_ pt: CGPoint) {
             let r = CGRect(x: pt.x - holeSize * 0.5, y: pt.y - holeSize * 0.5, width: holeSize, height: holeSize)
-            darkHoles.addRoundedRect(in: r, cornerSize: CGSize(width: 1.2, height: 1.2))
-            rimHoles.addRoundedRect(in: r.insetBy(dx: -0.7, dy: -0.7), cornerSize: CGSize(width: 1.6, height: 1.6))
+            darkHoles.addRect(r)
+            rimHoles.addRect(r.insetBy(dx: -0.7, dy: -0.7))
         }
 
         for col in 1...geom.columns {

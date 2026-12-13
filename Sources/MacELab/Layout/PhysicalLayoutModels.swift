@@ -156,126 +156,43 @@ enum PhysicalFootprintLibrary {
 
     static func footprint(kind: String, terminals: [String], style: FootprintStyle = .tht) -> FootprintSpec {
         let terms = terminals.isEmpty ? ["1", "2"] : terminals
+        let t0 = terms[safe: 0] ?? "1", t1 = terms[safe: 1] ?? "2"
+        let anode = terms.first(where: { $0 == "anode" }) ?? terms[safe: 0] ?? "anode"
+        let cathode = terms.first(where: { $0 == "cathode" }) ?? terms[safe: 1] ?? "cathode"
 
         switch kind {
         case "resistor", "thermistor", "ldr":
-            if style == .smd {
-                return FootprintSpec(
-                    id: "R_0805", name: "0805 SMD", style: .smd,
-                    bodyWidthMM: 3.1, bodyHeightMM: 1.6, artwork: .axialResistor,
-                    straddlesTrench: false, breadboardSpanCols: 3,
-                    pads: [
-                        FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true),
-                        FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true)
-                    ]
-                )
-            }
-            return FootprintSpec(
-                id: "R_Axial_10.16mm", name: "Axial 1/4W (10.16 mm)", style: .tht,
-                bodyWidthMM: 10.16, bodyHeightMM: 3.0, artwork: .axialResistor,
-                straddlesTrench: false, breadboardSpanCols: 4,
-                pads: [
-                    FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -5.08, yMM: 0, drillMM: 0.8, padWidthMM: 1.7, padHeightMM: 1.7, isSquare: true, isSMD: false),
-                    FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 5.08, yMM: 0, drillMM: 0.8, padWidthMM: 1.7, padHeightMM: 1.7, isSquare: false, isSMD: false)
-                ]
-            )
+            return style == .smd
+                ? twoPin("R_0805", "0805 SMD", .smd, 3.1, 1.6, .axialResistor, 3, t0, t1, halfX: 0.95, padW: 1.0, padH: 1.3)
+                : twoPin("R_Axial_10.16mm", "Axial 1/4W (10.16 mm)", .tht, 10.16, 3.0, .axialResistor, 4, t0, t1, halfX: 5.08, drill: 0.8, padW: 1.7, sq1: true)
 
         case "capacitor":
-            if style == .smd {
-                return FootprintSpec(
-                    id: "C_0805", name: "0805 SMD", style: .smd,
-                    bodyWidthMM: 3.1, bodyHeightMM: 1.6, artwork: .ceramicCapacitor,
-                    straddlesTrench: false, breadboardSpanCols: 2,
-                    pads: [
-                        FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true),
-                        FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true)
-                    ]
-                )
-            }
-            return FootprintSpec(
-                id: "C_Radial_5mm", name: "Radial 5 mm (2.54 mm pitch)", style: .tht,
-                bodyWidthMM: 5.6, bodyHeightMM: 5.6, artwork: .radialCapacitor,
-                straddlesTrench: false, breadboardSpanCols: 2,
-                pads: [
-                    FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -1.27, yMM: 0, drillMM: 0.8, padWidthMM: 1.7, padHeightMM: 1.7, isSquare: true, isSMD: false),
-                    FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 1.27, yMM: 0, drillMM: 0.8, padWidthMM: 1.7, padHeightMM: 1.7, isSquare: false, isSMD: false)
-                ]
-            )
+            return style == .smd
+                ? twoPin("C_0805", "0805 SMD", .smd, 3.1, 1.6, .ceramicCapacitor, 2, t0, t1, halfX: 0.95, padW: 1.0, padH: 1.3)
+                : twoPin("C_Radial_5mm", "Radial 5 mm (2.54 mm pitch)", .tht, 5.6, 5.6, .radialCapacitor, 2, t0, t1, halfX: 1.27, drill: 0.8, padW: 1.7, sq1: true)
 
         case "inductor":
-            if style == .smd {
-                return FootprintSpec(
-                    id: "L_SMD_6x6", name: "SMD Shielded Inductor (6×6 mm)", style: .smd,
-                    bodyWidthMM: 6.5, bodyHeightMM: 6.2, artwork: .inductor,
-                    straddlesTrench: false, breadboardSpanCols: 3,
-                    pads: [
-                        FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -2.4, yMM: 0, drillMM: 0, padWidthMM: 1.5, padHeightMM: 2.6, isSquare: false, isSMD: true),
-                        FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 2.4, yMM: 0, drillMM: 0, padWidthMM: 1.5, padHeightMM: 2.6, isSquare: false, isSMD: true)
-                    ]
-                )
-            }
-            return FootprintSpec(
-                id: "L_Axial_7.62mm", name: "Axial Inductor (7.62 mm)", style: .tht,
-                bodyWidthMM: 8.4, bodyHeightMM: 3.8, artwork: .inductor,
-                straddlesTrench: false, breadboardSpanCols: 3,
-                pads: [
-                    FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -3.81, yMM: 0, drillMM: 0.9, padWidthMM: 1.8, padHeightMM: 1.8, isSquare: true, isSMD: false),
-                    FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 3.81, yMM: 0, drillMM: 0.9, padWidthMM: 1.8, padHeightMM: 1.8, isSquare: false, isSMD: false)
-                ]
-            )
+            return style == .smd
+                ? twoPin("L_SMD_6x6", "SMD Shielded Inductor (6×6 mm)", .smd, 6.5, 6.2, .inductor, 3, t0, t1, halfX: 2.4, padW: 1.5, padH: 2.6)
+                : twoPin("L_Axial_7.62mm", "Axial Inductor (7.62 mm)", .tht, 8.4, 3.8, .inductor, 3, t0, t1, halfX: 3.81, drill: 0.9, padW: 1.8, sq1: true)
 
         case "led":
-            if style == .smd {
-                return FootprintSpec(
-                    id: "LED_0805", name: "0805 SMD LED", style: .smd,
-                    bodyWidthMM: 3.1, bodyHeightMM: 1.6, artwork: .led,
-                    straddlesTrench: false, breadboardSpanCols: 1,
-                    pads: [
-                        FootprintPad(terminalName: terms.first(where: { $0 == "anode" }) ?? terms[safe: 0] ?? "anode", pinNumber: 1, xMM: -0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true),
-                        FootprintPad(terminalName: terms.first(where: { $0 == "cathode" }) ?? terms[safe: 1] ?? "cathode", pinNumber: 2, xMM: 0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true)
-                    ]
-                )
-            }
-            return FootprintSpec(
-                id: "LED_5mm", name: "5 mm LED (2.54 mm pitch)", style: .tht,
-                bodyWidthMM: 5.8, bodyHeightMM: 5.8, artwork: .led,
-                straddlesTrench: false, breadboardSpanCols: 1,
-                pads: [
-                    FootprintPad(terminalName: terms.first(where: { $0 == "anode" }) ?? terms[safe: 0] ?? "anode", pinNumber: 1, xMM: -1.27, yMM: 0, drillMM: 0.9, padWidthMM: 1.8, padHeightMM: 1.8, isSquare: true, isSMD: false),
-                    FootprintPad(terminalName: terms.first(where: { $0 == "cathode" }) ?? terms[safe: 1] ?? "cathode", pinNumber: 2, xMM: 1.27, yMM: 0, drillMM: 0.9, padWidthMM: 1.8, padHeightMM: 1.8, isSquare: false, isSMD: false)
-                ]
-            )
+            return style == .smd
+                ? twoPin("LED_0805", "0805 SMD LED", .smd, 3.1, 1.6, .led, 1, anode, cathode, halfX: 0.95, padW: 1.0, padH: 1.3)
+                : twoPin("LED_5mm", "5 mm LED (2.54 mm pitch)", .tht, 5.8, 5.8, .led, 1, anode, cathode, halfX: 1.27, drill: 0.9, padW: 1.8, sq1: true)
 
         case "diode", "schottky", "zener", "photodiode":
-            if style == .smd {
-                return FootprintSpec(
-                    id: "D_SMA_DO214AC", name: "SMA SMD Diode (DO-214AC)", style: .smd,
-                    bodyWidthMM: 5.7, bodyHeightMM: 2.8, artwork: .diode,
-                    straddlesTrench: false, breadboardSpanCols: 2,
-                    pads: [
-                        FootprintPad(terminalName: terms.first(where: { $0 == "anode" }) ?? terms[safe: 0] ?? "anode", pinNumber: 1, xMM: -2.0, yMM: 0, drillMM: 0, padWidthMM: 1.5, padHeightMM: 1.8, isSquare: false, isSMD: true),
-                        FootprintPad(terminalName: terms.first(where: { $0 == "cathode" }) ?? terms[safe: 1] ?? "cathode", pinNumber: 2, xMM: 2.0, yMM: 0, drillMM: 0, padWidthMM: 1.5, padHeightMM: 1.8, isSquare: true, isSMD: true)
-                    ]
-                )
-            }
-            return FootprintSpec(
-                id: "D_DO41_7.62mm", name: "DO-41 Axial Diode", style: .tht,
-                bodyWidthMM: 8.4, bodyHeightMM: 3.2, artwork: .diode,
-                straddlesTrench: false, breadboardSpanCols: 3,
-                pads: [
-                    FootprintPad(terminalName: terms.first(where: { $0 == "anode" }) ?? terms[safe: 0] ?? "anode", pinNumber: 1, xMM: -3.81, yMM: 0, drillMM: 0.85, padWidthMM: 1.75, padHeightMM: 1.75, isSquare: false, isSMD: false),
-                    FootprintPad(terminalName: terms.first(where: { $0 == "cathode" }) ?? terms[safe: 1] ?? "cathode", pinNumber: 2, xMM: 3.81, yMM: 0, drillMM: 0.85, padWidthMM: 1.75, padHeightMM: 1.75, isSquare: true, isSMD: false)
-                ]
-            )
+            return style == .smd
+                ? twoPin("D_SMA_DO214AC", "SMA SMD Diode (DO-214AC)", .smd, 5.7, 2.8, .diode, 2, anode, cathode, halfX: 2.0, padW: 1.5, padH: 1.8, sq2: true)
+                : twoPin("D_DO41_7.62mm", "DO-41 Axial Diode", .tht, 8.4, 3.2, .diode, 3, anode, cathode, halfX: 3.81, drill: 0.85, padW: 1.75, sq2: true)
 
         case "npn", "pnp", "nmos", "pmos", "njfet", "pjfet", "scr", "triac", "linear-regulator", "ldo-regulator":
-            let isPower = kind == "nmos" || kind == "pmos" || kind == "linear-regulator" || kind == "ldo-regulator" || kind == "triac"
+            let isPower = ["nmos", "pmos", "linear-regulator", "ldo-regulator", "triac"].contains(kind)
             if style == .smd {
                 if isPower {
                     return FootprintSpec(
                         id: "TO-252_DPAK", name: "DPAK SMD (TO-252)", style: .smd,
-                        bodyWidthMM: 6.8, bodyHeightMM: 8.0, artwork: .to220Power,
-                        straddlesTrench: false, breadboardSpanCols: 3,
+                        bodyWidthMM: 6.8, bodyHeightMM: 8.0, artwork: .to220Power, straddlesTrench: false, breadboardSpanCols: 3,
                         pads: [
                             FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -2.28, yMM: 2.8, drillMM: 0, padWidthMM: 1.3, padHeightMM: 2.1, isSquare: false, isSMD: true),
                             FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 0, yMM: -1.7, drillMM: 0, padWidthMM: 5.4, padHeightMM: 3.4, isSquare: false, isSMD: true),
@@ -285,8 +202,7 @@ enum PhysicalFootprintLibrary {
                 }
                 return FootprintSpec(
                     id: "SOT-23", name: "SOT-23 SMD", style: .smd,
-                    bodyWidthMM: 3.1, bodyHeightMM: 3.3, artwork: .to92Transistor,
-                    straddlesTrench: false, breadboardSpanCols: 2,
+                    bodyWidthMM: 3.1, bodyHeightMM: 3.3, artwork: .to92Transistor, straddlesTrench: false, breadboardSpanCols: 2,
                     pads: [
                         FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -0.95, yMM: 1.1, drillMM: 0, padWidthMM: 0.8, padHeightMM: 0.9, isSquare: false, isSMD: true),
                         FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 0.95, yMM: 1.1, drillMM: 0, padWidthMM: 0.8, padHeightMM: 0.9, isSquare: false, isSMD: true),
@@ -295,180 +211,97 @@ enum PhysicalFootprintLibrary {
                 )
             }
             return FootprintSpec(
-                id: isPower ? "TO-220_Vertical" : "TO-92_Inline",
-                name: isPower ? "TO-220 Power" : "TO-92 (2.54 mm)",
-                style: .tht,
-                bodyWidthMM: isPower ? 10.2 : 5.6,
-                bodyHeightMM: isPower ? 4.6 : 4.2,
-                artwork: isPower ? .to220Power : .to92Transistor,
-                straddlesTrench: false, breadboardSpanCols: 2,
+                id: isPower ? "TO-220_Vertical" : "TO-92_Inline", name: isPower ? "TO-220 Power" : "TO-92 (2.54 mm)",
+                style: .tht, bodyWidthMM: isPower ? 10.2 : 5.6, bodyHeightMM: isPower ? 4.6 : 4.2,
+                artwork: isPower ? .to220Power : .to92Transistor, straddlesTrench: false, breadboardSpanCols: 2,
                 pads: (0..<min(3, terms.count)).map { idx in
-                    FootprintPad(
-                        terminalName: terms[idx],
-                        pinNumber: idx + 1,
-                        xMM: Double(idx - 1) * pitchMM,
-                        yMM: 0,
-                        drillMM: isPower ? 1.0 : 0.8,
-                        padWidthMM: isPower ? 2.0 : 1.7,
-                        padHeightMM: isPower ? 2.0 : 1.7,
-                        isSquare: idx == 0,
-                        isSMD: false
-                    )
+                    FootprintPad(terminalName: terms[idx], pinNumber: idx + 1, xMM: Double(idx - 1) * pitchMM, yMM: 0,
+                                 drillMM: isPower ? 1.0 : 0.8, padWidthMM: isPower ? 2.0 : 1.7, padHeightMM: isPower ? 2.0 : 1.7, isSquare: idx == 0, isSMD: false)
                 }
             )
 
         case "potentiometer":
             return FootprintSpec(
                 id: "Pot_Trimmer_3Pin", name: "Trimmer Potentiometer", style: .tht,
-                bodyWidthMM: 9.5, bodyHeightMM: 9.5, artwork: .potentiometer,
-                straddlesTrench: false, breadboardSpanCols: 2,
+                bodyWidthMM: 9.5, bodyHeightMM: 9.5, artwork: .potentiometer, straddlesTrench: false, breadboardSpanCols: 2,
                 pads: (0..<min(3, terms.count)).map { idx in
-                    FootprintPad(
-                        terminalName: terms[idx],
-                        pinNumber: idx + 1,
-                        xMM: Double(idx - 1) * pitchMM,
-                        yMM: idx == 1 ? -2.54 : 0,
-                        drillMM: 0.9,
-                        padWidthMM: 1.8,
-                        padHeightMM: 1.8,
-                        isSquare: idx == 0,
-                        isSMD: false
-                    )
+                    FootprintPad(terminalName: terms[idx], pinNumber: idx + 1, xMM: Double(idx - 1) * pitchMM, yMM: idx == 1 ? -2.54 : 0,
+                                 drillMM: 0.9, padWidthMM: 1.8, padHeightMM: 1.8, isSquare: idx == 0, isSMD: false)
                 }
             )
 
         case "pushbutton", "bouncing-pushbutton":
-            return FootprintSpec(
-                id: "SW_Tactile_6mm", name: "6 mm Tactile Button", style: .tht,
-                bodyWidthMM: 6.5, bodyHeightMM: 6.5, artwork: .tactileButton,
-                straddlesTrench: true, breadboardSpanCols: 2,
-                pads: [
-                    FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -2.54, yMM: -2.54, drillMM: 1.0, padWidthMM: 1.9, padHeightMM: 1.9, isSquare: true, isSMD: false),
-                    FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 2.54, yMM: 2.54, drillMM: 1.0, padWidthMM: 1.9, padHeightMM: 1.9, isSquare: false, isSMD: false)
-                ]
-            )
+            return twoPin("SW_Tactile_6mm", "6 mm Tactile Button", .tht, 6.5, 6.5, .tactileButton, 2, t0, t1, halfX: 2.54, halfY: 2.54, drill: 1.0, padW: 1.9, sq1: true, straddles: true)
 
         case "switch":
-            return FootprintSpec(
-                id: "SW_Slide_SPST", name: "Slide Switch", style: .tht,
-                bodyWidthMM: 8.6, bodyHeightMM: 4.4, artwork: .slideSwitch,
-                straddlesTrench: false, breadboardSpanCols: 2,
-                pads: [
-                    FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -2.54, yMM: 0, drillMM: 0.9, padWidthMM: 1.8, padHeightMM: 1.8, isSquare: true, isSMD: false),
-                    FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 2.54, yMM: 0, drillMM: 0.9, padWidthMM: 1.8, padHeightMM: 1.8, isSquare: false, isSMD: false)
-                ]
-            )
+            return twoPin("SW_Slide_SPST", "Slide Switch", .tht, 8.6, 4.4, .slideSwitch, 2, t0, t1, halfX: 2.54, drill: 0.9, padW: 1.8, sq1: true)
 
         case "dc-source", "sine-source", "pulse-source", "finite-pulse-source", "battery", "electronic-load":
-            return FootprintSpec(
-                id: kind == "battery" ? "Battery_2Pin" : "Header_1x02_2.54mm",
-                name: kind == "battery" ? "Battery Terminal (2-Pin)" : "2-Pin Power/Signal Header",
-                style: .tht,
-                bodyWidthMM: 6.4, bodyHeightMM: 4.2,
-                artwork: kind == "battery" ? .batteryHolder : .header2Pin,
-                straddlesTrench: false, breadboardSpanCols: 1,
-                pads: [
-                    FootprintPad(terminalName: terms[safe: 0] ?? "positive", pinNumber: 1, xMM: -1.27, yMM: 0, drillMM: 1.0, padWidthMM: 2.0, padHeightMM: 2.0, isSquare: true, isSMD: false),
-                    FootprintPad(terminalName: terms[safe: 1] ?? "negative", pinNumber: 2, xMM: 1.27, yMM: 0, drillMM: 1.0, padWidthMM: 2.0, padHeightMM: 2.0, isSquare: false, isSMD: false)
-                ]
+            return twoPin(
+                kind == "battery" ? "Battery_2Pin" : "Header_1x02_2.54mm",
+                kind == "battery" ? "Battery Terminal (2-Pin)" : "2-Pin Power/Signal Header",
+                .tht, 6.4, 4.2, kind == "battery" ? .batteryHolder : .header2Pin, 1,
+                terms[safe: 0] ?? "positive", terms[safe: 1] ?? "negative",
+                halfX: 1.27, drill: 1.0, padW: 2.0, sq1: true
             )
 
         case "speaker", "piezo", "active-buzzer":
-            return FootprintSpec(
-                id: "Buzzer_12mm", name: "12 mm Piezo / Speaker", style: .tht,
-                bodyWidthMM: 12.0, bodyHeightMM: 12.0, artwork: .piezoSpeaker,
-                straddlesTrench: false, breadboardSpanCols: 3,
-                pads: [
-                    FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -3.81, yMM: 0, drillMM: 0.9, padWidthMM: 1.9, padHeightMM: 1.9, isSquare: true, isSMD: false),
-                    FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 3.81, yMM: 0, drillMM: 0.9, padWidthMM: 1.9, padHeightMM: 1.9, isSquare: false, isSMD: false)
-                ]
-            )
+            return twoPin("Buzzer_12mm", "12 mm Piezo / Speaker", .tht, 12.0, 12.0, .piezoSpeaker, 3, t0, t1, halfX: 3.81, drill: 0.9, padW: 1.9, sq1: true)
 
         case "dc-motor":
-            return FootprintSpec(
-                id: "Motor_2Pin_Terminal", name: "DC Motor Terminal Block", style: .tht,
-                bodyWidthMM: 12.0, bodyHeightMM: 8.5, artwork: .dcMotor,
-                straddlesTrench: false, breadboardSpanCols: 2,
-                pads: [
-                    FootprintPad(terminalName: terms[safe: 0] ?? "positive", pinNumber: 1, xMM: -2.54, yMM: 0, drillMM: 1.1, padWidthMM: 2.2, padHeightMM: 2.2, isSquare: true, isSMD: false),
-                    FootprintPad(terminalName: terms[safe: 1] ?? "negative", pinNumber: 2, xMM: 2.54, yMM: 0, drillMM: 1.1, padWidthMM: 2.2, padHeightMM: 2.2, isSquare: false, isSMD: false)
-                ]
-            )
+            return twoPin("Motor_2Pin_Terminal", "DC Motor Terminal Block", .tht, 12.0, 8.5, .dcMotor, 2,
+                          terms[safe: 0] ?? "positive", terms[safe: 1] ?? "negative", halfX: 2.54, drill: 1.1, padW: 2.2, sq1: true)
 
         case "seven-segment":
-            return dipFootprint(id: "Display_7Seg_DIP10", name: "7-Segment LED (DIP)", terminals: terms, artwork: .sevenSegment, style: .tht)
+            return dualRowFootprint(id: "Display_7Seg_DIP10", name: "7-Segment LED (DIP)", terminals: terms, artwork: .sevenSegment, smd: false)
 
         default:
-            // All ICs (opamp, comparator, timer555, logic gates, counters, shift registers, H-bridge, PWM, relay, transformer, optocoupler)
             let pinCount = max(4, terms.count)
             let dipPins = pinCount % 2 == 0 ? pinCount : pinCount + 1
             if style == .smd && dipPins <= 28 {
-                return soicFootprint(id: "SOIC-\(dipPins)", name: "SOIC-\(dipPins) SMD", terminals: terms)
+                return dualRowFootprint(id: "SOIC-\(dipPins)", name: "SOIC-\(dipPins) SMD", terminals: terms, artwork: .dipIC, smd: true)
             }
-            return dipFootprint(id: "DIP-\(dipPins)", name: "DIP-\(dipPins) (7.62 mm)", terminals: terms, artwork: .dipIC, style: .tht)
+            return dualRowFootprint(id: "DIP-\(dipPins)", name: "DIP-\(dipPins) (7.62 mm)", terminals: terms, artwork: .dipIC, smd: false)
         }
     }
 
-    private static func dipFootprint(id: String, name: String, terminals: [String], artwork: PhysicalArtworkKind, style: FootprintStyle) -> FootprintSpec {
-        let half = max(2, (terminals.count + 1) / 2)
-        let rowSpanMM = 7.62 // Standard 0.3" DIP width (3 breadboard holes across trench!)
-        var pads: [FootprintPad] = []
-        let startX = -Double(half - 1) * pitchMM * 0.5
-        for i in 0..<terminals.count {
-            let isTopRow = i >= half
-            let colIdx = isTopRow ? (half - 1 - (i - half)) : i
-            let x = startX + Double(colIdx) * pitchMM
-            let y = isTopRow ? -rowSpanMM * 0.5 : rowSpanMM * 0.5
-            pads.append(FootprintPad(
-                terminalName: terminals[i],
-                pinNumber: i + 1,
-                xMM: x,
-                yMM: y,
-                drillMM: 0.85,
-                padWidthMM: 1.65,
-                padHeightMM: 1.65,
-                isSquare: i == 0,
-                isSMD: false
-            ))
-        }
+    private static func twoPin(
+        _ id: String, _ name: String, _ style: FootprintStyle, _ bw: Double, _ bh: Double,
+        _ artwork: PhysicalArtworkKind, _ spanCols: Int, _ t0: String, _ t1: String,
+        halfX: Double, halfY: Double = 0, drill: Double = 0, padW: Double, padH: Double? = nil,
+        sq1: Bool = false, sq2: Bool = false, straddles: Bool = false
+    ) -> FootprintSpec {
+        let ph = padH ?? padW
+        let smd = style == .smd
         return FootprintSpec(
-            id: id,
-            name: name,
-            style: style,
-            bodyWidthMM: Double(half) * pitchMM + 1.4,
-            bodyHeightMM: rowSpanMM - 0.8,
-            artwork: artwork,
-            straddlesTrench: true,
-            breadboardSpanCols: half,
-            pads: pads
+            id: id, name: name, style: style, bodyWidthMM: bw, bodyHeightMM: bh,
+            artwork: artwork, straddlesTrench: straddles, breadboardSpanCols: spanCols,
+            pads: [
+                FootprintPad(terminalName: t0, pinNumber: 1, xMM: -halfX, yMM: -halfY, drillMM: drill, padWidthMM: padW, padHeightMM: ph, isSquare: sq1, isSMD: smd),
+                FootprintPad(terminalName: t1, pinNumber: 2, xMM: halfX, yMM: halfY, drillMM: drill, padWidthMM: padW, padHeightMM: ph, isSquare: sq2, isSMD: smd)
+            ]
         )
     }
 
-    private static func soicFootprint(id: String, name: String, terminals: [String]) -> FootprintSpec {
+    private static func dualRowFootprint(id: String, name: String, terminals: [String], artwork: PhysicalArtworkKind, smd: Bool) -> FootprintSpec {
         let half = max(2, (terminals.count + 1) / 2)
-        let pitch = 1.27
-        let rowSpan = 5.4
+        let pitch = smd ? 1.27 : pitchMM
+        let rowSpan = smd ? 5.4 : 7.62
         let startX = -Double(half - 1) * pitch * 0.5
-        var pads: [FootprintPad] = []
-        for i in 0..<terminals.count {
+        let pads = (0..<terminals.count).map { i -> FootprintPad in
             let isTopRow = i >= half
             let colIdx = isTopRow ? (half - 1 - (i - half)) : i
-            pads.append(FootprintPad(
-                terminalName: terminals[i],
-                pinNumber: i + 1,
-                xMM: startX + Double(colIdx) * pitch,
-                yMM: isTopRow ? -rowSpan * 0.5 : rowSpan * 0.5,
-                drillMM: 0,
-                padWidthMM: 0.60,
-                padHeightMM: 1.55,
-                isSquare: false,
-                isSMD: true
-            ))
+            return FootprintPad(
+                terminalName: terminals[i], pinNumber: i + 1,
+                xMM: startX + Double(colIdx) * pitch, yMM: isTopRow ? -rowSpan * 0.5 : rowSpan * 0.5,
+                drillMM: smd ? 0 : 0.85, padWidthMM: smd ? 0.60 : 1.65, padHeightMM: smd ? 1.55 : 1.65,
+                isSquare: !smd && i == 0, isSMD: smd
+            )
         }
         return FootprintSpec(
-            id: id, name: name, style: .smd,
-            bodyWidthMM: Double(half) * pitch + 1.2, bodyHeightMM: 7.2,
-            artwork: .dipIC, straddlesTrench: true, breadboardSpanCols: half, pads: pads
+            id: id, name: name, style: smd ? .smd : .tht,
+            bodyWidthMM: Double(half) * pitch + (smd ? 1.2 : 1.4), bodyHeightMM: smd ? 7.2 : (rowSpan - 0.8),
+            artwork: artwork, straddlesTrench: true, breadboardSpanCols: half, pads: pads
         )
     }
 }
@@ -788,6 +621,18 @@ struct PCBTrace: Codable, Identifiable, Equatable, Sendable {
         }
         return total
     }
+
+    var aabb: (minX: Double, maxX: Double, minY: Double, maxY: Double) {
+        guard let first = points.first else { return (0, 0, 0, 0) }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for pt in points.dropFirst() {
+            if pt.x < minX { minX = pt.x }
+            if pt.x > maxX { maxX = pt.x }
+            if pt.y < minY { minY = pt.y }
+            if pt.y > maxY { maxY = pt.y }
+        }
+        return (minX, maxX, minY, maxY)
+    }
 }
 
 enum PCBViaPurpose: String, Codable, Equatable, Sendable {
@@ -906,6 +751,46 @@ struct PCBLayout: Codable, Equatable, Sendable {
         circuitSignature = try c.decodeIfPresent(String.self, forKey: .circuitSignature) ?? ""
         engineVersion = try c.decodeIfPresent(Int.self, forKey: .engineVersion) ?? 1
         isUserCustomized = try c.decodeIfPresent(Bool.self, forKey: .isUserCustomized) ?? false
+    }
+
+    static func mountingHoleCenters(widthMM: Double, heightMM: Double, enabled: Bool) -> [PCBPointMM] {
+        guard enabled else { return [] }
+        return [
+            PCBPointMM(x: 4.0, y: 4.0),
+            PCBPointMM(x: widthMM - 4.0, y: 4.0),
+            PCBPointMM(x: widthMM - 4.0, y: heightMM - 4.0),
+            PCBPointMM(x: 4.0, y: heightMM - 4.0)
+        ]
+    }
+
+    var mountingHoleCenters: [PCBPointMM] {
+        Self.mountingHoleCenters(widthMM: widthMM, heightMM: heightMM, enabled: mountingHoles)
+    }
+
+    func isPolylineInSafeBounds(
+        _ pts: [PCBPointMM],
+        edgeMargin: Double,
+        protectIsoMoat: Bool,
+        mountClearance: Double = 3.1
+    ) -> Bool {
+        let isoMidX = widthMM * 0.5
+        let holes = mountingHoleCenters
+        for pt in pts {
+            if pt.x < edgeMargin || pt.x > widthMM - edgeMargin || pt.y < edgeMargin || pt.y > heightMM - edgeMargin {
+                return false
+            }
+            if protectIsoMoat && abs(pt.x - isoMidX) < 2.2 { return false }
+        }
+        for i in 0..<(pts.count - 1) {
+            let a = pts[i], b = pts[i + 1]
+            for hole in holes where PCBAutoLayoutEngine.distToSegment(p: hole, a: a, b: b) < mountClearance {
+                return false
+            }
+            if protectIsoMoat && min(a.x, b.x) < isoMidX + 2.2 && max(a.x, b.x) > isoMidX - 2.2 {
+                return false
+            }
+        }
+        return true
     }
 }
 

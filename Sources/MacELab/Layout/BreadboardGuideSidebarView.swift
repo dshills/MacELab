@@ -9,13 +9,9 @@ struct BreadboardGuideSidebarView: View {
 
     @State private var searchText = ""
 
-    private var issues: [BreadboardIssue] {
-        BreadboardWiringChecker.check(layout: store.breadboardLayout, snapshot: store.snapshot)
-    }
+    private var issues: [BreadboardIssue] { store.breadboardIssues }
 
-    private var componentsByID: [String: ComponentModel] {
-        Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
-    }
+    private var componentsByID: [String: ComponentModel] { store.pcbAnalysis.componentsByID }
 
     var body: some View {
         let currentIssues = issues

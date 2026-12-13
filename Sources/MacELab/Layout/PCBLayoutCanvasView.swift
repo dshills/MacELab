@@ -1561,11 +1561,15 @@ struct PCBLayoutCanvasView: View {
             context.stroke(p, with: .color(boardBg.opacity(0.88)), style: StrokeStyle(lineWidth: wPx, lineCap: .round, lineJoin: .round))
         }
 
-        // Clearance anti-pads & 4-spoke thermal relief bridges around pads
-        let compsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
+        // Clearance anti-pads & 4-spoke thermal relief bridges around pads (batched into 2 CG paths!)
+        let compsByID = store.pcbAnalysis.componentsByID
         let spokeColor = realisticPreview
             ? Color.white.opacity(0.12)
             : Color(red: 0.28, green: 0.66, blue: 0.98).opacity(isGndHighlighted ? 0.85 : 0.55 * dimFactor)
+        var antiPadsPath = Path()
+        var spokesPath = Path()
+        let spokeW = max(1.3, 0.35 * geom.pxPerMM)
+        let gndID = netInfo.groundNetID
 
         for pl in store.pcbLayout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
@@ -1579,21 +1583,22 @@ struct PCBLayoutCanvasView: View {
                 guard touchesBack else { continue }
                 let sp = geom.mmToScreen(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: effective))
                 let antiR = max(4.2, CGFloat(max(pad.padWidthMM, pad.padHeightMM) * 0.5 + store.pcbLayout.designRules.minClearanceMM + 0.25) * geom.pxPerMM)
-                context.fill(Path(ellipseIn: CGRect(x: sp.x - antiR, y: sp.y - antiR, width: antiR * 2, height: antiR * 2)), with: .color(boardBg.opacity(0.92)))
+                antiPadsPath.addEllipse(in: CGRect(x: sp.x - antiR, y: sp.y - antiR, width: antiR * 2, height: antiR * 2))
 
-                let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]
-                if let gnd = netInfo.groundNetID, padNet == gnd {
-                    // 4-spoke thermal relief cross connecting GND pad to the copper pour
+                if let gnd = gndID, netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"] == gnd {
                     let spokeLen = antiR + 1.2
-                    let spokeW = max(1.3, 0.35 * geom.pxPerMM)
-                    var spokes = Path()
-                    spokes.move(to: CGPoint(x: sp.x - spokeLen, y: sp.y))
-                    spokes.addLine(to: CGPoint(x: sp.x + spokeLen, y: sp.y))
-                    spokes.move(to: CGPoint(x: sp.x, y: sp.y - spokeLen))
-                    spokes.addLine(to: CGPoint(x: sp.x, y: sp.y + spokeLen))
-                    context.stroke(spokes, with: .color(spokeColor), style: StrokeStyle(lineWidth: spokeW, lineCap: .butt))
+                    spokesPath.move(to: CGPoint(x: sp.x - spokeLen, y: sp.y))
+                    spokesPath.addLine(to: CGPoint(x: sp.x + spokeLen, y: sp.y))
+                    spokesPath.move(to: CGPoint(x: sp.x, y: sp.y - spokeLen))
+                    spokesPath.addLine(to: CGPoint(x: sp.x, y: sp.y + spokeLen))
                 }
             }
+        }
+        if !antiPadsPath.isEmpty {
+            context.fill(antiPadsPath, with: .color(boardBg.opacity(0.92)))
+        }
+        if !spokesPath.isEmpty {
+            context.stroke(spokesPath, with: .color(spokeColor), style: StrokeStyle(lineWidth: spokeW, lineCap: .butt))
         }
     }
 
@@ -1617,41 +1622,63 @@ struct PCBLayoutCanvasView: View {
 
         let layerDim: Double = (!realisticPreview && visibility.dimInactiveLayer && layer != activeLayer) ? 0.32 : 1.0
         let activeNet = highlightedNetID ?? routingNetID
+        let showTeardrops = store.pcbLayout.teardropsEnabled && geom.pxPerMM >= 7.0
+        let defaultAlpha = activeNet != nil ? 0.22 * layerDim : layerDim
+
+        var normalByWidth: [Int: (width: CGFloat, path: Path)] = [:]
+        var normalTeardrops = Path()
+        var hitByWidth: [Int: (width: CGFloat, path: Path)] = [:]
+        var hitTeardrops = Path()
 
         for tr in store.pcbLayout.traces where tr.layer == layer && tr.points.count >= 2 {
-            var p = Path()
-            for (idx, pt) in tr.points.enumerated() {
-                let sp = geom.mmToScreen(pt)
-                if idx == 0 { p.move(to: sp) } else { p.addLine(to: sp) }
-            }
             let wPx = max(1.8, CGFloat(tr.widthMM) * geom.pxPerMM)
             let isNetHit = activeNet != nil && tr.netID == activeNet
-            let alpha: Double = {
-                if isNetHit { return 1.0 }
-                if activeNet != nil { return 0.22 * layerDim }
-                return layerDim
-            }()
+            let isSelected = selectedTraceID == tr.id
+            let peakI = viewMode == .emi ? (netInfo.netPeakCurrentA[tr.netID] ?? 0) : 0
+            let needsSpecialDraw = isSelected || isNetHit || peakI >= 0.025
 
-            // Live current-density halo in EMI mode for power/high-current traces
-            let peakI = netInfo.netPeakCurrentA[tr.netID] ?? 0
-            if viewMode == .emi && peakI >= 0.025 {
-                let intensity = min(1.0, peakI / 0.5)
-                context.stroke(
-                    p,
-                    with: .color(Color(red: 1.0, green: 0.72, blue: 0.16).opacity(0.22 + 0.35 * intensity)),
-                    style: StrokeStyle(lineWidth: wPx + 4.5, lineCap: .round, lineJoin: .round)
-                )
+            @inline(__always)
+            func appendPolyline(to path: inout Path) {
+                for (idx, pt) in tr.points.enumerated() {
+                    let sp = geom.mmToScreen(pt)
+                    if idx == 0 { path.move(to: sp) } else { path.addLine(to: sp) }
+                }
             }
 
-            if selectedTraceID == tr.id {
-                context.stroke(p, with: .color(palette.selectionGlow.opacity(0.65)), style: StrokeStyle(lineWidth: wPx + 5.5, lineCap: .round, lineJoin: .round))
-            } else if isNetHit {
-                context.stroke(p, with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.45)), style: StrokeStyle(lineWidth: wPx + 5.0, lineCap: .round, lineJoin: .round))
+            if needsSpecialDraw {
+                var p = Path()
+                appendPolyline(to: &p)
+                if peakI >= 0.025 {
+                    let intensity = min(1.0, peakI / 0.5)
+                    context.stroke(
+                        p,
+                        with: .color(Color(red: 1.0, green: 0.72, blue: 0.16).opacity(0.22 + 0.35 * intensity)),
+                        style: StrokeStyle(lineWidth: wPx + 4.5, lineCap: .round, lineJoin: .round)
+                    )
+                }
+                if isSelected {
+                    context.stroke(p, with: .color(palette.selectionGlow.opacity(0.65)), style: StrokeStyle(lineWidth: wPx + 5.5, lineCap: .round, lineJoin: .round))
+                    context.stroke(p, with: .color(baseColor.opacity(isNetHit ? 1.0 : defaultAlpha)), style: StrokeStyle(lineWidth: wPx, lineCap: .round, lineJoin: .round))
+                } else if isNetHit {
+                    context.stroke(p, with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.45)), style: StrokeStyle(lineWidth: wPx + 5.0, lineCap: .round, lineJoin: .round))
+                    let bucket = Int((wPx * 4).rounded())
+                    var entry = hitByWidth[bucket] ?? (wPx, Path())
+                    entry.path.addPath(p)
+                    hitByWidth[bucket] = entry
+                } else {
+                    let bucket = Int((wPx * 4).rounded())
+                    var entry = normalByWidth[bucket] ?? (wPx, Path())
+                    entry.path.addPath(p)
+                    normalByWidth[bucket] = entry
+                }
+            } else {
+                let bucket = Int((wPx * 4).rounded())
+                var entry = normalByWidth[bucket] ?? (wPx, Path())
+                appendPolyline(to: &entry.path)
+                normalByWidth[bucket] = entry
             }
-            context.stroke(p, with: .color(baseColor.opacity(alpha)), style: StrokeStyle(lineWidth: wPx, lineCap: .round, lineJoin: .round))
 
-            // Teardrop pad entry fillets at trace endpoints (reliability stress relief when zoomed in)
-            if store.pcbLayout.teardropsEnabled && geom.pxPerMM >= 7.0 {
+            if showTeardrops {
                 let endpoints: [(PCBPointMM, PCBPointMM)] = [
                     (tr.points[0], tr.points[1]),
                     (tr.points[tr.points.count - 1], tr.points[tr.points.count - 2])
@@ -1666,48 +1693,81 @@ struct PCBLayoutCanvasView: View {
                     let nx = -uy, ny = ux
                     let tipDist = min(len * 0.45, wPx * 1.85)
                     let baseHalf = wPx * 0.88
-                    var tear = Path()
-                    tear.move(to: CGPoint(x: sEnd.x + nx * baseHalf, y: sEnd.y + ny * baseHalf))
-                    tear.addLine(to: CGPoint(x: sEnd.x + ux * tipDist + nx * (wPx * 0.45), y: sEnd.y + uy * tipDist + ny * (wPx * 0.45)))
-                    tear.addLine(to: CGPoint(x: sEnd.x + ux * tipDist - nx * (wPx * 0.45), y: sEnd.y + uy * tipDist - ny * (wPx * 0.45)))
-                    tear.addLine(to: CGPoint(x: sEnd.x - nx * baseHalf, y: sEnd.y - ny * baseHalf))
-                    tear.closeSubpath()
-                    context.fill(tear, with: .color(baseColor.opacity(alpha)))
+                    if isNetHit {
+                        hitTeardrops.move(to: CGPoint(x: sEnd.x + nx * baseHalf, y: sEnd.y + ny * baseHalf))
+                        hitTeardrops.addLine(to: CGPoint(x: sEnd.x + ux * tipDist + nx * (wPx * 0.45), y: sEnd.y + uy * tipDist + ny * (wPx * 0.45)))
+                        hitTeardrops.addLine(to: CGPoint(x: sEnd.x + ux * tipDist - nx * (wPx * 0.45), y: sEnd.y + uy * tipDist - ny * (wPx * 0.45)))
+                        hitTeardrops.addLine(to: CGPoint(x: sEnd.x - nx * baseHalf, y: sEnd.y - ny * baseHalf))
+                        hitTeardrops.closeSubpath()
+                    } else {
+                        normalTeardrops.move(to: CGPoint(x: sEnd.x + nx * baseHalf, y: sEnd.y + ny * baseHalf))
+                        normalTeardrops.addLine(to: CGPoint(x: sEnd.x + ux * tipDist + nx * (wPx * 0.45), y: sEnd.y + uy * tipDist + ny * (wPx * 0.45)))
+                        normalTeardrops.addLine(to: CGPoint(x: sEnd.x + ux * tipDist - nx * (wPx * 0.45), y: sEnd.y + uy * tipDist - ny * (wPx * 0.45)))
+                        normalTeardrops.addLine(to: CGPoint(x: sEnd.x - nx * baseHalf, y: sEnd.y - ny * baseHalf))
+                        normalTeardrops.closeSubpath()
+                    }
                 }
             }
+        }
+
+        let normalStrokeColor = baseColor.opacity(defaultAlpha)
+        for (_, entry) in normalByWidth {
+            context.stroke(entry.path, with: .color(normalStrokeColor), style: StrokeStyle(lineWidth: entry.width, lineCap: .round, lineJoin: .round))
+        }
+        if !normalTeardrops.isEmpty {
+            context.fill(normalTeardrops, with: .color(normalStrokeColor))
+        }
+        for (_, entry) in hitByWidth {
+            context.stroke(entry.path, with: .color(baseColor), style: StrokeStyle(lineWidth: entry.width, lineCap: .round, lineJoin: .round))
+        }
+        if !hitTeardrops.isEmpty {
+            context.fill(hitTeardrops, with: .color(baseColor))
         }
     }
 
     private func drawVias(in context: inout GraphicsContext, geom: PCBGeometry) {
         let activeNet = highlightedNetID ?? routingNetID
+        var netGlowPath = Path()
+        var drillPath = Path()
+        var ringByPurpose: [PCBViaPurpose: Path] = [:]
+        var haloByPurpose: [PCBViaPurpose: Path] = [:]
+
         for via in store.pcbLayout.vias {
             let sp = geom.mmToScreen(PCBPointMM(x: via.xMM, y: via.yMM))
             let outerR = max(3.2, CGFloat(via.outerMM) * 0.5 * geom.pxPerMM)
             let drillR = max(1.4, CGFloat(via.drillMM) * 0.5 * geom.pxPerMM)
-            let isNetHit = activeNet != nil && via.netID == activeNet
-            if isNetHit {
+            if activeNet != nil && via.netID == activeNet {
                 let gr = outerR + 3.0
-                context.fill(Path(ellipseIn: CGRect(x: sp.x - gr, y: sp.y - gr, width: gr * 2, height: gr * 2)), with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.50)))
+                netGlowPath.addEllipse(in: CGRect(x: sp.x - gr, y: sp.y - gr, width: gr * 2, height: gr * 2))
             }
-            let ringColor: Color = {
-                if realisticPreview { return Color(red: 0.88, green: 0.74, blue: 0.34) }
-                switch via.purpose {
-                case .signal:    return Color(red: 0.88, green: 0.74, blue: 0.34)
-                case .thermal:   return Color(red: 1.00, green: 0.58, blue: 0.20)
-                case .gndStitch: return Color(red: 0.32, green: 0.86, blue: 0.72)
-                case .fanout:    return Color(red: 0.42, green: 0.78, blue: 1.00)
-                }
-            }()
+            let key: PCBViaPurpose = realisticPreview ? .signal : via.purpose
+            ringByPurpose[key, default: Path()].addEllipse(in: CGRect(x: sp.x - outerR, y: sp.y - outerR, width: outerR * 2, height: outerR * 2))
             if !realisticPreview && via.purpose != .signal {
                 let haloR = outerR + 1.8
-                context.stroke(
-                    Path(ellipseIn: CGRect(x: sp.x - haloR, y: sp.y - haloR, width: haloR * 2, height: haloR * 2)),
-                    with: .color(ringColor.opacity(0.65)),
-                    lineWidth: 1.0
-                )
+                haloByPurpose[via.purpose, default: Path()].addEllipse(in: CGRect(x: sp.x - haloR, y: sp.y - haloR, width: haloR * 2, height: haloR * 2))
             }
-            context.fill(Path(ellipseIn: CGRect(x: sp.x - outerR, y: sp.y - outerR, width: outerR * 2, height: outerR * 2)), with: .color(ringColor))
-            context.fill(Path(ellipseIn: CGRect(x: sp.x - drillR, y: sp.y - drillR, width: drillR * 2, height: drillR * 2)), with: .color(Color(red: 0.06, green: 0.07, blue: 0.09)))
+            drillPath.addEllipse(in: CGRect(x: sp.x - drillR, y: sp.y - drillR, width: drillR * 2, height: drillR * 2))
+        }
+
+        if !netGlowPath.isEmpty {
+            context.fill(netGlowPath, with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.50)))
+        }
+        let purposeColors: [(PCBViaPurpose, Color)] = [
+            (.signal, Color(red: 0.88, green: 0.74, blue: 0.34)),
+            (.thermal, Color(red: 1.00, green: 0.58, blue: 0.20)),
+            (.gndStitch, Color(red: 0.32, green: 0.86, blue: 0.72)),
+            (.fanout, Color(red: 0.42, green: 0.78, blue: 1.00))
+        ]
+        for (purpose, color) in purposeColors {
+            if let halo = haloByPurpose[purpose] {
+                context.stroke(halo, with: .color(color.opacity(0.65)), lineWidth: 1.0)
+            }
+            if let ring = ringByPurpose[purpose] {
+                context.fill(ring, with: .color(color))
+            }
+        }
+        if !drillPath.isEmpty {
+            context.fill(drillPath, with: .color(Color(red: 0.06, green: 0.07, blue: 0.09)))
         }
     }
 
@@ -2345,6 +2405,25 @@ struct PCBLayoutCanvasView: View {
     private func drawFootprints(in context: inout GraphicsContext, geom: PCBGeometry, netInfo: PhysicalNetInfo) {
         let compsByID = store.pcbAnalysis.componentsByID
         let activeNet = highlightedNetID ?? routingNetID
+        let showPadLabels = !realisticPreview && visibility.padLabels && geom.pxPerMM >= 8.5
+        let padFontSize = min(9.5, max(7.0, geom.pxPerMM * 0.68))
+        let silkFontSize = max(8.0, min(12.0, geom.pxPerMM * 1.05))
+        let frontSilkColor = Color.white.opacity(realisticPreview ? 0.90 : 0.80)
+        let backSilkColor = Color(red: 0.42, green: 0.90, blue: 0.88).opacity(0.82)
+
+        // Batch courtyards, pads, net halos & drills into combined CGPaths (700+ draw calls -> ~8!)
+        var frontFillPath = Path()
+        var backFillPath = Path()
+        var frontCourtPath = Path()
+        var backCourtPath = Path()
+        var selectedCourtPath = Path()
+        var netHaloPath = Path()
+        var goldPadPath = Path()
+        var backSMDPadPath = Path()
+        var netPadPath = Path()
+        var drillPath = Path()
+        var pendingPadLabels: [(String, Bool, CGPoint)] = []
+        var pendingSilkLabels: [(String, Color, CGPoint)] = []
 
         for pl in store.pcbLayout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
@@ -2371,21 +2450,20 @@ struct PCBLayoutCanvasView: View {
                 context.stroke(Path(roundedRect: haloRect, cornerRadius: 5), with: .color(palette.accent.opacity(0.92)), style: StrokeStyle(lineWidth: 2.0))
             }
 
-            let silkColor: Color = isSelected
-                ? palette.selectionGlow
-                : (isBack ? Color(red: 0.42, green: 0.90, blue: 0.88).opacity(0.82) : Color.white.opacity(realisticPreview ? 0.90 : 0.80))
-
             if visibility.courtyards || isSelected {
                 if realisticPreview {
-                    context.fill(Path(roundedRect: bodyRect, cornerRadius: 3), with: .color(.white.opacity(isBack ? 0.03 : 0.06)))
+                    if isBack { backFillPath.addRoundedRect(in: bodyRect, cornerSize: CGSize(width: 3, height: 3)) }
+                    else { frontFillPath.addRoundedRect(in: bodyRect, cornerSize: CGSize(width: 3, height: 3)) }
                 }
-                let style = isBack && !isSelected
-                    ? StrokeStyle(lineWidth: 1.0, dash: [4, 3])
-                    : StrokeStyle(lineWidth: isSelected ? 1.8 : 1.1)
-                context.stroke(Path(roundedRect: bodyRect, cornerRadius: 2.5), with: .color(silkColor), style: style)
+                if isSelected {
+                    selectedCourtPath.addRoundedRect(in: bodyRect, cornerSize: CGSize(width: 2.5, height: 2.5))
+                } else if isBack {
+                    backCourtPath.addRoundedRect(in: bodyRect, cornerSize: CGSize(width: 2.5, height: 2.5))
+                } else {
+                    frontCourtPath.addRoundedRect(in: bodyRect, cornerSize: CGSize(width: 2.5, height: 2.5))
+                }
             }
 
-            // Gold ENIG pads + drills + pin micro-labels
             for pad in fp.pads {
                 let pt = geom.mmToScreen(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: effective))
                 let pw = max(5.0, CGFloat(pad.padWidthMM) * geom.pxPerMM)
@@ -2396,56 +2474,65 @@ struct PCBLayoutCanvasView: View {
                 let isNetHit = activeNet != nil && padNet == activeNet
 
                 if isNetHit {
-                    let halo = pr.insetBy(dx: -3.2, dy: -3.2)
-                    context.fill(Path(ellipseIn: halo), with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.55)))
+                    netHaloPath.addEllipse(in: pr.insetBy(dx: -3.2, dy: -3.2))
                 }
 
-                let padColor: Color = {
-                    if isNetHit { return Color(red: 0.35, green: 0.98, blue: 0.90) }
-                    if pad.isSMD && isBack { return Color(red: 0.52, green: 0.78, blue: 0.92) }
-                    return Color(red: 0.88, green: 0.72, blue: 0.30)
-                }()
-
-                if pad.isSquare || pad.isSMD {
-                    context.fill(Path(roundedRect: pr, cornerRadius: pad.isSMD ? 1.5 : 1.0), with: .color(padColor))
-                } else {
-                    context.fill(Path(ellipseIn: pr), with: .color(padColor))
+                @inline(__always)
+                func appendPadShape(to target: inout Path) {
+                    if pad.isSquare || pad.isSMD {
+                        let cr: CGFloat = pad.isSMD ? 1.5 : 1.0
+                        target.addRoundedRect(in: pr, cornerSize: CGSize(width: cr, height: cr))
+                    } else {
+                        target.addEllipse(in: pr)
+                    }
                 }
+                if isNetHit { appendPadShape(to: &netPadPath) }
+                else if pad.isSMD && isBack { appendPadShape(to: &backSMDPadPath) }
+                else { appendPadShape(to: &goldPadPath) }
+
                 if !pad.isSMD && pad.drillMM > 0 {
                     let dr = max(2.2, CGFloat(pad.drillMM) * geom.pxPerMM)
-                    context.fill(Path(ellipseIn: CGRect(x: pt.x - dr * 0.5, y: pt.y - dr * 0.5, width: dr, height: dr)), with: .color(Color(red: 0.07, green: 0.08, blue: 0.10)))
+                    drillPath.addEllipse(in: CGRect(x: pt.x - dr * 0.5, y: pt.y - dr * 0.5, width: dr, height: dr))
                 }
-
-                // Pad pin / terminal micro-label when zoomed in
-                if !realisticPreview && visibility.padLabels && geom.pxPerMM >= 8.5 {
-                    let shortLabel = shortPinLabel(pad.terminalName, pinNum: pad.pinNumber)
-                    context.draw(
-                        Text(shortLabel)
-                            .font(.system(size: min(9.5, max(7.0, geom.pxPerMM * 0.68)), weight: .bold, design: .monospaced))
-                            .foregroundStyle(isNetHit ? Color.black : Color.white.opacity(0.86)),
-                        at: CGPoint(x: pt.x, y: pt.y + ph * 0.5 + 5.5),
-                        anchor: .center
-                    )
+                if showPadLabels {
+                    pendingPadLabels.append((shortPinLabel(pad.terminalName, pinNum: pad.pinNumber), isNetHit, CGPoint(x: pt.x, y: pt.y + ph * 0.5 + 5.5)))
                 }
             }
 
-            // Silkscreen reference designator (tagged [B] when mounted on Back side)
             if showSilk {
+                let silkColor = isSelected ? palette.selectionGlow : (isBack ? backSilkColor : frontSilkColor)
                 let refLabel = isBack ? "\(comp.id) [B]" : comp.id
-                let labelPos: CGPoint = {
-                    if let off = effective.silkscreenOffsetMM {
-                        return geom.mmToScreen(PCBPointMM(x: effective.xMM + off.x, y: effective.yMM + off.y))
-                    }
-                    return CGPoint(x: center.x, y: bodyRect.minY - 6)
-                }()
-                context.draw(
-                    Text(refLabel)
-                        .font(.system(size: max(8.0, min(12.0, geom.pxPerMM * 1.05)), weight: .bold, design: .monospaced))
-                        .foregroundStyle(silkColor),
-                    at: labelPos,
-                    anchor: .center
-                )
+                let labelPos: CGPoint = effective.silkscreenOffsetMM.map {
+                    geom.mmToScreen(PCBPointMM(x: effective.xMM + $0.x, y: effective.yMM + $0.y))
+                } ?? CGPoint(x: center.x, y: bodyRect.minY - 6)
+                pendingSilkLabels.append((refLabel, silkColor, labelPos))
             }
+        }
+
+        if !frontFillPath.isEmpty { context.fill(frontFillPath, with: .color(.white.opacity(0.06))) }
+        if !backFillPath.isEmpty { context.fill(backFillPath, with: .color(.white.opacity(0.03))) }
+        if !frontCourtPath.isEmpty { context.stroke(frontCourtPath, with: .color(frontSilkColor), style: StrokeStyle(lineWidth: 1.1)) }
+        if !backCourtPath.isEmpty { context.stroke(backCourtPath, with: .color(backSilkColor), style: StrokeStyle(lineWidth: 1.0, dash: [4, 3])) }
+        if !selectedCourtPath.isEmpty { context.stroke(selectedCourtPath, with: .color(palette.selectionGlow), style: StrokeStyle(lineWidth: 1.8)) }
+        if !netHaloPath.isEmpty { context.fill(netHaloPath, with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.55))) }
+        if !goldPadPath.isEmpty { context.fill(goldPadPath, with: .color(Color(red: 0.88, green: 0.72, blue: 0.30))) }
+        if !backSMDPadPath.isEmpty { context.fill(backSMDPadPath, with: .color(Color(red: 0.52, green: 0.78, blue: 0.92))) }
+        if !netPadPath.isEmpty { context.fill(netPadPath, with: .color(Color(red: 0.35, green: 0.98, blue: 0.90))) }
+        if !drillPath.isEmpty { context.fill(drillPath, with: .color(Color(red: 0.07, green: 0.08, blue: 0.10))) }
+
+        for (label, isNetHit, pos) in pendingPadLabels {
+            context.draw(
+                Text(label).font(.system(size: padFontSize, weight: .bold, design: .monospaced))
+                    .foregroundStyle(isNetHit ? Color.black : Color.white.opacity(0.86)),
+                at: pos, anchor: .center
+            )
+        }
+        for (refLabel, silkColor, pos) in pendingSilkLabels {
+            context.draw(
+                Text(refLabel).font(.system(size: silkFontSize, weight: .bold, design: .monospaced))
+                    .foregroundStyle(silkColor),
+                at: pos, anchor: .center
+            )
         }
     }
 
@@ -2471,15 +2558,22 @@ struct PCBLayoutCanvasView: View {
 
     private func drawRatsnest(in context: inout GraphicsContext, geom: PCBGeometry) {
         let activeNet = highlightedNetID ?? routingNetID
+        var normalPath = Path()
+        var hitPath = Path()
         for wire in ratsnest {
-            let isHit = activeNet != nil && wire.netID == activeNet
-            var p = Path()
-            p.move(to: geom.mmToScreen(wire.from))
-            p.addLine(to: geom.mmToScreen(wire.to))
-            let color: Color = isHit
-                ? Color(red: 0.25, green: 0.94, blue: 0.88)
-                : Color(red: 0.98, green: 0.86, blue: 0.34).opacity(activeNet != nil ? 0.22 : 0.72)
-            context.stroke(p, with: .color(color), style: StrokeStyle(lineWidth: isHit ? 1.8 : 1.05, dash: [4, 4]))
+            let from = geom.mmToScreen(wire.from), to = geom.mmToScreen(wire.to)
+            if activeNet != nil && wire.netID == activeNet {
+                hitPath.move(to: from); hitPath.addLine(to: to)
+            } else {
+                normalPath.move(to: from); normalPath.addLine(to: to)
+            }
+        }
+        if !normalPath.isEmpty {
+            let color = Color(red: 0.98, green: 0.86, blue: 0.34).opacity(activeNet != nil ? 0.22 : 0.72)
+            context.stroke(normalPath, with: .color(color), style: StrokeStyle(lineWidth: 1.05, dash: [4, 4]))
+        }
+        if !hitPath.isEmpty {
+            context.stroke(hitPath, with: .color(Color(red: 0.25, green: 0.94, blue: 0.88)), style: StrokeStyle(lineWidth: 1.8, dash: [4, 4]))
         }
     }
 

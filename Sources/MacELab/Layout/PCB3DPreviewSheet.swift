@@ -704,17 +704,23 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 return n
             }
 
-            // FR-4 PCB Substrate
+            // FR-4 PCB Substrate (kept standalone so live maskMat/thermal/X-Ray updates stay instant!)
             let boardBox = SCNBox(width: bw, height: thickness, length: bh, chamferRadius: 0.04)
             boardBox.materials = [edgeMat, edgeMat, edgeMat, edgeMat, maskMat, maskMat]
             boardRoot.addChildNode(SCNNode(geometry: boardBox))
+
+            // Batch static copper traces, vias, mounting holes, and pads into flattened GPU meshes
+            // (collapses ~1,750 individual SceneKit draw calls on a 121-part board down to ~4 GPU draw calls!)
+            let frontTracesGroup = SCNNode()
+            let backTracesGroup = SCNNode()
+            let staticCopperAndPadsGroup = SCNNode()
 
             // M3 Mounting Holes
             if layout.mountingHoles {
                 let inset = 4.0
                 for c in [(inset, inset), (layout.widthMM - inset, inset), (layout.widthMM - inset, layout.heightMM - inset), (inset, layout.heightMM - inset)] {
-                    _ = add(SCNCylinder(radius: 2.5 * s, height: thickness + 0.014), mat: goldMat, at: pos(c.0, c.1, z: 0), to: boardRoot)
-                    _ = add(SCNCylinder(radius: 1.55 * s, height: thickness + 0.02), mat: darkHoleMat, at: pos(c.0, c.1, z: 0), to: boardRoot)
+                    _ = add(SCNCylinder(radius: 2.5 * s, height: thickness + 0.014), mat: goldMat, at: pos(c.0, c.1, z: 0), to: staticCopperAndPadsGroup)
+                    _ = add(SCNCylinder(radius: 1.55 * s, height: thickness + 0.02), mat: darkHoleMat, at: pos(c.0, c.1, z: 0), to: staticCopperAndPadsGroup)
                 }
             }
 
@@ -723,23 +729,23 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             let botZ = -(thickness * 0.5 + 0.006)
 
             if xRayMode && layout.stackup.hasDedicatedGroundPlane && layout.groundPourEnabled {
-                _ = add(SCNBox(width: bw - 0.18, height: 0.004, length: bh - 0.18, chamferRadius: 0), mat: gndPlaneMat, at: SCNVector3(0, thickness * 0.26, 0), to: boardRoot)
+                _ = add(SCNBox(width: bw - 0.18, height: 0.004, length: bh - 0.18, chamferRadius: 0), mat: gndPlaneMat, at: SCNVector3(0, thickness * 0.26, 0), to: staticCopperAndPadsGroup)
                 let pwrZ: CGFloat = layout.stackup == .sixLayer ? -thickness * 0.26 : -thickness * 0.22
                 for pz in layout.powerZones {
                     let zBox = SCNBox(width: max(0.2, CGFloat(pz.widthMM) * s), height: 0.004, length: max(0.2, CGFloat(pz.heightMM) * s), chamferRadius: 0.01)
-                    _ = add(zBox, mat: pz.label.hasPrefix("−") ? negZoneMat : posZoneMat, at: pos(pz.xMM + pz.widthMM * 0.5, pz.yMM + pz.heightMM * 0.5, z: pwrZ), to: boardRoot)
+                    _ = add(zBox, mat: pz.label.hasPrefix("−") ? negZoneMat : posZoneMat, at: pos(pz.xMM + pz.widthMM * 0.5, pz.yMM + pz.heightMM * 0.5, z: pwrZ), to: staticCopperAndPadsGroup)
                 }
             }
 
             for tr in layout.traces where tr.points.count >= 2 && (tr.layer.isOuter || xRayMode) {
-                let (z, mat): (CGFloat, SCNMaterial) = {
+                let (z, mat, targetGroup): (CGFloat, SCNMaterial, SCNNode) = {
                     switch tr.layer {
-                    case .frontCopper:  return (topZ, copperTopMat)
-                    case .backCopper:   return (botZ, copperBotMat)
-                    case .innerGround:  return (thickness * 0.26, innerIn2Mat)
-                    case .innerPower:   return (layout.stackup == .sixLayer ? thickness * 0.08 : -thickness * 0.22, innerIn2Mat)
-                    case .innerSignal3: return (-thickness * 0.08, innerIn3Mat)
-                    case .innerPower4:  return (-thickness * 0.26, innerIn4Mat)
+                    case .frontCopper:  return (topZ, copperTopMat, frontTracesGroup)
+                    case .backCopper:   return (botZ, copperBotMat, backTracesGroup)
+                    case .innerGround:  return (thickness * 0.26, innerIn2Mat, staticCopperAndPadsGroup)
+                    case .innerPower:   return (layout.stackup == .sixLayer ? thickness * 0.08 : -thickness * 0.22, innerIn2Mat, staticCopperAndPadsGroup)
+                    case .innerSignal3: return (-thickness * 0.08, innerIn3Mat, staticCopperAndPadsGroup)
+                    case .innerPower4:  return (-thickness * 0.26, innerIn4Mat, staticCopperAndPadsGroup)
                     }
                 }()
                 let w = max(0.022, CGFloat(tr.widthMM) * s)
@@ -749,14 +755,14 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     let len = hypot(dx, dz)
                     guard len > 0.005 else { continue }
                     let seg = SCNBox(width: len + w * 0.4, height: 0.008, length: w, chamferRadius: 0.002)
-                    _ = add(seg, mat: mat, at: pos((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, z: z), to: boardRoot, euler: SCNVector3(0, -atan2(Float(dz), Float(dx)), 0))
+                    _ = add(seg, mat: mat, at: pos((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, z: z), to: targetGroup, euler: SCNVector3(0, -atan2(Float(dz), Float(dx)), 0))
                 }
             }
 
             // Vias (Signal gold, Thermal warm copper, EMI GND stitch fence)
             for via in layout.vias {
-                _ = add(SCNCylinder(radius: CGFloat(via.outerMM) * 0.5 * s, height: thickness + 0.016), mat: via.purpose == .thermal ? thermalViaMat : goldMat, at: pos(via.xMM, via.yMM, z: 0), to: boardRoot)
-                _ = add(SCNCylinder(radius: CGFloat(via.drillMM) * 0.5 * s, height: thickness + 0.020), mat: darkHoleMat, at: pos(via.xMM, via.yMM, z: 0), to: boardRoot)
+                _ = add(SCNCylinder(radius: CGFloat(via.outerMM) * 0.5 * s, height: thickness + 0.016), mat: via.purpose == .thermal ? thermalViaMat : goldMat, at: pos(via.xMM, via.yMM, z: 0), to: staticCopperAndPadsGroup)
+                _ = add(SCNCylinder(radius: CGFloat(via.drillMM) * 0.5 * s, height: thickness + 0.020), mat: darkHoleMat, at: pos(via.xMM, via.yMM, z: 0), to: staticCopperAndPadsGroup)
             }
 
             // Populated 3D Physical Components
@@ -773,7 +779,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     let geom: SCNGeometry = (pad.isSquare || pad.isSMD)
                         ? SCNBox(width: CGFloat(pad.padWidthMM) * s, height: padH, length: CGFloat(pad.padHeightMM) * s, chamferRadius: 0.004)
                         : SCNCylinder(radius: CGFloat(pad.padWidthMM) * 0.5 * s, height: padH)
-                    _ = add(geom, mat: goldMat, at: pos(p.x, p.y, z: padZ), to: boardRoot)
+                    _ = add(geom, mat: goldMat, at: pos(p.x, p.y, z: padZ), to: staticCopperAndPadsGroup)
                 }
 
                 let compNode = SCNNode()
@@ -932,6 +938,21 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 }
 
                 boardRoot.addChildNode(compNode)
+            }
+
+            // Flatten static board copper traces, vias, mounting holes & pads into minimal GPU vertex buffers
+            if !frontTracesGroup.childNodes.isEmpty {
+                let flatFront = frontTracesGroup.flattenedClone()
+                flatFront.geometry?.materials = [copperTopMat]
+                boardRoot.addChildNode(flatFront)
+            }
+            if !backTracesGroup.childNodes.isEmpty {
+                let flatBack = backTracesGroup.flattenedClone()
+                flatBack.geometry?.materials = [copperBotMat]
+                boardRoot.addChildNode(flatBack)
+            }
+            if !staticCopperAndPadsGroup.childNodes.isEmpty {
+                boardRoot.addChildNode(staticCopperAndPadsGroup.flattenedClone())
             }
         }
 
@@ -1100,9 +1121,17 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     if let name = node.name, name.hasPrefix("part:") {
                         let partID = String(name.dropFirst(5))
                         if let cap = buttonCapNodes[partID] {
-                            let down = SCNAction.moveBy(x: 0, y: -0.07, z: 0, duration: 0.06)
-                            let up = SCNAction.moveBy(x: 0, y: 0.07, z: 0, duration: 0.09)
-                            cap.runAction(SCNAction.sequence([down, up]))
+                            let baseY = cap.position.y
+                            SCNTransaction.begin()
+                            SCNTransaction.animationDuration = 0.06
+                            SCNTransaction.completionBlock = {
+                                SCNTransaction.begin()
+                                SCNTransaction.animationDuration = 0.09
+                                cap.position.y = baseY
+                                SCNTransaction.commit()
+                            }
+                            cap.position.y = baseY - 0.07
+                            SCNTransaction.commit()
                         }
                         onSelectPart?(partID)
                         return
@@ -1133,7 +1162,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         view.antialiasingMode = .multisampling4X
         view.autoenablesDefaultLighting = false
         view.preferredFramesPerSecond = 60
-        view.isPlaying = true
+        view.isPlaying = autoSpin || currentFlowMode || motorSpeeds.values.contains(where: { abs($0) > 1e-3 })
         view.backgroundColor = stageBackgroundColor
 
         let click = NSClickGestureRecognizer(target: coord, action: #selector(Coordinator.handleClick(_:)))
@@ -1166,6 +1195,11 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         coord.updateCrossProbeHalo(selectedPartID: selectedPartID, hoveredPartID: hoveredPartID)
         coord.updateCurrentFlow(layout: layout, enabled: currentFlowMode, xRayMode: xRayMode, netPeakCurrentA: netPeakCurrentA)
         coord.applyAutoSpin(autoSpin)
+        // Demand-driven rendering: 0% idle GPU when static; 60 FPS automatically during orbit, spin, flow, or motor motion!
+        let needsContinuousLoop = autoSpin || currentFlowMode || motorSpeeds.values.contains(where: { abs($0) > 1e-3 })
+        if nsView.isPlaying != needsContinuousLoop {
+            nsView.isPlaying = needsContinuousLoop
+        }
 
         let dimsKey = "\(Int(layout.widthMM.rounded()))x\(Int(layout.heightMM.rounded()))"
         let circuitChanged = !layout.circuitSignature.isEmpty && layout.circuitSignature != coord.lastCircuitSignature

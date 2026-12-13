@@ -185,6 +185,7 @@ private struct ScopeBenchView: View {
     private let triggerAmberColor = Color(red: 1.0, green: 0.72, blue: 0.16)
 
     var body: some View {
+        let frame = processedFrame
         VStack(spacing: 0) {
             // Source & Probe Controls Bar
             HStack(spacing: 10) {
@@ -231,7 +232,6 @@ private struct ScopeBenchView: View {
                 // Trace Legend Chips (including optional A − B differential math trace)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        let frame = processedFrame
                         let traces = frame.traces
                         ForEach(Array(traces.enumerated()), id: \.element.id) { idx, trace in
                             let color = palette.traceColors[idx % palette.traceColors.count]
@@ -282,7 +282,6 @@ private struct ScopeBenchView: View {
 
                 // Benchtop Edge Trigger Controls (Draggable Level + Rising/Falling + Auto-50%)
                 HStack(spacing: 3) {
-                    let frame = processedFrame
                     let statusColor: Color = {
                         switch frame.status {
                         case .off: return palette.instrumentMuted
@@ -429,7 +428,7 @@ private struct ScopeBenchView: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.instrumentBorder, lineWidth: 1))
 
                     Canvas { context, size in
-                        drawScopePlot(in: &context, size: size, frame: processedFrame)
+                        drawScopePlot(in: &context, size: size, frame: frame)
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .onContinuousHover { phase in
@@ -447,7 +446,6 @@ private struct ScopeBenchView: View {
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
-                                let frame = processedFrame
                                 guard let domain = computeDomain(frame: frame) else { return }
                                 let plotRect = makePlotRect(size: geo.size, domain: domain)
 
@@ -471,7 +469,7 @@ private struct ScopeBenchView: View {
                                     isDraggingTrigger = false
                                     return
                                 }
-                                placeCursor(atX: value.location.x, totalWidth: geo.size.width, frame: processedFrame)
+                                placeCursor(atX: value.location.x, totalWidth: geo.size.width, frame: frame)
                             }
                     )
 
@@ -494,7 +492,7 @@ private struct ScopeBenchView: View {
                 if let rec = store.snapshot?.recording, rec.viewing {
                     recordingTransportBar(rec)
                 } else {
-                    liveScopeFooter
+                    liveScopeFooter(frame: frame)
                 }
             }
             .padding(.horizontal, 14)
@@ -502,9 +500,8 @@ private struct ScopeBenchView: View {
         }
     }
 
-    private var liveScopeFooter: some View {
-        let frame = processedFrame
-        return HStack(spacing: 14) {
+    private func liveScopeFooter(frame: ScopeProcessedFrame) -> some View {
+        HStack(spacing: 14) {
             if let domain = computeDomain(frame: frame) {
                 Text("\(EngineeringFormat.time(domain.tMin)) — \(EngineeringFormat.time(domain.tMax))\(frame.isRelativeTime ? " (rel T)" : "")")
                     .font(.system(size: 11, design: .monospaced))
@@ -895,14 +892,7 @@ private struct ScopeBenchView: View {
                 let isCurrent = trace.probe.unit == "A"
                 let yLo = isCurrent ? domain.iMin : domain.vMin
                 let yHi = isCurrent ? domain.iMax : domain.vMax
-                var ghost = Path()
-                for (pIdx, pt) in trace.points.enumerated() {
-                    let fx = (pt.timeS - domain.tMin) / (domain.tMax - domain.tMin)
-                    let fy = (yHi - pt.value) / max(1e-18, yHi - yLo)
-                    let sx = plotRect.minX + plotRect.width * CGFloat(fx)
-                    let sy = plotRect.minY + plotRect.height * CGFloat(fy)
-                    if pIdx == 0 { ghost.move(to: CGPoint(x: sx, y: sy)) } else { ghost.addLine(to: CGPoint(x: sx, y: sy)) }
-                }
+                let ghost = buildTracePath(points: trace.points, tMin: domain.tMin, tMax: domain.tMax, yLo: yLo, yHi: yHi, plotRect: plotRect)
                 context.stroke(ghost, with: .color(color.opacity(0.45)), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [6, 4]))
             }
         }
@@ -968,14 +958,7 @@ private struct ScopeBenchView: View {
             let yLo = isCurrent ? domain.iMin : domain.vMin
             let yHi = isCurrent ? domain.iMax : domain.vMax
 
-            var path = Path()
-            for (pIdx, pt) in trace.points.enumerated() {
-                let fx = (pt.timeS - domain.tMin) / (domain.tMax - domain.tMin)
-                let fy = (yHi - pt.value) / max(1e-18, yHi - yLo)
-                let sx = plotRect.minX + plotRect.width * CGFloat(fx)
-                let sy = plotRect.minY + plotRect.height * CGFloat(fy)
-                if pIdx == 0 { path.move(to: CGPoint(x: sx, y: sy)) } else { path.addLine(to: CGPoint(x: sx, y: sy)) }
-            }
+            let path = buildTracePath(points: trace.points, tMin: domain.tMin, tMax: domain.tMax, yLo: yLo, yHi: yHi, plotRect: plotRect)
 
             if trace.points.count == 1, let pt = trace.points.first {
                 let fx = (pt.timeS - domain.tMin) / (domain.tMax - domain.tMin)
@@ -994,14 +977,7 @@ private struct ScopeBenchView: View {
             let isCurrent = mathTrace.probe.unit == "A"
             let yLo = isCurrent ? domain.iMin : domain.vMin
             let yHi = isCurrent ? domain.iMax : domain.vMax
-            var mp = Path()
-            for (pIdx, pt) in mathTrace.points.enumerated() {
-                let fx = (pt.timeS - domain.tMin) / (domain.tMax - domain.tMin)
-                let fy = (yHi - pt.value) / max(1e-18, yHi - yLo)
-                let sx = plotRect.minX + plotRect.width * CGFloat(fx)
-                let sy = plotRect.minY + plotRect.height * CGFloat(fy)
-                if pIdx == 0 { mp.move(to: CGPoint(x: sx, y: sy)) } else { mp.addLine(to: CGPoint(x: sx, y: sy)) }
-            }
+            let mp = buildTracePath(points: mathTrace.points, tMin: domain.tMin, tMax: domain.tMax, yLo: yLo, yHi: yHi, plotRect: plotRect)
             context.stroke(mp, with: .color(mathTraceColor.opacity(0.28)), style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
             context.stroke(mp, with: .color(mathTraceColor), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
         }
@@ -1118,6 +1094,63 @@ private struct ScopeBenchView: View {
             cross.addLine(to: CGPoint(x: x, y: plotRect.maxY))
             context.stroke(cross, with: .color(Color.white.opacity(0.28)), lineWidth: 1)
         }
+    }
+
+    /// Builds a CoreGraphics waveform path with automatic pixel-column min/max envelope decimation
+    /// so even 50,000-sample captures render at 60 FPS with zero lost peaks or glitches.
+    private func buildTracePath(
+        points: [ScopePoint],
+        tMin: Double,
+        tMax: Double,
+        yLo: Double,
+        yHi: Double,
+        plotRect: CGRect
+    ) -> Path {
+        var path = Path()
+        guard !points.isEmpty else { return path }
+        let dt = max(1e-18, tMax - tMin)
+        let dy = max(1e-18, yHi - yLo)
+        let bucketCount = max(120, Int(plotRect.width.rounded()))
+
+        if points.count <= bucketCount * 2 {
+            for (idx, pt) in points.enumerated() {
+                let sx = plotRect.minX + plotRect.width * CGFloat((pt.timeS - tMin) / dt)
+                let sy = plotRect.minY + plotRect.height * CGFloat((yHi - pt.value) / dy)
+                if idx == 0 { path.move(to: CGPoint(x: sx, y: sy)) } else { path.addLine(to: CGPoint(x: sx, y: sy)) }
+            }
+            return path
+        }
+
+        var minVal = [Double](repeating: .infinity, count: bucketCount)
+        var maxVal = [Double](repeating: -.infinity, count: bucketCount)
+        var hasData = [Bool](repeating: false, count: bucketCount)
+        let scale = Double(bucketCount - 1) / dt
+        for pt in points {
+            let b = max(0, min(bucketCount - 1, Int(((pt.timeS - tMin) * scale).rounded())))
+            if !hasData[b] {
+                hasData[b] = true; minVal[b] = pt.value; maxVal[b] = pt.value
+            } else {
+                if pt.value < minVal[b] { minVal[b] = pt.value }
+                if pt.value > maxVal[b] { maxVal[b] = pt.value }
+            }
+        }
+        var started = false
+        let xStep = plotRect.width / CGFloat(max(1, bucketCount - 1))
+        for b in 0..<bucketCount where hasData[b] {
+            let sx = plotRect.minX + CGFloat(b) * xStep
+            let yTop = plotRect.minY + plotRect.height * CGFloat((yHi - maxVal[b]) / dy)
+            let yBot = plotRect.minY + plotRect.height * CGFloat((yHi - minVal[b]) / dy)
+            if !started {
+                path.move(to: CGPoint(x: sx, y: yTop))
+                started = true
+            } else {
+                path.addLine(to: CGPoint(x: sx, y: yTop))
+            }
+            if abs(yBot - yTop) > 0.5 {
+                path.addLine(to: CGPoint(x: sx, y: yBot))
+            }
+        }
+        return path
     }
 }
 

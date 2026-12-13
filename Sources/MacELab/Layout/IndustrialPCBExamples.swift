@@ -155,46 +155,63 @@ enum IndustrialPCBExamples {
             wires.append(WireModel(id: "W\(wSeq)", from: a, to: b, connected: true, port: nil))
             wSeq += 1
         }
+        func addBypass(_ cid: String, rail: String, x: Double, y: Double, cap: Double = 100e-9) {
+            addPart(cid, "capacitor", ["1", "2"], cap, x: x, y: y)
+            wire(rail, "\(cid).1"); wire("\(cid).2", "GND.reference")
+        }
+        func addOpAmpStage(_ uid: String, rIn: (String, String, Double, Double, Double)?, rF: String, rFVal: Double, cF: String, cFVal: Double, cB: String, x: Double, y: Double) {
+            addPart(uid, "opamp", ["noninverting", "inverting", "out", "vplus", "vminus"], x: x, y: y)
+            wire("\(uid).vplus", "U1.out"); wire("\(uid).vminus", "GND.reference"); wire("\(uid).noninverting", "GND.reference")
+            if let (rid, src, rVal, rx, ry) = rIn {
+                addPart(rid, "resistor", ["1", "2"], rVal, x: rx, y: ry)
+                wire(src, "\(rid).1"); wire("\(rid).2", "\(uid).inverting")
+            }
+            addPart(rF, "resistor", ["1", "2"], rFVal, x: x, y: y - 80)
+            addPart(cF, "capacitor", ["1", "2"], cFVal, x: x, y: y - 140)
+            wire("\(rF).1", "\(uid).inverting"); wire("\(rF).2", "\(uid).out")
+            wire("\(cF).1", "\(uid).inverting"); wire("\(cF).2", "\(uid).out")
+            addBypass(cB, rail: "U1.out", x: x, y: y + 100)
+        }
+        func addDisplayChannel(ctr: String, dec: String, disp: String, resPrefix: String, clkFrom: String, cbCtr: String, cbDec: String?, y: Double, wireEnReset: Bool) {
+            addPart(ctr, "decade-counter", ["clk", "reset", "enable", "q0", "q1", "q2", "q3", "vcc", "gnd"], x: 560, y: y)
+            wire("\(ctr).vcc", "U1.out"); wire("\(ctr).gnd", "GND.reference"); wire(clkFrom, "\(ctr).clk")
+            if wireEnReset { wire("SW1.2", "\(ctr).enable"); wire("SW2.2", "\(ctr).reset") }
+            addBypass(cbCtr, rail: "U1.out", x: 560, y: y + 140)
+            addPart(dec, "bcd-decoder", ["b0", "b1", "b2", "b3", "a", "b", "c", "d", "e", "f", "g", "vcc", "gnd"], x: 780, y: y)
+            wire("\(dec).vcc", "U1.out"); wire("\(dec).gnd", "GND.reference")
+            for bit in 0..<4 { wire("\(ctr).q\(bit)", "\(dec).b\(bit)") }
+            if let cbDec { addBypass(cbDec, rail: "U1.out", x: 780, y: y + 140) }
+            addPart(disp, "seven-segment", ["a", "b", "c", "d", "e", "f", "g", "common"], x: 1080, y: y)
+            wire("\(disp).common", "GND.reference")
+            for (idx, seg) in ["a", "b", "c", "d", "e", "f", "g"].enumerated() {
+                addPart("\(resPrefix)\(idx+1)", "resistor", ["1", "2"], 1000, x: 940, y: y + Double(idx) * 40 - 120)
+                wire("\(dec).\(seg)", "\(resPrefix)\(idx+1).1"); wire("\(resPrefix)\(idx+1).2", "\(disp).\(seg)")
+            }
+        }
+        func addLED(_ rid: String, _ lid: String, from src: String, rx: Double, ry: Double, lx: Double, ly: Double) {
+            addPart(rid, "resistor", ["1", "2"], 1000, x: rx, y: ry)
+            addPart(lid, "led", ["anode", "cathode"], x: lx, y: ly)
+            wire(src, "\(rid).1"); wire("\(rid).2", "\(lid).anode"); wire("\(lid).cathode", "GND.reference")
+        }
 
         // Core 52-Part Mixed-Signal System: 12V -> 5V -> 3.3V Cascaded Power + Dual Op-Amp TIA + 555 + Counter + 7-Seg + 8-LED Bar
         addPart("GND", "ground", ["reference"], x: 0, y: 0)
         addPart("VIN", "dc-source", ["positive", "negative"], 12, x: -600, y: 0)
         wire("VIN.negative", "GND.reference")
-        addPart("CIN", "capacitor", ["1", "2"], 100e-6, x: -480, y: 0)
-        wire("VIN.positive", "CIN.1"); wire("CIN.2", "GND.reference")
+        addBypass("CIN", rail: "VIN.positive", x: -480, y: 0, cap: 100e-6)
         addPart("U1", "linear-regulator", ["in", "out", "gnd"], 5, x: -360, y: 0)
         wire("VIN.positive", "U1.in"); wire("U1.gnd", "GND.reference")
-        addPart("C5V", "capacitor", ["1", "2"], 100e-6, x: -240, y: 0)
-        wire("U1.out", "C5V.1"); wire("C5V.2", "GND.reference")
+        addBypass("C5V", rail: "U1.out", x: -240, y: 0, cap: 100e-6)
         addPart("U2", "ldo-regulator", ["in", "out", "gnd"], 3.3, x: -120, y: 0)
         wire("U1.out", "U2.in"); wire("U2.gnd", "GND.reference")
-        addPart("C3V", "capacitor", ["1", "2"], 47e-6, x: 0, y: 0)
-        wire("U2.out", "C3V.1"); wire("C3V.2", "GND.reference")
+        addBypass("C3V", rail: "U2.out", x: 0, y: 0, cap: 47e-6)
 
         // Analog Sensor + Dual Op-Amp Conditioning Chain
         addPart("PD1", "photodiode", ["anode", "cathode"], x: -400, y: 300)
         wire("PD1.anode", "GND.reference")
-        addPart("U3", "opamp", ["noninverting", "inverting", "out", "vplus", "vminus"], x: -200, y: 300)
-        wire("U3.vplus", "U1.out"); wire("U3.vminus", "GND.reference"); wire("U3.noninverting", "GND.reference")
+        addOpAmpStage("U3", rIn: nil, rF: "RF1", rFVal: 100_000, cF: "CF1", cFVal: 100e-12, cB: "CB3", x: -200, y: 300)
         wire("PD1.cathode", "U3.inverting")
-        addPart("RF1", "resistor", ["1", "2"], 100_000, x: -200, y: 200)
-        addPart("CF1", "capacitor", ["1", "2"], 100e-12, x: -200, y: 120)
-        wire("RF1.1", "U3.inverting"); wire("RF1.2", "U3.out")
-        wire("CF1.1", "U3.inverting"); wire("CF1.2", "U3.out")
-        addPart("CB3", "capacitor", ["1", "2"], 100e-9, x: -200, y: 400)
-        wire("CB3.1", "U1.out"); wire("CB3.2", "GND.reference")
-
-        addPart("R10", "resistor", ["1", "2"], 10_000, x: 0, y: 300)
-        wire("U3.out", "R10.1")
-        addPart("U4", "opamp", ["noninverting", "inverting", "out", "vplus", "vminus"], x: 160, y: 300)
-        wire("U4.vplus", "U1.out"); wire("U4.vminus", "GND.reference"); wire("U4.noninverting", "GND.reference")
-        wire("R10.2", "U4.inverting")
-        addPart("RF2", "resistor", ["1", "2"], 47_000, x: 160, y: 200)
-        addPart("CF2", "capacitor", ["1", "2"], 1e-9, x: 160, y: 120)
-        wire("RF2.1", "U4.inverting"); wire("RF2.2", "U4.out")
-        wire("CF2.1", "U4.inverting"); wire("CF2.2", "U4.out")
-        addPart("CB4", "capacitor", ["1", "2"], 100e-9, x: 160, y: 400)
-        wire("CB4.1", "U1.out"); wire("CB4.2", "GND.reference")
+        addOpAmpStage("U4", rIn: ("R10", "U3.out", 10_000, 0, 300), rF: "RF2", rFVal: 47_000, cF: "CF2", cFVal: 1e-9, cB: "CB4", x: 160, y: 300)
 
         // Digital 555 + Counter + Decoder + 7-Seg + 8-LED Bar + 2 Switches
         addPart("U5", "timer555", ["gnd", "trigger", "out", "reset", "control", "threshold", "discharge", "vcc"], x: 350, y: 0)
@@ -204,72 +221,25 @@ enum IndustrialPCBExamples {
         addPart("CT", "capacitor", ["1", "2"], 10e-6, x: 260, y: 80)
         wire("U1.out", "RA.1"); wire("RA.2", "U5.discharge"); wire("RA.2", "RB.1")
         wire("RB.2", "U5.threshold"); wire("U5.threshold", "U5.trigger"); wire("U5.trigger", "CT.1"); wire("CT.2", "GND.reference")
-        addPart("CB5", "capacitor", ["1", "2"], 100e-9, x: 350, y: 120)
-        wire("CB5.1", "U1.out"); wire("CB5.2", "GND.reference")
+        addBypass("CB5", rail: "U1.out", x: 350, y: 120)
 
-        addPart("U6", "decade-counter", ["clk", "reset", "enable", "q0", "q1", "q2", "q3", "vcc", "gnd"], x: 560, y: 0)
-        wire("U6.vcc", "U1.out"); wire("U6.gnd", "GND.reference"); wire("U5.out", "U6.clk")
-        addPart("CB6", "capacitor", ["1", "2"], 100e-9, x: 560, y: 140)
-        wire("CB6.1", "U1.out"); wire("CB6.2", "GND.reference")
-
-        addPart("SW1", "switch", ["1", "2"], x: 460, y: -160)
-        addPart("RSW1", "resistor", ["1", "2"], 10_000, x: 460, y: -80)
-        wire("U1.out", "SW1.1"); wire("SW1.2", "U6.enable"); wire("SW1.2", "RSW1.1"); wire("RSW1.2", "GND.reference")
-        addPart("SW2", "switch", ["1", "2"], x: 560, y: -160)
-        addPart("RSW2", "resistor", ["1", "2"], 10_000, x: 560, y: -80)
-        wire("U1.out", "SW2.1"); wire("SW2.2", "U6.reset"); wire("SW2.2", "RSW2.1"); wire("RSW2.2", "GND.reference")
-
-        addPart("U7", "bcd-decoder", ["b0", "b1", "b2", "b3", "a", "b", "c", "d", "e", "f", "g", "vcc", "gnd"], x: 780, y: 0)
-        wire("U7.vcc", "U1.out"); wire("U7.gnd", "GND.reference")
-        for bit in 0..<4 { wire("U6.q\(bit)", "U7.b\(bit)") }
-        addPart("DS1", "seven-segment", ["a", "b", "c", "d", "e", "f", "g", "common"], x: 1080, y: 0)
-        wire("DS1.common", "GND.reference")
-        for (idx, seg) in ["a", "b", "c", "d", "e", "f", "g"].enumerated() {
-            addPart("RS\(idx+1)", "resistor", ["1", "2"], 1000, x: 940, y: Double(idx) * 40 - 120)
-            wire("U7.\(seg)", "RS\(idx+1).1"); wire("RS\(idx+1).2", "DS1.\(seg)")
+        addDisplayChannel(ctr: "U6", dec: "U7", disp: "DS1", resPrefix: "RS", clkFrom: "U5.out", cbCtr: "CB6", cbDec: nil, y: 0, wireEnReset: false)
+        for (idx, target) in [(1, "U6.enable"), (2, "U6.reset")] {
+            let sx = 460 + Double(idx - 1) * 100
+            addPart("SW\(idx)", "switch", ["1", "2"], x: sx, y: -160)
+            addPart("RSW\(idx)", "resistor", ["1", "2"], 10_000, x: sx, y: -80)
+            wire("U1.out", "SW\(idx).1"); wire("SW\(idx).2", target); wire("SW\(idx).2", "RSW\(idx).1"); wire("RSW\(idx).2", "GND.reference")
         }
 
-        for k in 0..<4 {
-            addPart("RLB\(k)", "resistor", ["1", "2"], 1000, x: 450 + Double(k) * 70, y: 320)
-            addPart("DL\(k)", "led", ["anode", "cathode"], x: 450 + Double(k) * 70, y: 420)
-            wire("U6.q\(k)", "RLB\(k).1"); wire("RLB\(k).2", "DL\(k).anode"); wire("DL\(k).cathode", "GND.reference")
+        let barSources = ["U6.q0", "U6.q1", "U6.q2", "U6.q3", "U1.out", "U2.out", "U4.out", "U5.out"]
+        for (k, src) in barSources.enumerated() {
+            let x = 450 + Double(k) * 70
+            addLED("RLB\(k)", "DL\(k)", from: src, rx: x, ry: 320, lx: x, ly: 420)
         }
-        addPart("RLB4", "resistor", ["1", "2"], 1000, x: 730, y: 320)
-        addPart("DL4", "led", ["anode", "cathode"], x: 730, y: 420)
-        wire("U1.out", "RLB4.1"); wire("RLB4.2", "DL4.anode"); wire("DL4.cathode", "GND.reference")
-        addPart("RLB5", "resistor", ["1", "2"], 1000, x: 800, y: 320)
-        addPart("DL5", "led", ["anode", "cathode"], x: 800, y: 420)
-        wire("U2.out", "RLB5.1"); wire("RLB5.2", "DL5.anode"); wire("DL5.cathode", "GND.reference")
-        addPart("RLB6", "resistor", ["1", "2"], 1000, x: 870, y: 320)
-        addPart("DL6", "led", ["anode", "cathode"], x: 870, y: 420)
-        wire("U4.out", "RLB6.1"); wire("RLB6.2", "DL6.anode"); wire("DL6.cathode", "GND.reference")
-        addPart("RLB7", "resistor", ["1", "2"], 1000, x: 940, y: 320)
-        addPart("DL7", "led", ["anode", "cathode"], x: 940, y: 420)
-        wire("U5.out", "RLB7.1"); wire("RLB7.2", "DL7.anode"); wire("DL7.cathode", "GND.reference")
-
-        if id == "scale-52-controller" {
-            return (comps, wires)
-        }
+        if id == "scale-52-controller" { return (comps, wires) }
 
         // 84-Part Industrial Extension: 2nd Display Channel + 4-MOSFET H-Bridge Motor Drive + 2nd Analog/Comparator Channel
-        addPart("U8", "decade-counter", ["clk", "reset", "enable", "q0", "q1", "q2", "q3", "vcc", "gnd"], x: 560, y: 500)
-        wire("U8.vcc", "U1.out"); wire("U8.gnd", "GND.reference"); wire("U6.q3", "U8.clk")
-        wire("SW1.2", "U8.enable"); wire("SW2.2", "U8.reset")
-        addPart("CB8", "capacitor", ["1", "2"], 100e-9, x: 560, y: 640)
-        wire("CB8.1", "U1.out"); wire("CB8.2", "GND.reference")
-
-        addPart("U9", "bcd-decoder", ["b0", "b1", "b2", "b3", "a", "b", "c", "d", "e", "f", "g", "vcc", "gnd"], x: 780, y: 500)
-        wire("U9.vcc", "U1.out"); wire("U9.gnd", "GND.reference")
-        for bit in 0..<4 { wire("U8.q\(bit)", "U9.b\(bit)") }
-        addPart("CB9", "capacitor", ["1", "2"], 100e-9, x: 780, y: 640)
-        wire("CB9.1", "U1.out"); wire("CB9.2", "GND.reference")
-
-        addPart("DS2", "seven-segment", ["a", "b", "c", "d", "e", "f", "g", "common"], x: 1080, y: 500)
-        wire("DS2.common", "GND.reference")
-        for (idx, seg) in ["a", "b", "c", "d", "e", "f", "g"].enumerated() {
-            addPart("RSB\(idx+1)", "resistor", ["1", "2"], 1000, x: 940, y: 500 + Double(idx) * 40 - 120)
-            wire("U9.\(seg)", "RSB\(idx+1).1"); wire("RSB\(idx+1).2", "DS2.\(seg)")
-        }
+        addDisplayChannel(ctr: "U8", dec: "U9", disp: "DS2", resPrefix: "RSB", clkFrom: "U6.q3", cbCtr: "CB8", cbDec: "CB9", y: 500, wireEnReset: true)
 
         addPart("MPA", "pmos", ["source", "drain", "gate"], x: 120, y: -320)
         addPart("MNA", "nmos", ["drain", "source", "gate"], x: 120, y: -180)
@@ -280,78 +250,30 @@ enum IndustrialPCBExamples {
         wire("MPA.drain", "MNA.drain"); wire("MPB.drain", "MNB.drain")
         addPart("MTR1", "dc-motor", ["positive", "negative"], x: 230, y: -250)
         wire("MPA.drain", "MTR1.positive"); wire("MPB.drain", "MTR1.negative")
-        addPart("RGM1", "resistor", ["1", "2"], 100, x: 40, y: -320)
-        addPart("RGM2", "resistor", ["1", "2"], 100, x: 40, y: -180)
-        addPart("RGM3", "resistor", ["1", "2"], 100, x: 420, y: -320)
-        addPart("RGM4", "resistor", ["1", "2"], 100, x: 420, y: -180)
-        wire("U5.out", "RGM1.1"); wire("RGM1.2", "MPA.gate")
-        wire("U5.out", "RGM2.1"); wire("RGM2.2", "MNA.gate")
-        wire("U6.q0", "RGM3.1"); wire("RGM3.2", "MPB.gate")
-        wire("U6.q0", "RGM4.1"); wire("RGM4.2", "MNB.gate")
-        addPart("DFB1", "schottky", ["anode", "cathode"], x: 180, y: -340)
-        addPart("DFB2", "schottky", ["anode", "cathode"], x: 280, y: -340)
-        wire("MPA.drain", "DFB1.anode"); wire("DFB1.cathode", "VIN.positive")
-        wire("MPB.drain", "DFB2.anode"); wire("DFB2.cathode", "VIN.positive")
+        for (rid, drv, gate, rx, ry) in [("RGM1", "U5.out", "MPA.gate", 40.0, -320.0), ("RGM2", "U5.out", "MNA.gate", 40.0, -180.0), ("RGM3", "U6.q0", "MPB.gate", 420.0, -320.0), ("RGM4", "U6.q0", "MNB.gate", 420.0, -180.0)] {
+            addPart(rid, "resistor", ["1", "2"], 100, x: rx, y: ry)
+            wire(drv, "\(rid).1"); wire("\(rid).2", gate)
+        }
+        for (did, src, dx) in [("DFB1", "MPA.drain", 180.0), ("DFB2", "MPB.drain", 280.0)] {
+            addPart(did, "schottky", ["anode", "cathode"], x: dx, y: -340)
+            wire(src, "\(did).anode"); wire("\(did).cathode", "VIN.positive")
+        }
 
-        addPart("U10", "opamp", ["noninverting", "inverting", "out", "vplus", "vminus"], x: -200, y: 560)
-        wire("U10.vplus", "U1.out"); wire("U10.vminus", "GND.reference"); wire("U10.noninverting", "GND.reference")
-        addPart("R20", "resistor", ["1", "2"], 10_000, x: -320, y: 560)
-        addPart("RF3", "resistor", ["1", "2"], 47_000, x: -200, y: 480)
-        addPart("CF3", "capacitor", ["1", "2"], 1e-9, x: -200, y: 420)
-        addPart("CB10", "capacitor", ["1", "2"], 100e-9, x: -200, y: 660)
-        wire("U4.out", "R20.1"); wire("R20.2", "U10.inverting")
-        wire("RF3.1", "U10.inverting"); wire("RF3.2", "U10.out")
-        wire("CF3.1", "U10.inverting"); wire("CF3.2", "U10.out")
-        wire("CB10.1", "U1.out"); wire("CB10.2", "GND.reference")
+        addOpAmpStage("U10", rIn: ("R20", "U4.out", 10_000, -320, 560), rF: "RF3", rFVal: 47_000, cF: "CF3", cFVal: 1e-9, cB: "CB10", x: -200, y: 560)
         addPart("U11", "comparator", ["noninverting", "inverting", "out", "vcc", "gnd"], x: 40, y: 560)
         wire("U11.vcc", "U1.out"); wire("U11.gnd", "GND.reference")
         wire("U10.out", "U11.noninverting"); wire("U2.out", "U11.inverting")
-        addPart("R21", "resistor", ["1", "2"], 1000, x: 180, y: 560)
-        addPart("DL8", "led", ["anode", "cathode"], x: 280, y: 560)
-        wire("U11.out", "R21.1"); wire("R21.2", "DL8.anode"); wire("DL8.cathode", "GND.reference")
-        addPart("CB11", "capacitor", ["1", "2"], 100e-9, x: 40, y: 660)
-        wire("CB11.1", "U1.out"); wire("CB11.2", "GND.reference")
-
-        if id == "scale-85-industrial" {
-            return (comps, wires)
-        }
+        addLED("R21", "DL8", from: "U11.out", rx: 180, ry: 560, lx: 280, ly: 560)
+        addBypass("CB11", rail: "U1.out", x: 40, y: 660)
+        if id == "scale-85-industrial" { return (comps, wires) }
 
         // 121-Part Tri-Channel Mixed-SMD Extension: 3rd Display Channel + 3rd Analog Channel + 10-LED Telemetry Bank
-        addPart("U12", "decade-counter", ["clk", "reset", "enable", "q0", "q1", "q2", "q3", "vcc", "gnd"], x: 560, y: 840)
-        wire("U12.vcc", "U1.out"); wire("U12.gnd", "GND.reference"); wire("U8.q3", "U12.clk")
-        wire("SW1.2", "U12.enable"); wire("SW2.2", "U12.reset")
-        addPart("CB12", "capacitor", ["1", "2"], 100e-9, x: 560, y: 960)
-        wire("CB12.1", "U1.out"); wire("CB12.2", "GND.reference")
-
-        addPart("U13", "bcd-decoder", ["b0", "b1", "b2", "b3", "a", "b", "c", "d", "e", "f", "g", "vcc", "gnd"], x: 780, y: 840)
-        wire("U13.vcc", "U1.out"); wire("U13.gnd", "GND.reference")
-        for bit in 0..<4 { wire("U12.q\(bit)", "U13.b\(bit)") }
-        addPart("CB13", "capacitor", ["1", "2"], 100e-9, x: 780, y: 960)
-        wire("CB13.1", "U1.out"); wire("CB13.2", "GND.reference")
-
-        addPart("DS3", "seven-segment", ["a", "b", "c", "d", "e", "f", "g", "common"], x: 1080, y: 840)
-        wire("DS3.common", "GND.reference")
-        for (idx, seg) in ["a", "b", "c", "d", "e", "f", "g"].enumerated() {
-            addPart("RSC\(idx+1)", "resistor", ["1", "2"], 1000, x: 940, y: 840 + Double(idx) * 40 - 120)
-            wire("U13.\(seg)", "RSC\(idx+1).1"); wire("RSC\(idx+1).2", "DS3.\(seg)")
-        }
-
-        addPart("U14", "opamp", ["noninverting", "inverting", "out", "vplus", "vminus"], x: -200, y: 880)
-        wire("U14.vplus", "U1.out"); wire("U14.vminus", "GND.reference"); wire("U14.noninverting", "GND.reference")
-        addPart("R30", "resistor", ["1", "2"], 10_000, x: -320, y: 880)
-        addPart("RF4", "resistor", ["1", "2"], 47_000, x: -200, y: 800)
-        addPart("CF4", "capacitor", ["1", "2"], 1e-9, x: -200, y: 740)
-        addPart("CB14", "capacitor", ["1", "2"], 100e-9, x: -200, y: 980)
-        wire("U10.out", "R30.1"); wire("R30.2", "U14.inverting")
-        wire("RF4.1", "U14.inverting"); wire("RF4.2", "U14.out")
-        wire("CF4.1", "U14.inverting"); wire("CF4.2", "U14.out")
-        wire("CB14.1", "U1.out"); wire("CB14.2", "GND.reference")
-
+        addDisplayChannel(ctr: "U12", dec: "U13", disp: "DS3", resPrefix: "RSC", clkFrom: "U8.q3", cbCtr: "CB12", cbDec: "CB13", y: 840, wireEnReset: true)
+        addOpAmpStage("U14", rIn: ("R30", "U10.out", 10_000, -320, 880), rF: "RF4", rFVal: 47_000, cF: "CF4", cFVal: 1e-9, cB: "CB14", x: -200, y: 880)
         for k in 1...10 {
-            addPart("RT\(k)", "resistor", ["1", "2"], 1000, x: 40 + Double(k) * 55, y: 960)
-            addPart("LT\(k)", "led", ["anode", "cathode"], x: 40 + Double(k) * 55, y: 1040)
+            let x = 40 + Double(k) * 55
             let drv = k <= 4 ? "U12.q\(k - 1)" : (k <= 8 ? "U8.q\(k - 5)" : "U14.out")
-            wire(drv, "RT\(k).1"); wire("RT\(k).2", "LT\(k).anode"); wire("LT\(k).cathode", "GND.reference")
+            addLED("RT\(k)", "LT\(k)", from: drv, rx: x, ry: 960, lx: x, ly: 1040)
         }
 
         return (comps, wires)
