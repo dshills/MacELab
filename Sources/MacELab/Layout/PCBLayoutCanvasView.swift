@@ -141,6 +141,9 @@ struct PCBLayoutCanvasView: View {
                             }
                         }
                         if !realisticPreview {
+                            if visibility.subsystemRooms && !store.pcbLayout.rooms.isEmpty {
+                                drawSubsystemRooms(in: &context, geom: geom)
+                            }
                             drawThermalHeatsinkIslands(in: &context, geom: geom, report: currentPhysics)
                             drawGalvanicIsolationBarrier(in: &context, geom: geom, report: currentPhysics)
                         }
@@ -730,6 +733,32 @@ struct PCBLayoutCanvasView: View {
                 .controlSize(.small)
             }
 
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Assembly Technology")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Picker("Assembly", selection: Binding(
+                    get: { store.pcbLayout.assemblyMode },
+                    set: { nextMode in
+                        store.mutatePCBLayout {
+                            $0.assemblyMode = nextMode
+                            $0.isUserCustomized = false
+                        }
+                        store.autoOptimizePCB(strategy: .balanced)
+                    }
+                )) {
+                    ForEach(PCBAssemblyMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                Text(store.pcbLayout.assemblyMode.subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Width (mm)").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -754,6 +783,12 @@ struct PCBLayoutCanvasView: View {
             Toggle("M3 Corner Mounting Holes (3.2 mm drill)", isOn: Binding(
                 get: { store.pcbLayout.mountingHoles },
                 set: { v in store.mutatePCBLayout { $0.mountingHoles = v } }
+            ))
+            .font(.system(size: 12))
+
+            Toggle("Copper Teardrops (IPC-6012 pad/via fillets)", isOn: Binding(
+                get: { store.pcbLayout.teardropsEnabled },
+                set: { v in store.mutatePCBLayout { $0.teardropsEnabled = v } }
             ))
             .font(.system(size: 12))
 
@@ -1654,7 +1689,7 @@ struct PCBLayoutCanvasView: View {
             context.stroke(p, with: .color(baseColor.opacity(alpha)), style: StrokeStyle(lineWidth: wPx, lineCap: .round, lineJoin: .round))
 
             // Teardrop pad entry fillets at trace endpoints (reliability stress relief when zoomed in)
-            if geom.pxPerMM >= 7.0 {
+            if store.pcbLayout.teardropsEnabled && geom.pxPerMM >= 7.0 {
                 let endpoints: [(PCBPointMM, PCBPointMM)] = [
                     (tr.points[0], tr.points[1]),
                     (tr.points[tr.points.count - 1], tr.points[tr.points.count - 2])
@@ -1698,6 +1733,7 @@ struct PCBLayoutCanvasView: View {
                 case .signal:    return Color(red: 0.88, green: 0.74, blue: 0.34)
                 case .thermal:   return Color(red: 1.00, green: 0.58, blue: 0.20)
                 case .gndStitch: return Color(red: 0.32, green: 0.86, blue: 0.72)
+                case .fanout:    return Color(red: 0.42, green: 0.78, blue: 1.00)
                 }
             }()
             if !realisticPreview && via.purpose != .signal {
@@ -1713,7 +1749,35 @@ struct PCBLayoutCanvasView: View {
         }
     }
 
-    // MARK: - Thermal Camera, Copper Heatsink Islands, Matched Pairs & EMI Overlays
+    // MARK: - Thermal Camera, Copper Heatsink Islands, Subsystem Rooms, Matched Pairs & EMI Overlays
+
+    private func drawSubsystemRooms(in context: inout GraphicsContext, geom: PCBGeometry) {
+        for room in store.pcbLayout.rooms {
+            let tl = geom.mmToScreen(PCBPointMM(x: room.xMM, y: room.yMM))
+            let br = geom.mmToScreen(PCBPointMM(x: room.xMM + room.widthMM, y: room.yMM + room.heightMM))
+            let rect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+            guard rect.width > 12 && rect.height > 12 else { continue }
+            let tint: Color = {
+                switch room.domainTag {
+                case "power":   return Color(red: 0.98, green: 0.64, blue: 0.20)
+                case "analog":  return Color(red: 0.22, green: 0.84, blue: 0.68)
+                case "digital": return Color(red: 0.42, green: 0.66, blue: 1.00)
+                case "drive":   return Color(red: 0.96, green: 0.38, blue: 0.42)
+                default:        return Color.secondary
+                }
+            }()
+            let rr = Path(roundedRect: rect, cornerRadius: 6)
+            context.fill(rr, with: .color(tint.opacity(viewMode == .emi ? 0.08 : 0.035)))
+            context.stroke(rr, with: .color(tint.opacity(viewMode == .emi ? 0.48 : 0.24)), style: StrokeStyle(lineWidth: 1.0, dash: [5, 4]))
+            context.draw(
+                Text(room.name.uppercased())
+                    .font(.system(size: 8.0, weight: .bold, design: .monospaced))
+                    .foregroundStyle(tint.opacity(viewMode == .emi ? 0.92 : 0.62)),
+                at: CGPoint(x: rect.minX + 6, y: rect.minY + 4),
+                anchor: .topLeading
+            )
+        }
+    }
 
     private func drawGalvanicIsolationBarrier(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
         guard let isoXMM = report.isolationBarrierXMM else { return }
@@ -2104,6 +2168,17 @@ struct PCBLayoutCanvasView: View {
                 metricChip("GND Fence", value: "\(report.gndStitchViaCount)")
             }
 
+            HStack(spacing: 12) {
+                metricChip("Microstrip Z₀", value: String(format: "%.0f Ω", report.impedanceSummary.outerMicrostripZ0Ohm))
+                metricChip("Diff Zdiff", value: String(format: "%.0f Ω", report.impedanceSummary.differentialZdiffOhm))
+                if let worstPI = report.powerIntegrityMetrics.first {
+                    metricChip("Max IR Drop", value: String(format: "%.1f mV", worstPI.voltageDropMV))
+                }
+                if report.fanoutViaCount > 0 {
+                    metricChip("SMD Fanout", value: "\(report.fanoutViaCount)")
+                }
+            }
+
             Divider()
 
             if report.findings.isEmpty {
@@ -2339,12 +2414,18 @@ struct PCBLayoutCanvasView: View {
             // Silkscreen reference designator (tagged [B] when mounted on Back side)
             if showSilk {
                 let refLabel = isBack ? "\(comp.id) [B]" : comp.id
+                let labelPos: CGPoint = {
+                    if let off = effective.silkscreenOffsetMM {
+                        return geom.mmToScreen(PCBPointMM(x: effective.xMM + off.x, y: effective.yMM + off.y))
+                    }
+                    return CGPoint(x: center.x, y: bodyRect.minY - 6)
+                }()
                 context.draw(
                     Text(refLabel)
-                        .font(.system(size: max(8.5, min(12.5, geom.pxPerMM * 1.1)), weight: .bold, design: .monospaced))
+                        .font(.system(size: max(8.0, min(12.0, geom.pxPerMM * 1.05)), weight: .bold, design: .monospaced))
                         .foregroundStyle(silkColor),
-                    at: CGPoint(x: center.x, y: bodyRect.minY - 4),
-                    anchor: .bottom
+                    at: labelPos,
+                    anchor: .center
                 )
             }
         }

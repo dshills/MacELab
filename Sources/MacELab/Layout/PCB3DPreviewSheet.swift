@@ -20,6 +20,7 @@ struct PCB3DCanvasView: View {
     @State private var cameraRequestToken: Int = 0
     @State private var autoSpin = false
     @State private var thermalMode = false
+    @State private var xRayMode = false
 
     private var physicsReport: PCBPhysicsReport {
         PCBPhysicsAnalyzer.analyze(layout: store.pcbLayout, snapshot: store.snapshot)
@@ -52,6 +53,7 @@ struct PCB3DCanvasView: View {
                     ledBrightness: ledBrightnessMap,
                     thermalGrid: report.thermalGrid,
                     thermalMode: thermalMode,
+                    xRayMode: xRayMode,
                     cameraPreset: cameraPreset,
                     cameraRequestToken: cameraRequestToken,
                     autoSpin: autoSpin,
@@ -69,7 +71,9 @@ struct PCB3DCanvasView: View {
                                 .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                             Text(thermalMode
                                  ? "· Thermal IR · Peak \(Int(report.maxBoardTempC.rounded())) °C · Score \(report.overallScore)/100"
-                                 : "· 1.6 mm FR-4 · \(store.pcbLayout.solderMask.rawValue) · Score \(report.overallScore)/100")
+                                 : (xRayMode
+                                    ? "· X-Ray \(store.pcbLayout.stackup.shortLabel) Stackup · Z₀ \(Int(report.impedanceSummary.outerMicrostripZ0Ohm.rounded())) Ω · Score \(report.overallScore)/100"
+                                    : "· \(store.pcbLayout.stackup.shortLabel) 1.6 mm FR-4 · \(store.pcbLayout.solderMask.rawValue) · Score \(report.overallScore)/100"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
@@ -162,6 +166,7 @@ struct PCB3DCanvasView: View {
 
             Button {
                 thermalMode.toggle()
+                if thermalMode { xRayMode = false }
             } label: {
                 Label(thermalMode ? "Thermal IR: ON" : "Thermal IR", systemImage: "flame.fill")
                     .font(.system(size: 11.5, weight: .semibold))
@@ -171,6 +176,19 @@ struct PCB3DCanvasView: View {
             .foregroundStyle(thermalMode ? .white : .primary)
             .controlSize(.small)
             .help("Toggle 3D Infrared Thermal Camera heatmap on the FR-4 board")
+
+            Button {
+                xRayMode.toggle()
+                if xRayMode { thermalMode = false }
+            } label: {
+                Label(xRayMode ? "X-Ray: ON" : "X-Ray", systemImage: "square.stack.3d.up.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(xRayMode ? Color(red: 0.42, green: 0.60, blue: 0.98) : palette.surfaceSubtle)
+            .foregroundStyle(xRayMode ? .white : .primary)
+            .controlSize(.small)
+            .help("See through the FR-4 core to inspect internal 4-Layer & 6-Layer copper planes and traces")
 
             Spacer()
 
@@ -230,6 +248,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
     let ledBrightness: [String: Double]
     let thermalGrid: PCBThermalGrid
     let thermalMode: Bool
+    let xRayMode: Bool
     let cameraPreset: PCB3DCanvasView.CameraPreset
     let cameraRequestToken: Int
     let autoSpin: Bool
@@ -250,6 +269,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         var lastGeometrySignature: String = ""
         var lastMask: SolderMaskFinish?
         var lastThermalMode: Bool?
+        var lastXRayMode: Bool?
         var lastThermalKey: String = ""
         var lastCameraToken: Int = -1
         var lastAutoSpin: Bool = false
@@ -303,22 +323,32 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             scene.rootNode.addChildNode(cameraNode)
         }
 
-        func applySolderMask(_ finish: SolderMaskFinish, thermalMode: Bool, grid: PCBThermalGrid) {
+        func applySolderMask(_ finish: SolderMaskFinish, thermalMode: Bool, xRayMode: Bool, grid: PCBThermalGrid) {
             let tKey = thermalMode ? "\(grid.cols)x\(grid.rows):\(Int(grid.maxTempC.rounded()))" : "off"
-            guard lastMask != finish || lastThermalMode != thermalMode || lastThermalKey != tKey else { return }
+            guard lastMask != finish || lastThermalMode != thermalMode || lastXRayMode != xRayMode || lastThermalKey != tKey else { return }
             lastMask = finish
             lastThermalMode = thermalMode
+            lastXRayMode = xRayMode
             lastThermalKey = tKey
             let c = finish.rgb
             SCNTransaction.begin()
             SCNTransaction.animationDuration = 0.20
-            if thermalMode, let tex = makeThermalTexture(grid: grid) {
+            if xRayMode {
+                maskMat.diffuse.contents = NSColor(red: 0.08, green: 0.22, blue: 0.28, alpha: 1.0)
+                maskMat.emission.contents = NSColor.black
+                maskMat.emission.intensity = 0.0
+                maskMat.transparency = 0.20
+                copperTopMat.diffuse.contents = NSColor(red: 0.96, green: 0.36, blue: 0.32, alpha: 1.0)
+                copperBotMat.diffuse.contents = NSColor(red: 0.28, green: 0.66, blue: 1.00, alpha: 1.0)
+            } else if thermalMode, let tex = makeThermalTexture(grid: grid) {
+                maskMat.transparency = 1.0
                 maskMat.diffuse.contents = tex
                 maskMat.emission.contents = tex
                 maskMat.emission.intensity = 0.42
                 copperTopMat.diffuse.contents = NSColor(red: 0.96, green: 0.86, blue: 0.65, alpha: 0.85)
                 copperBotMat.diffuse.contents = NSColor(red: 0.72, green: 0.84, blue: 0.96, alpha: 0.75)
             } else {
+                maskMat.transparency = 1.0
                 maskMat.diffuse.contents = NSColor(red: c.r, green: c.g, blue: c.b, alpha: 1.0)
                 maskMat.emission.contents = NSColor.black
                 maskMat.emission.intensity = 0.0
@@ -390,17 +420,17 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             }
         }
 
-        func geometrySignature(layout: PCBLayout, components: [ComponentModel]) -> String {
+        func geometrySignature(layout: PCBLayout, components: [ComponentModel], xRayMode: Bool) -> String {
             let plSig = layout.placements.map { "\($0.componentID):\($0.xMM):\($0.yMM):\($0.rotationDeg):\($0.footprintStyle.rawValue):\($0.side.rawValue)" }.joined(separator: ";")
             let trList = layout.traces.map { "\($0.id):\($0.layer.rawValue):\($0.widthMM):\($0.points.count)" }.joined(separator: ",")
             let viaList = layout.vias.map { "\($0.id):\($0.xMM):\($0.yMM)" }.joined(separator: ",")
-            let trSig = "\(layout.widthMM)-\(layout.heightMM)-\(layout.mountingHoles)-\(layout.groundPourEnabled)-\(trList)-\(viaList)"
+            let trSig = "\(layout.widthMM)-\(layout.heightMM)-\(layout.stackup.rawValue)-\(xRayMode)-\(layout.mountingHoles)-\(layout.groundPourEnabled)-\(trList)-\(viaList)"
             let compSig = components.map { "\($0.id):\($0.kind):\($0.value ?? 0)" }.joined(separator: ",")
             return "\(trSig)|\(plSig)|\(compSig)"
         }
 
-        func rebuildBoardGeometryIfNeeded(layout: PCBLayout, components: [ComponentModel], ledBrightness: [String: Double]) {
-            let sig = geometrySignature(layout: layout, components: components)
+        func rebuildBoardGeometryIfNeeded(layout: PCBLayout, components: [ComponentModel], ledBrightness: [String: Double], xRayMode: Bool) {
+            let sig = geometrySignature(layout: layout, components: components, xRayMode: xRayMode)
             guard sig != lastGeometrySignature else { return }
             lastGeometrySignature = sig
 
@@ -459,12 +489,35 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 }
             }
 
-            // Raised Copper Traces
+            // Raised Outer Copper Traces + Internal 4L/6L Copper Planes & Traces (visible in X-Ray Stackup mode!)
             let topZ = thickness * 0.5 + 0.006
             let botZ = -(thickness * 0.5 + 0.006)
-            for tr in layout.traces where tr.points.count >= 2 && tr.layer.isOuter {
-                let z = tr.layer == .frontCopper ? topZ : botZ
-                let mat = tr.layer == .frontCopper ? copperTopMat : copperBotMat
+            let innerIn2Mat = SCNMaterial(); innerIn2Mat.diffuse.contents = NSColor(red: 0.98, green: 0.72, blue: 0.22, alpha: 1.0); innerIn2Mat.emission.contents = NSColor(red: 0.45, green: 0.30, blue: 0.05, alpha: 1.0)
+            let innerIn3Mat = SCNMaterial(); innerIn3Mat.diffuse.contents = NSColor(red: 0.76, green: 0.46, blue: 1.00, alpha: 1.0); innerIn3Mat.emission.contents = NSColor(red: 0.32, green: 0.14, blue: 0.45, alpha: 1.0)
+            let innerIn4Mat = SCNMaterial(); innerIn4Mat.diffuse.contents = NSColor(red: 1.00, green: 0.52, blue: 0.22, alpha: 1.0); innerIn4Mat.emission.contents = NSColor(red: 0.45, green: 0.18, blue: 0.04, alpha: 1.0)
+
+            if xRayMode && layout.stackup.hasDedicatedGroundPlane && layout.groundPourEnabled {
+                let gndPlane = SCNBox(width: bw - 0.18, height: 0.004, length: bh - 0.18, chamferRadius: 0)
+                let gMat = SCNMaterial()
+                gMat.diffuse.contents = NSColor(red: 0.18, green: 0.82, blue: 0.62, alpha: 1.0)
+                gMat.transparency = 0.22
+                gndPlane.materials = [gMat]
+                let gNode = SCNNode(geometry: gndPlane)
+                gNode.position = SCNVector3(0, thickness * 0.26, 0)
+                boardRoot.addChildNode(gNode)
+            }
+
+            for tr in layout.traces where tr.points.count >= 2 && (tr.layer.isOuter || xRayMode) {
+                let (z, mat): (CGFloat, SCNMaterial) = {
+                    switch tr.layer {
+                    case .frontCopper:  return (topZ, copperTopMat)
+                    case .backCopper:   return (botZ, copperBotMat)
+                    case .innerGround:  return (thickness * 0.26, innerIn2Mat)
+                    case .innerPower:   return (layout.stackup == .sixLayer ? thickness * 0.08 : -thickness * 0.22, innerIn2Mat)
+                    case .innerSignal3: return (-thickness * 0.08, innerIn3Mat)
+                    case .innerPower4:  return (-thickness * 0.26, innerIn4Mat)
+                    }
+                }()
                 let w = max(0.022, CGFloat(tr.widthMM) * s)
                 for i in 0..<(tr.points.count - 1) {
                     let a = tr.points[i], b = tr.points[i + 1]
@@ -588,32 +641,104 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     ledMat.roughness.contents = 0.18
                     ledMaterials[comp.id] = ledMat
 
-                    let stem = SCNCylinder(radius: 0.24, height: 0.55)
-                    stem.materials = [ledMat]
-                    let sn = SCNNode(geometry: stem); sn.position = SCNVector3(0, 0.275, 0)
-                    compNode.addChildNode(sn)
-                    let dome = SCNSphere(radius: 0.24)
-                    dome.materials = [ledMat]
-                    let dn = SCNNode(geometry: dome); dn.position = SCNVector3(0, 0.55, 0)
-                    compNode.addChildNode(dn)
+                    if pl.footprintStyle == .smd {
+                        let base = SCNBox(width: 0.22, height: 0.07, length: 0.13, chamferRadius: 0.01)
+                        let wm = SCNMaterial(); wm.diffuse.contents = NSColor(white: 0.90, alpha: 1)
+                        base.materials = [wm]
+                        let bn = SCNNode(geometry: base); bn.position = SCNVector3(0, 0.035, 0)
+                        compNode.addChildNode(bn)
+                        let lens = SCNBox(width: 0.13, height: 0.06, length: 0.11, chamferRadius: 0.02)
+                        lens.materials = [ledMat]
+                        let ln = SCNNode(geometry: lens); ln.position = SCNVector3(0, 0.09, 0)
+                        compNode.addChildNode(ln)
+                    } else {
+                        let stem = SCNCylinder(radius: 0.24, height: 0.55)
+                        stem.materials = [ledMat]
+                        let sn = SCNNode(geometry: stem); sn.position = SCNVector3(0, 0.275, 0)
+                        compNode.addChildNode(sn)
+                        let dome = SCNSphere(radius: 0.24)
+                        dome.materials = [ledMat]
+                        let dn = SCNNode(geometry: dome); dn.position = SCNVector3(0, 0.55, 0)
+                        compNode.addChildNode(dn)
+                    }
 
                 case .radialCapacitor, .ceramicCapacitor:
-                    let isElec = (comp.value ?? 1e-6) >= 1e-6
-                    let cyl = SCNCylinder(radius: isElec ? 0.26 : 0.18, height: isElec ? 0.68 : 0.28)
-                    let cm = SCNMaterial()
-                    cm.diffuse.contents = isElec ? NSColor(red: 0.10, green: 0.22, blue: 0.44, alpha: 1) : NSColor(red: 0.85, green: 0.55, blue: 0.22, alpha: 1)
-                    cyl.materials = [cm, silverMat, cm]
-                    let cn = SCNNode(geometry: cyl); cn.position = SCNVector3(0, isElec ? 0.34 : 0.14, 0)
-                    compNode.addChildNode(cn)
+                    if pl.footprintStyle == .smd {
+                        // Realistic 0805 MLCC Ceramic Chip Capacitor with silver end-caps!
+                        let body = SCNBox(width: 0.15, height: 0.085, length: 0.125, chamferRadius: 0.01)
+                        let cm = SCNMaterial(); cm.diffuse.contents = NSColor(red: 0.72, green: 0.54, blue: 0.34, alpha: 1)
+                        body.materials = [cm]
+                        let cn = SCNNode(geometry: body); cn.position = SCNVector3(0, 0.045, 0)
+                        compNode.addChildNode(cn)
+                        for ex in [-0.095, 0.095] as [CGFloat] {
+                            let cap = SCNBox(width: 0.045, height: 0.09, length: 0.13, chamferRadius: 0.008)
+                            cap.materials = [silverMat]
+                            let en = SCNNode(geometry: cap); en.position = SCNVector3(ex, 0.046, 0)
+                            compNode.addChildNode(en)
+                        }
+                    } else {
+                        let isElec = (comp.value ?? 1e-6) >= 1e-6
+                        let cyl = SCNCylinder(radius: isElec ? 0.26 : 0.18, height: isElec ? 0.68 : 0.28)
+                        let cm = SCNMaterial()
+                        cm.diffuse.contents = isElec ? NSColor(red: 0.10, green: 0.22, blue: 0.44, alpha: 1) : NSColor(red: 0.85, green: 0.55, blue: 0.22, alpha: 1)
+                        cyl.materials = [cm, silverMat, cm]
+                        let cn = SCNNode(geometry: cyl); cn.position = SCNVector3(0, isElec ? 0.34 : 0.14, 0)
+                        compNode.addChildNode(cn)
+                    }
 
                 case .dipIC, .sevenSegment:
-                    let icBox = SCNBox(width: CGFloat(fp.bodyWidthMM) * s, height: 0.34, length: CGFloat(fp.bodyHeightMM) * s, chamferRadius: 0.03)
+                    let isSOIC = pl.footprintStyle == .smd && fp.artwork == .dipIC
+                    let icH: CGFloat = isSOIC ? 0.15 : 0.34
+                    let icBox = SCNBox(width: CGFloat(fp.bodyWidthMM) * s, height: icH, length: CGFloat(fp.bodyHeightMM) * s, chamferRadius: isSOIC ? 0.015 : 0.03)
                     let icMat = SCNMaterial()
                     icMat.diffuse.contents = NSColor(red: 0.11, green: 0.12, blue: 0.14, alpha: 1)
                     icMat.roughness.contents = 0.65
                     icBox.materials = [icMat]
-                    let icNode = SCNNode(geometry: icBox); icNode.position = SCNVector3(0, 0.19, 0)
+                    let icNode = SCNNode(geometry: icBox); icNode.position = SCNVector3(0, isSOIC ? 0.085 : 0.19, 0)
                     compNode.addChildNode(icNode)
+                    if isSOIC {
+                        for pad in fp.pads {
+                            let lead = SCNBox(width: 0.045, height: 0.06, length: 0.10, chamferRadius: 0.005)
+                            lead.materials = [silverMat]
+                            let ln = SCNNode(geometry: lead)
+                            ln.position = SCNVector3(CGFloat(pad.xMM) * s, 0.035, CGFloat(pad.yMM) * s * 0.88)
+                            compNode.addChildNode(ln)
+                        }
+                    }
+
+                case .diode:
+                    if pl.footprintStyle == .smd {
+                        let sma = SCNBox(width: 0.42, height: 0.18, length: 0.25, chamferRadius: 0.02)
+                        let dm = SCNMaterial(); dm.diffuse.contents = NSColor(red: 0.11, green: 0.12, blue: 0.14, alpha: 1)
+                        sma.materials = [dm]
+                        let sn = SCNNode(geometry: sma); sn.position = SCNVector3(0, 0.095, 0)
+                        compNode.addChildNode(sn)
+                        let band = SCNBox(width: 0.06, height: 0.185, length: 0.255, chamferRadius: 0.005)
+                        band.materials = [silverMat]
+                        let bn = SCNNode(geometry: band); bn.position = SCNVector3(0.13, 0.095, 0)
+                        compNode.addChildNode(bn)
+                    } else {
+                        let box = SCNBox(width: 0.48, height: 0.22, length: 0.22, chamferRadius: 0.08)
+                        let dm = SCNMaterial(); dm.diffuse.contents = NSColor(red: 0.12, green: 0.13, blue: 0.15, alpha: 1)
+                        box.materials = [dm]
+                        let dn = SCNNode(geometry: box); dn.position = SCNVector3(0, 0.16, 0)
+                        compNode.addChildNode(dn)
+                    }
+
+                case .inductor:
+                    if pl.footprintStyle == .smd {
+                        let core = SCNBox(width: 0.58, height: 0.34, length: 0.58, chamferRadius: 0.05)
+                        let fm = SCNMaterial(); fm.diffuse.contents = NSColor(red: 0.22, green: 0.23, blue: 0.26, alpha: 1); fm.roughness.contents = 0.72
+                        core.materials = [fm]
+                        let cn = SCNNode(geometry: core); cn.position = SCNVector3(0, 0.17, 0)
+                        compNode.addChildNode(cn)
+                    } else {
+                        let coil = SCNCylinder(radius: 0.18, height: 0.56)
+                        let fm = SCNMaterial(); fm.diffuse.contents = NSColor(red: 0.20, green: 0.46, blue: 0.38, alpha: 1)
+                        coil.materials = [fm]
+                        let cn = SCNNode(geometry: coil); cn.position = SCNVector3(0, 0.20, 0); cn.eulerAngles = SCNVector3(0, 0, Float.pi / 2)
+                        compNode.addChildNode(cn)
+                    }
 
                 case .tactileButton, .slideSwitch:
                     let base = SCNBox(width: 0.58, height: 0.26, length: 0.58, chamferRadius: 0.03)
@@ -641,22 +766,36 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
                 case .to92Transistor, .to220Power:
                     let isPower = fp.artwork == .to220Power
-                    let body = SCNBox(width: isPower ? 0.95 : 0.44, height: isPower ? 0.88 : 0.46, length: isPower ? 0.36 : 0.32, chamferRadius: 0.04)
-                    let tm = SCNMaterial(); tm.diffuse.contents = NSColor(red: 0.12, green: 0.13, blue: 0.15, alpha: 1)
-                    body.materials = [tm]
-                    let bn = SCNNode(geometry: body); bn.position = SCNVector3(0, isPower ? 0.56 : 0.34, 0)
-                    compNode.addChildNode(bn)
-                    if isPower {
-                        let tab = SCNBox(width: 0.95, height: 0.42, length: 0.10, chamferRadius: 0.01)
-                        tab.materials = [silverMat]
-                        let tn = SCNNode(geometry: tab); tn.position = SCNVector3(0, 1.15, -0.13)
-                        compNode.addChildNode(tn)
-                    }
-                    for lx in [-0.254, 0.0, 0.254] as [CGFloat] {
-                        let leg = SCNCylinder(radius: 0.025, height: 0.24)
-                        leg.materials = [silverMat]
-                        let ln = SCNNode(geometry: leg); ln.position = SCNVector3(lx, 0.12, 0)
-                        compNode.addChildNode(ln)
+                    if pl.footprintStyle == .smd {
+                        let body = SCNBox(width: isPower ? 0.62 : 0.28, height: isPower ? 0.22 : 0.11, length: isPower ? 0.54 : 0.16, chamferRadius: 0.02)
+                        let tm = SCNMaterial(); tm.diffuse.contents = NSColor(red: 0.12, green: 0.13, blue: 0.15, alpha: 1)
+                        body.materials = [tm]
+                        let bn = SCNNode(geometry: body); bn.position = SCNVector3(0, isPower ? 0.115 : 0.06, isPower ? 0.04 : 0)
+                        compNode.addChildNode(bn)
+                        if isPower {
+                            let tab = SCNBox(width: 0.52, height: 0.08, length: 0.22, chamferRadius: 0.01)
+                            tab.materials = [silverMat]
+                            let tn = SCNNode(geometry: tab); tn.position = SCNVector3(0, 0.045, -0.22)
+                            compNode.addChildNode(tn)
+                        }
+                    } else {
+                        let body = SCNBox(width: isPower ? 0.95 : 0.44, height: isPower ? 0.88 : 0.46, length: isPower ? 0.36 : 0.32, chamferRadius: 0.04)
+                        let tm = SCNMaterial(); tm.diffuse.contents = NSColor(red: 0.12, green: 0.13, blue: 0.15, alpha: 1)
+                        body.materials = [tm]
+                        let bn = SCNNode(geometry: body); bn.position = SCNVector3(0, isPower ? 0.56 : 0.34, 0)
+                        compNode.addChildNode(bn)
+                        if isPower {
+                            let tab = SCNBox(width: 0.95, height: 0.42, length: 0.10, chamferRadius: 0.01)
+                            tab.materials = [silverMat]
+                            let tn = SCNNode(geometry: tab); tn.position = SCNVector3(0, 1.15, -0.13)
+                            compNode.addChildNode(tn)
+                        }
+                        for lx in [-0.254, 0.0, 0.254] as [CGFloat] {
+                            let leg = SCNCylinder(radius: 0.025, height: 0.24)
+                            leg.materials = [silverMat]
+                            let ln = SCNNode(geometry: leg); ln.position = SCNVector3(lx, 0.12, 0)
+                            compNode.addChildNode(ln)
+                        }
                     }
 
                 default:
@@ -695,8 +834,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             ? NSColor(red: 0.045, green: 0.068, blue: 0.085, alpha: 1.0)
             : NSColor(red: 0.92, green: 0.94, blue: 0.96, alpha: 1.0)
 
-        coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, grid: thermalGrid)
-        coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness)
+        coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)
+        coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness, xRayMode: xRayMode)
         coord.applyCameraPreset(cameraPreset, animated: false, in: view)
         coord.lastCameraToken = cameraRequestToken
         coord.applyAutoSpin(autoSpin)
@@ -710,8 +849,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             : NSColor(red: 0.92, green: 0.94, blue: 0.96, alpha: 1.0)
 
         // Incremental updates ONLY — never replaces nsView.scene or resets user camera orbit!
-        coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, grid: thermalGrid)
-        coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness)
+        coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)
+        coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness, xRayMode: xRayMode)
         coord.updateLEDs(ledBrightness)
         coord.applyAutoSpin(autoSpin)
 

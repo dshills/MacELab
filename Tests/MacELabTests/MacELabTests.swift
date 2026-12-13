@@ -2018,5 +2018,90 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(hardErr85.isEmpty, "85-part 6-Layer PCB must have 0 hard DRC errors, got: \(hardErr85.map(\.title))")
         XCTAssertTrue(unrouted85.isEmpty, "85-part 6-Layer PCB must have 0 unrouted airwires")
         XCTAssertGreaterThanOrEqual(rep85.overallScore, 85, "85-part 6-Layer industrial PCB should score ≥ 85/100, got \(rep85.overallScore)")
+
+        // 5. Engine v6 Ultimate Proof: 120-Part Mixed-SMD 6-Layer Industrial System + Full SMD Library + Rooms + Fanout Vias + PI/Z0!
+        //    Verify full SMD package catalog first
+        XCTAssertEqual(PhysicalFootprintLibrary.footprint(kind: "linear-regulator", terminals: ["in", "gnd", "out"], style: .smd).id, "TO-252_DPAK")
+        XCTAssertEqual(PhysicalFootprintLibrary.footprint(kind: "schottky", terminals: ["anode", "cathode"], style: .smd).id, "D_SMA_DO214AC")
+        XCTAssertEqual(PhysicalFootprintLibrary.footprint(kind: "inductor", terminals: ["1", "2"], style: .smd).id, "L_SMD_6x6")
+        XCTAssertEqual(PhysicalFootprintLibrary.footprint(kind: "led", terminals: ["anode", "cathode"], style: .smd).id, "LED_0805")
+        XCTAssertEqual(PhysicalFootprintLibrary.footprint(kind: "bcd-decoder", terminals: ["b0", "b1", "b2", "b3", "a", "b", "c", "d", "e", "f", "g", "vcc", "gnd", "lt", "bi", "le"], style: .smd).id, "SOIC-16")
+
+        // Extend the 84-part industrial system with a 3rd Digital Display Channel + 3rd Analog Conditioning Channel + Status Bank -> 120 physical parts!
+        addPart("U12", "decade-counter", ["clk", "reset", "enable", "q0", "q1", "q2", "q3", "vcc", "gnd"], x: 560, y: 840)
+        wire("U12.vcc", "U1.out"); wire("U12.gnd", "GND.reference"); wire("U8.q3", "U12.clk")
+        wire("SW1.2", "U12.enable"); wire("SW2.2", "U12.reset")
+        addPart("CB12", "capacitor", ["1", "2"], 100e-9, x: 560, y: 960)
+        wire("CB12.1", "U1.out"); wire("CB12.2", "GND.reference")
+
+        addPart("U13", "bcd-decoder", ["b0", "b1", "b2", "b3", "a", "b", "c", "d", "e", "f", "g", "vcc", "gnd"], x: 780, y: 840)
+        wire("U13.vcc", "U1.out"); wire("U13.gnd", "GND.reference")
+        for bit in 0..<4 { wire("U12.q\(bit)", "U13.b\(bit)") }
+        addPart("CB13", "capacitor", ["1", "2"], 100e-9, x: 780, y: 960)
+        wire("CB13.1", "U1.out"); wire("CB13.2", "GND.reference")
+
+        addPart("DS3", "seven-segment", ["a", "b", "c", "d", "e", "f", "g", "common"], x: 1080, y: 840)
+        wire("DS3.common", "GND.reference")
+        for (idx, seg) in ["a", "b", "c", "d", "e", "f", "g"].enumerated() {
+            addPart("RSC\(idx+1)", "resistor", ["1", "2"], 1000, x: 940, y: 840 + Double(idx) * 40 - 120)
+            wire("U13.\(seg)", "RSC\(idx+1).1"); wire("RSC\(idx+1).2", "DS3.\(seg)")
+        }
+
+        // 3rd Precision Analog Channel + 8-LED Telemetry Status Bank (+24 parts -> 120 physical parts total!)
+        addPart("U14", "opamp", ["noninverting", "inverting", "out", "vplus", "vminus"], x: -200, y: 880)
+        wire("U14.vplus", "U1.out"); wire("U14.vminus", "GND.reference"); wire("U14.noninverting", "GND.reference")
+        addPart("R30", "resistor", ["1", "2"], 10_000, x: -320, y: 880)
+        addPart("RF4", "resistor", ["1", "2"], 47_000, x: -200, y: 800)
+        addPart("CF4", "capacitor", ["1", "2"], 1e-9, x: -200, y: 740)
+        addPart("CB14", "capacitor", ["1", "2"], 100e-9, x: -200, y: 980)
+        wire("U10.out", "R30.1"); wire("R30.2", "U14.inverting")
+        wire("RF4.1", "U14.inverting"); wire("RF4.2", "U14.out")
+        wire("CF4.1", "U14.inverting"); wire("CF4.2", "U14.out")
+        wire("CB14.1", "U1.out"); wire("CB14.2", "GND.reference")
+
+        for k in 1...10 {
+            addPart("RT\(k)", "resistor", ["1", "2"], 1000, x: 40 + Double(k) * 55, y: 960)
+            addPart("LT\(k)", "led", ["anode", "cathode"], x: 40 + Double(k) * 55, y: 1040)
+            let drv = k <= 4 ? "U12.q\(k - 1)" : (k <= 8 ? "U8.q\(k - 5)" : "U14.out")
+            wire(drv, "RT\(k).1"); wire("RT\(k).2", "LT\(k).anode"); wire("LT\(k).cathode", "GND.reference")
+        }
+
+        var snap120 = snap85
+        snap120.components = comps
+        snap120.wires = wires
+        snap120.nets = nil
+
+        let pcb120 = PCBAutoLayoutEngine.autoOptimize(from: snap120, existing: nil, strategy: .balanced)
+        let drc120 = PCBDrcEngine.runDRC(layout: pcb120, snapshot: snap120)
+        let hardErr120 = drc120.filter { $0.severity == "error" }
+        let unrouted120 = PCBAutoLayoutEngine.computeRatsnest(layout: pcb120, snapshot: snap120)
+        let rep120 = PCBPhysicsAnalyzer.analyze(layout: pcb120, snapshot: snap120)
+        let smdCount120 = pcb120.placements.filter { $0.footprintStyle == .smd }.count
+        let back120 = pcb120.placements.filter { $0.side == .back }.count
+        let sigVias120 = pcb120.vias.filter { $0.purpose == .signal }.count
+        let cu120 = pcb120.traces.reduce(0.0) { $0 + $1.lengthMM }
+        print(String(
+            format: "[SCALE-120 MIXED-SMD] %@ | %d parts (%d SMD, %d back, %d rooms) | %.0fx%.0f mm | Score %d/100 (T:%d EMI:%d GND:%d Flow:%d DRC:%d) | %d traces (%.0f mm Cu) | Vias: %d sig, %d fanout | Z0=%.0fΩ | Findings: %@",
+            pcb120.stackup.shortLabel, pcb120.placements.count, smdCount120, back120, pcb120.rooms.count,
+            pcb120.widthMM, pcb120.heightMM,
+            rep120.overallScore, rep120.thermalScore, rep120.emiScore, rep120.groundIntegrityScore, rep120.signalFlowScore, rep120.manufacturabilityScore,
+            pcb120.traces.count, cu120, sigVias120, rep120.fanoutViaCount, rep120.impedanceSummary.outerMicrostripZ0Ohm,
+            rep120.findings.map(\.code).joined(separator: ",")
+        ))
+
+        XCTAssertGreaterThanOrEqual(pcb120.placements.count, 115, "Ultra-dense benchmark must have ≥ 115 physical parts")
+        XCTAssertEqual(pcb120.stackup, .sixLayer, "120-part industrial system must auto-engage 6-Layer stackup")
+        XCTAssertGreaterThanOrEqual(smdCount120, 60, "90+ part ultra-dense board must auto-engage Mixed SMD+THT packages")
+        XCTAssertGreaterThanOrEqual(pcb120.rooms.count, 3, "Multi-subsystem 120-part board must detect ≥ 3 functional Rooms")
+        XCTAssertGreaterThan(rep120.fanoutViaCount, 0, "6-Layer Mixed-SMD board must automatically drop SMD GND fanout vias")
+        XCTAssertTrue(pcb120.placements.allSatisfy { $0.silkscreenOffsetMM != nil }, "Every part must receive a de-clashed silkscreen coordinate")
+        XCTAssertFalse(rep120.powerIntegrityMetrics.isEmpty, "Power Integrity IR-drop analysis must evaluate active power rails")
+        XCTAssertGreaterThan(rep120.impedanceSummary.outerMicrostripZ0Ohm, 25.0)
+        XCTAssertNotNil(rep120.impedanceSummary.innerStriplineZ0Ohm, "6-Layer stackup must report inner stripline Z0 impedance")
+        let review120 = PCBPhysicsAnalyzer.designReviewMarkdown(title: "Scale120", layout: pcb120, snapshot: snap120)
+        XCTAssertTrue(review120.contains("Power Integrity") && review120.contains("Stackup Impedance") && review120.contains("Functional Subsystem Rooms"))
+        XCTAssertTrue(hardErr120.isEmpty, "120-part 6-Layer Mixed-SMD PCB must have 0 hard DRC errors, got: \(hardErr120.map(\.title))")
+        XCTAssertTrue(unrouted120.isEmpty, "120-part 6-Layer Mixed-SMD PCB must have 0 unrouted airwires")
+        XCTAssertGreaterThanOrEqual(rep120.overallScore, 85, "120-part 6-Layer Mixed-SMD industrial PCB should score ≥ 85/100, got \(rep120.overallScore)")
     }
 }

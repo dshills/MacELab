@@ -76,6 +76,15 @@ struct PCBDiffNetPair: Identifiable, Equatable, Sendable {
     let role: String
 }
 
+/// Automatically detected functional subsystem community ("Room") for hierarchical 2D floorplanning.
+struct PCBSubsystemCluster: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let domainTag: String // "power" | "analog" | "digital" | "drive" | "general"
+    let memberIDs: [String]
+    let targetStageX: Double
+}
+
 struct PCBTopologyPlan: Sendable {
     let archetype: PCBDesignArchetype
     let positiveRailNets: Set<String>
@@ -129,6 +138,8 @@ struct PCBTopologyPlan: Sendable {
     let busGroups: [PCBBusGroup]
     /// Complementary differential signal net pairs for coupled routing & length-match tracking.
     let diffNetPairs: [PCBDiffNetPair]
+    /// Functional circuit subsystems ("Rooms") automatically clustered from the signal netlist graph.
+    let subsystems: [PCBSubsystemCluster]
 
     static let empty = PCBTopologyPlan(
         archetype: .generalCircuit,
@@ -141,7 +152,7 @@ struct PCBTopologyPlan: Sendable {
         hasIsolationBarrier: false, barrierDeviceIDs: [], primarySideIDs: [], secondarySideIDs: [],
         switchNodeNetID: nil, magneticInductorIDs: [],
         alignedLEDBankIDs: [], alignedControlRowIDs: [], flybackPairs: [],
-        busGroups: [], diffNetPairs: []
+        busGroups: [], diffNetPairs: [], subsystems: []
     )
 }
 
@@ -1124,6 +1135,131 @@ enum PCBSignalFlowAnalyzer {
                 seenDiffNets.insert("\(pA)-\(pB)")
             }
         }
+        for op in physical where op.kind == "opamp" || op.kind == "comparator" {
+            if let pNet = netOf(op.id, "noninverting") ?? netOf(op.id, "in+"),
+               let nNet = netOf(op.id, "inverting") ?? netOf(op.id, "in-"),
+               pNet != nNet, !globalPowerNets.contains(pNet), !globalPowerNets.contains(nNet),
+               !seenDiffNets.contains("\(pNet)-\(nNet)") {
+                diffNetPairs.append(PCBDiffNetPair(posNetID: pNet, negNetID: nNet, role: "Analog Diff Input (\(op.id))"))
+                seenDiffNets.insert("\(pNet)-\(nNet)")
+            }
+        }
+
+        // 17. Automatic Functional Subsystem Community Detection ("Rooms") for Hierarchical 2D Floorplanning
+        var subsystems: [PCBSubsystemCluster] = []
+        if physical.count >= 16 {
+            let analogKinds: Set<String> = ["opamp", "comparator", "photodiode", "thermistor", "ldr", "sine-source", "instrumentation-amp"]
+            let digitalKinds: Set<String> = ["decade-counter", "binary-counter", "bcd-decoder", "seven-segment", "shift-register", "timer555", "timer-555", "d-flipflop", "jk-flipflop", "logic-and", "logic-or", "logic-not", "logic-nand", "logic-nor", "logic-xor"]
+            let powerKinds: Set<String> = ["linear-regulator", "ldo-regulator", "battery", "dc-source", "ac-source", "transformer"]
+            let driveKinds: Set<String> = ["hbridge", "dc-motor", "relay", "speaker"]
+
+            // Group parts into domain-pure connected communities (ignoring global power/GND rails)
+            var assigned: Set<String> = []
+            func seedCluster(name: String, tag: String, seeds: [String], expandHops: Int = 1) {
+                var members = Set(seeds.filter { !assigned.contains($0) })
+                guard !members.isEmpty else { return }
+                var frontier = members
+                for _ in 0..<expandHops {
+                    var nextF: Set<String> = []
+                    for m in frontier {
+                        for nb in (adj[m] ?? []) where !assigned.contains(nb) && !members.contains(nb) {
+                            if let c = compsByID[nb], ["resistor", "capacitor", "diode", "schottky", "zener", "led", "inductor"].contains(c.kind) {
+                                members.insert(nb)
+                                nextF.insert(nb)
+                            }
+                        }
+                    }
+                    frontier = nextF
+                }
+                if members.count >= 3 {
+                    let avgX = members.compactMap { stageX[$0] }.reduce(0, +) / Double(max(1, members.count))
+                    subsystems.append(PCBSubsystemCluster(
+                        id: "ROOM-\(subsystems.count + 1)",
+                        name: name,
+                        domainTag: tag,
+                        memberIDs: members.sorted(),
+                        targetStageX: avgX
+                    ))
+                    assigned.formUnion(members)
+                }
+            }
+
+            // Room A: Power & Regulation
+            let regSeeds = physical.filter { powerKinds.contains($0.kind) }.map(\.id)
+            if !regSeeds.isEmpty {
+                var pwrMembers = Set(regSeeds)
+                for b in tightBindings where pwrMembers.contains(b.anchorID) { pwrMembers.insert(b.partID) }
+                seedCluster(name: "Power & Supply", tag: "power", seeds: Array(pwrMembers), expandHops: 1)
+            }
+
+            // Room B: High-Current Drive / H-Bridge / Motor (when not a single monolithic Class-AB amp)
+            if !isAudioPowerAmp {
+                let driveSeeds = physical.filter { c in
+                    driveKinds.contains(c.kind) || (powerOutputDeviceIDs.contains(c.id) && !powerKinds.contains(c.kind))
+                }.map(\.id)
+                let hBridgeIDs = hBridgeLegs.flatMap { [$0.highID, $0.lowID] } + Array(hBridgeLoadIDs)
+                let combinedDrive = Array(Set(driveSeeds + hBridgeIDs)).filter { !assigned.contains($0) }
+                if combinedDrive.count >= 2 {
+                    seedCluster(name: "Power Drive", tag: "drive", seeds: combinedDrive, expandHops: 1)
+                }
+            }
+
+            // Room C: Precision Analog Front-End islands (grouped by signal connectivity)
+            var analogVisited: Set<String> = []
+            var analogCount = 0
+            for comp in physical where analogKinds.contains(comp.kind) && !assigned.contains(comp.id) && !analogVisited.contains(comp.id) {
+                var q = [comp.id]
+                var compGroup: Set<String> = [comp.id]
+                analogVisited.insert(comp.id)
+                var h = 0
+                while h < q.count {
+                    let u = q[h]; h += 1
+                    for nb in (adj[u] ?? []) where !assigned.contains(nb) && !compGroup.contains(nb) {
+                        guard let nc = compsByID[nb] else { continue }
+                        if analogKinds.contains(nc.kind) || ["resistor", "capacitor", "npn", "pnp"].contains(nc.kind) {
+                            compGroup.insert(nb)
+                            analogVisited.insert(nb)
+                            q.append(nb)
+                        }
+                    }
+                }
+                if compGroup.count >= 3 {
+                    analogCount += 1
+                    let title = analogCount == 1 ? "Analog Front-End" : "Analog Channel \(analogCount)"
+                    seedCluster(name: title, tag: "analog", seeds: Array(compGroup), expandHops: 0)
+                }
+            }
+
+            // Room D: Digital / Bus / Display channels (each bus chain or digital island becomes a clean Room!)
+            var digitalVisited: Set<String> = []
+            var digitalCount = 0
+            for comp in physical where digitalKinds.contains(comp.kind) && !assigned.contains(comp.id) && !digitalVisited.contains(comp.id) {
+                var q = [comp.id]
+                var compGroup: Set<String> = [comp.id]
+                digitalVisited.insert(comp.id)
+                var h = 0
+                while h < q.count {
+                    let u = q[h]; h += 1
+                    for nb in (adj[u] ?? []) where !assigned.contains(nb) && !compGroup.contains(nb) {
+                        guard let nc = compsByID[nb] else { continue }
+                        if digitalKinds.contains(nc.kind) || ["resistor", "capacitor", "led", "pushbutton", "switch"].contains(nc.kind) {
+                            // Keep separate 7-segment display channels as distinct Rooms if they only share a single clock/carry net!
+                            if nc.kind == "seven-segment" && compGroup.contains(where: { compsByID[$0]?.kind == "seven-segment" }) {
+                                continue
+                            }
+                            compGroup.insert(nb)
+                            digitalVisited.insert(nb)
+                            q.append(nb)
+                        }
+                    }
+                }
+                if compGroup.count >= 3 {
+                    digitalCount += 1
+                    let title = digitalCount == 1 ? "Digital & Display" : "Digital Channel \(digitalCount)"
+                    seedCluster(name: title, tag: "digital", seeds: Array(compGroup), expandHops: 0)
+                }
+            }
+        }
 
         return PCBTopologyPlan(
             archetype: archetype,
@@ -1154,7 +1290,8 @@ enum PCBSignalFlowAnalyzer {
             alignedControlRowIDs: alignedControlRowIDs,
             flybackPairs: flybackPairs,
             busGroups: busGroups,
-            diffNetPairs: diffNetPairs
+            diffNetPairs: diffNetPairs,
+            subsystems: subsystems
         )
     }
 }

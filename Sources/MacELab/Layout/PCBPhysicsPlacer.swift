@@ -113,9 +113,41 @@ enum PCBPhysicsPlacer {
         }
         let tightBoundSet: Set<Int> = Set(bindings.map(\.part))
 
+        // Resolve effective Assembly Technology Mode (Auto keeps classic THT < 90 parts and automatically engages Mixed SMD+THT on 90+ part ultra-dense boards!)
+        let effectiveAssembly: PCBAssemblyMode = {
+            if layout.assemblyMode != .auto { return layout.assemblyMode }
+            if physicalComps.count >= 90 { return .mixedSMT }
+            return .throughHole
+        }()
+        let smdEligibleMixedKinds: Set<String> = [
+            "resistor", "thermistor", "ldr", "diode", "schottky", "zener", "inductor",
+            "npn", "pnp", "njfet", "pjfet",
+            "opamp", "comparator", "timer555", "timer-555", "decade-counter", "binary-counter",
+            "bcd-decoder", "shift-register", "d-flipflop", "jk-flipflop", "t-flipflop",
+            "logic-and", "logic-or", "logic-not", "logic-nand", "logic-nor", "logic-xor", "logic-xnor",
+            "and-gate", "or-gate", "not-gate", "nand-gate", "nor-gate", "xor-gate", "schmitt-trigger"
+        ]
+        let smdExtraFullKinds: Set<String> = ["led", "nmos", "pmos", "linear-regulator", "ldo-regulator", "triac"]
+
+        func resolvedStyle(for comp: ComponentModel) -> FootprintStyle {
+            if let existing = existingStyles[comp.id], layout.isUserCustomized {
+                return existing
+            }
+            switch effectiveAssembly {
+            case .throughHole, .auto:
+                return existingStyles[comp.id] ?? .tht
+            case .mixedSMT:
+                if comp.kind == "capacitor" { return (comp.value ?? 0) <= 10.5e-6 ? .smd : .tht }
+                return smdEligibleMixedKinds.contains(comp.kind) ? .smd : .tht
+            case .fullSMD:
+                if comp.kind == "capacitor" { return (comp.value ?? 0) <= 47.5e-6 ? .smd : .tht }
+                return (smdEligibleMixedKinds.contains(comp.kind) || smdExtraFullKinds.contains(comp.kind)) ? .smd : .tht
+            }
+        }
+
         // Build part specifications enriched with signal-flow stage & multi-archetype physics metadata
         var parts: [PartSpec] = physicalComps.map { comp in
-            let style = existingStyles[comp.id] ?? .tht
+            let style = resolvedStyle(for: comp)
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: style)
             let domain = cls.componentDomains[comp.id] ?? .general
             let watts = cls.powerByComponentW[comp.id] ?? 0.015
@@ -216,8 +248,14 @@ enum PCBPhysicsPlacer {
             let extra = thermalExtra + dipBusExtra
             return acc + (p.fp.bodyWidthMM + channelMM + extra) * (p.fp.bodyHeightMM + channelMM + extra)
         }
-        // Rent's-Rule wire-congestion floor for high-pin-count (40..120+ part) complex boards
-        let padFactor: Double = layout.stackup == .sixLayer ? 48.0 : (layout.stackup == .fourLayer ? 56.0 : 68.0)
+        // Rent's-Rule wire-congestion floor for high-pin-count (40..150+ part) complex boards (scales tighter for SMD!)
+        let smdFraction = Double(parts.filter { $0.style == .smd }.count) / Double(max(1, parts.count))
+        if smdFraction >= 0.45 && (existing == nil || !(existing?.isUserCustomized ?? false)) {
+            // 0.22 mm (8.7 mil) signal trace gives exact ~50 Ω microstrip impedance on 6L FR-4 & clean 1.27 mm SOIC escape!
+            layout.defaultTraceWidthMM = layout.stackup == .sixLayer ? 0.22 : 0.25
+        }
+        let basePadFactor: Double = layout.stackup == .sixLayer ? 48.0 : (layout.stackup == .fourLayer ? 56.0 : 68.0)
+        let padFactor = basePadFactor * (1.0 - smdFraction * 0.30)
         let rentsFloorArea = Double(totalPads) * padFactor
         let targetArea = max(strategy == .compact ? 2600.0 : 3400.0, max(totalPaddedArea * areaMultiplier, rentsFloorArea))
         let needsWideAspect = topo.isAudioPowerAmp || topo.hasIsolationBarrier || topo.archetype == .motorHBridge || parts.count >= 16
@@ -225,8 +263,8 @@ enum PCBPhysicsPlacer {
         let idealW = ceil((sqrt(targetArea * aspect)) / 5.0) * 5.0
         let idealH = ceil((sqrt(targetArea / aspect)) / 5.0) * 5.0
         let minBoardW = topo.hasIsolationBarrier ? 85.0 : (strategy == .compact ? 55.0 : 65.0)
-        let boardW = max(minBoardW, min(280.0, idealW))
-        let boardH = max(strategy == .compact ? 42.0 : 50.0, min(200.0, idealH))
+        let boardW = max(minBoardW, min(320.0, idealW))
+        let boardH = max(strategy == .compact ? 42.0 : 50.0, min(220.0, idealH))
         layout.widthMM = boardW
         layout.heightMM = boardH
         layout.groundPourEnabled = true
@@ -279,10 +317,50 @@ enum PCBPhysicsPlacer {
             return (max(minX, min(maxX, gx)), max(minY, min(maxY, gy)))
         }
 
-        // 2. Stage 1 — Master-Designer Signal-Flow & Split-Rail Seeding
+        // 2. Stage 1 — Master-Designer Signal-Flow, Split-Rail & Hierarchical 2D Subsystem Room Floorplan Seeding
         var xs = [Double](repeating: boardW * 0.5, count: parts.count)
         var ys = [Double](repeating: midY, count: parts.count)
         var rots = [Int](repeating: 0, count: parts.count)
+
+        // Assign each detected Subsystem Room a clean 2D floorplan target center (Power top-left, Analog bottom-left, Drive top-center, Digital right lanes!)
+        var roomIndexByPart: [Int: Int] = [:]
+        var roomCenters: [(x: Double, y: Double)] = []
+        let useSubsystemFloorplan = topo.subsystems.count >= 2 && !topo.isSplitRail && !topo.isAudioPowerAmp && !topo.hasIsolationBarrier
+        if useSubsystemFloorplan {
+            var digitalSlot = 0
+            let digitalTotal = max(1, topo.subsystems.filter { $0.domainTag == "digital" }.count)
+            var analogSlot = 0
+            let analogTotal = max(1, topo.subsystems.filter { $0.domainTag == "analog" }.count)
+            for (rIdx, room) in topo.subsystems.enumerated() {
+                let rx: Double
+                let ry: Double
+                switch room.domainTag {
+                case "power":
+                    rx = marginX + usableW * 0.14
+                    ry = marginY + usableH * 0.22
+                case "drive":
+                    rx = marginX + usableW * 0.48
+                    ry = marginY + usableH * 0.20
+                case "analog":
+                    let frac = (Double(analogSlot) + 0.5) / Double(analogTotal)
+                    analogSlot += 1
+                    rx = marginX + usableW * (0.18 + frac * 0.22)
+                    ry = marginY + usableH * (0.58 + frac * 0.26)
+                case "digital":
+                    let frac = (Double(digitalSlot) + 0.5) / Double(digitalTotal)
+                    digitalSlot += 1
+                    rx = marginX + usableW * 0.72
+                    ry = marginY + usableH * (0.18 + frac * 0.64)
+                default:
+                    rx = marginX + usableW * room.targetStageX
+                    ry = midY
+                }
+                roomCenters.append((rx, ry))
+                for mID in room.memberIDs {
+                    if let idx = idToIdx[mID] { roomIndexByPart[idx] = rIdx }
+                }
+            }
+        }
 
         let minSY = parts.map(\.schematicY).min() ?? 0
         let maxSY = max(minSY + 1, parts.map(\.schematicY).max() ?? 100)
@@ -323,6 +401,11 @@ enum PCBPhysicsPlacer {
                     ty = marginY + usableH * (0.18 + ny * 0.64)
                 case .decoupling, .general:
                     ty = marginY + usableH * (0.18 + ny * 0.64)
+                }
+                if useSubsystemFloorplan, let rIdx = roomIndexByPart[i] {
+                    let rc = roomCenters[rIdx]
+                    tx = tx * 0.45 + rc.x * 0.55
+                    ty = ty * 0.35 + rc.y * 0.65
                 }
             }
 
@@ -461,6 +544,11 @@ enum PCBPhysicsPlacer {
                         fx[i] += (xs[parentIdx] - xs[i]) * 1.45
                         fy[i] += (ys[parentIdx] - ys[i]) * 1.45
                     }
+                    if useSubsystemFloorplan, let rIdx = roomIndexByPart[i] {
+                        let rc = roomCenters[rIdx]
+                        fx[i] += (rc.x - xs[i]) * 0.28
+                        fy[i] += (rc.y - ys[i]) * 0.34
+                    }
                 }
 
                 // Tight electrical/thermal/High-Z bindings (pulls op-amp RF/CF/RIN, regulator caps, SMPS hot loops right next to anchors!)
@@ -557,6 +645,14 @@ enum PCBPhysicsPlacer {
                     let d = hypot(xs[i] - xs[parentIdx], ys[i] - ys[parentIdx])
                     if d > 7.5 { cost += (d - 7.5) * 22.0 * emiWeight }
                     if d > 12.5 { cost += (d - 12.5) * 45.0 * emiWeight }
+                }
+                // Subsystem Room floorplan cohesion (keeps multi-subsystem boards organized in crisp engineering blocks!)
+                if useSubsystemFloorplan, let rIdx = roomIndexByPart[i] {
+                    let rc = roomCenters[rIdx]
+                    let dyRoom = abs(ys[i] - rc.y)
+                    if dyRoom > usableH * 0.18 {
+                        cost += (dyRoom - usableH * 0.18) * 1.65
+                    }
                 }
             }
 
@@ -944,7 +1040,20 @@ enum PCBPhysicsPlacer {
             mountCorners: mountCorners
         )
 
-        // 7. Stage 5 — Automatic Double-Sided Back-Side SMD Decoupling (for complex ≥ 28-part or compact boards!)
+        // 7a. Snug-slot any front-side decoupling capacitor that drifted > 12.5 mm from its parent IC during legalization
+        snugFrontDecouplingCaps(
+            placements: &placements,
+            parts: parts,
+            topo: topo,
+            boardW: boardW,
+            boardH: boardH,
+            marginX: marginX,
+            marginY: marginY,
+            mountCorners: mountCorners,
+            gap: clearanceGap
+        )
+
+        // 7b. Stage 5 — Automatic Double-Sided Back-Side SMD Decoupling (for complex ≥ 28-part or compact boards!)
         //    Moves congested bypass caps (> 10.5 mm from parent IC on Front) to Back-side 0805 SMD right beneath their IC!
         if parts.count >= 28 || strategy == .compact {
             placeBackSideSMDDecoupling(
@@ -959,8 +1068,211 @@ enum PCBPhysicsPlacer {
             )
         }
 
+        // 8. Stage 6 — Automatic Silkscreen Reference Designator De-Clashing (keeps R1/U4/C12 crisp & off all copper pads!)
+        deClashSilkscreen(
+            placements: &placements,
+            parts: parts,
+            boardW: boardW,
+            boardH: boardH,
+            mountCorners: mountCorners
+        )
+
+        // 9. Compute finalized 2D Subsystem Room Floorplan Boundaries for Canvas Overlay & Design Review
+        var rooms: [PCBSubsystemRoom] = []
+        let placementsByID = Dictionary(uniqueKeysWithValues: placements.map { ($0.componentID, $0) })
+        for sub in topo.subsystems {
+            var minRX = Double.greatestFiniteMagnitude, maxRX = -Double.greatestFiniteMagnitude
+            var minRY = Double.greatestFiniteMagnitude, maxRY = -Double.greatestFiniteMagnitude
+            var count = 0
+            for mID in sub.memberIDs {
+                guard let pl = placementsByID[mID], let idx = idToIdx[mID] else { continue }
+                let fp = PhysicalFootprintLibrary.footprint(for: parts[idx].comp, style: pl.footprintStyle)
+                let isRot = (abs(pl.rotationDeg) % 180) == 90
+                let hw = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5 + 2.2
+                let hh = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5 + 2.2
+                minRX = min(minRX, pl.xMM - hw); maxRX = max(maxRX, pl.xMM + hw)
+                minRY = min(minRY, pl.yMM - hh); maxRY = max(maxRY, pl.yMM + hh)
+                count += 1
+            }
+            if count >= 3 && maxRX > minRX && maxRY > minRY {
+                let rx = max(2.0, minRX)
+                let ry = max(2.0, minRY)
+                let rw = min(boardW - 2.0 - rx, maxRX - rx)
+                let rh = min(boardH - 2.0 - ry, maxRY - ry)
+                if rw > 4.0 && rh > 4.0 {
+                    rooms.append(PCBSubsystemRoom(
+                        id: sub.id,
+                        name: sub.name,
+                        domainTag: sub.domainTag,
+                        xMM: rx,
+                        yMM: ry,
+                        widthMM: rw,
+                        heightMM: rh,
+                        memberIDs: sub.memberIDs
+                    ))
+                }
+            }
+        }
+
         layout.placements = placements
+        layout.rooms = rooms
         return layout
+    }
+
+    private static func deClashSilkscreen(
+        placements: inout [PCBPlacement],
+        parts: [PartSpec],
+        boardW: Double,
+        boardH: Double,
+        mountCorners: [PCBPointMM]
+    ) {
+        // Collect all pad circles on front & back so silkscreen text never prints over solder pads!
+        var frontPads: [(pt: PCBPointMM, r: Double)] = []
+        var backPads: [(pt: PCBPointMM, r: Double)] = []
+        var bodyRects: [(side: PCBBoardSide, rect: CGRect)] = []
+
+        for i in 0..<placements.count {
+            let pl = placements[i]
+            let fp = PhysicalFootprintLibrary.footprint(for: parts[i].comp, style: pl.footprintStyle)
+            let isRot = (abs(pl.rotationDeg) % 180) == 90
+            let bw = isRot ? fp.bodyHeightMM : fp.bodyWidthMM
+            let bh = isRot ? fp.bodyWidthMM : fp.bodyHeightMM
+            bodyRects.append((pl.side, CGRect(x: pl.xMM - bw * 0.5, y: pl.yMM - bh * 0.5, width: bw, height: bh)))
+            for pad in fp.pads {
+                let pt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
+                let r = max(pad.padWidthMM, pad.padHeightMM) * 0.5 + 0.35
+                if !pad.isSMD || pl.side == .front { frontPads.append((pt, r)) }
+                if !pad.isSMD || pl.side == .back  { backPads.append((pt, r)) }
+            }
+        }
+
+        var placedLabels: [(side: PCBBoardSide, rect: CGRect)] = []
+        for i in 0..<placements.count {
+            let pl = placements[i]
+            let fp = PhysicalFootprintLibrary.footprint(for: parts[i].comp, style: pl.footprintStyle)
+            let isRot = (abs(pl.rotationDeg) % 180) == 90
+            let hw = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5
+            let hh = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5
+            let labelW = max(2.8, Double(pl.componentID.count) * 1.15)
+            let labelH = 1.65
+
+            let padList = pl.side == .front ? frontPads : backPads
+            let candidates: [(Double, Double)] = [
+                (0, -(hh + 1.5)),
+                (0, (hh + 1.5)),
+                (-(hw + labelW * 0.5 + 0.8), 0),
+                ((hw + labelW * 0.5 + 0.8), 0),
+                (-(hw + 0.6), -(hh + 1.5)),
+                ((hw + 0.6), -(hh + 1.5)),
+                (-(hw + 0.6), (hh + 1.5)),
+                ((hw + 0.6), (hh + 1.5)),
+                (0, -(hh + 3.0)),
+                (0, (hh + 3.0))
+            ]
+
+            var bestOffset = PCBPointMM(x: 0, y: -(hh + 1.5))
+            var bestPenalty = Double.greatestFiniteMagnitude
+            var bestRect = CGRect.zero
+
+            for (idx, (ox, oy)) in candidates.enumerated() {
+                let cx = pl.xMM + ox, cy = pl.yMM + oy
+                let rect = CGRect(x: cx - labelW * 0.5, y: cy - labelH * 0.5, width: labelW, height: labelH)
+                var pen = Double(idx) * 0.6
+                if rect.minX < 1.2 || rect.maxX > boardW - 1.2 || rect.minY < 1.2 || rect.maxY > boardH - 1.2 {
+                    pen += 100.0
+                }
+                for hole in mountCorners {
+                    if hypot(cx - hole.x, cy - hole.y) < 3.6 { pen += 80.0 }
+                }
+                for pad in padList {
+                    let nearX = max(rect.minX, min(pad.pt.x, rect.maxX))
+                    let nearY = max(rect.minY, min(pad.pt.y, rect.maxY))
+                    if hypot(pad.pt.x - nearX, pad.pt.y - nearY) < pad.r {
+                        pen += 40.0
+                    }
+                }
+                for prev in placedLabels where prev.side == pl.side && prev.rect.intersects(rect) {
+                    pen += 60.0
+                }
+                for (bIdx, body) in bodyRects.enumerated() where bIdx != i && body.side == pl.side && body.rect.intersects(rect) {
+                    pen += 18.0
+                }
+                if pen < bestPenalty {
+                    bestPenalty = pen
+                    bestOffset = PCBPointMM(x: ox, y: oy)
+                    bestRect = rect
+                    if pen < 1.0 { break }
+                }
+            }
+
+            placements[i].silkscreenOffsetMM = bestOffset
+            placedLabels.append((pl.side, bestRect))
+        }
+    }
+
+    private static func snugFrontDecouplingCaps(
+        placements: inout [PCBPlacement],
+        parts: [PartSpec],
+        topo: PCBTopologyPlan,
+        boardW: Double,
+        boardH: Double,
+        marginX: Double,
+        marginY: Double,
+        mountCorners: [PCBPointMM],
+        gap: Double
+    ) {
+        let midX = boardW * 0.5
+        for i in 0..<placements.count {
+            let p = parts[i]
+            guard p.comp.kind == "capacitor", p.domain == .decoupling, let parentIdx = p.decouplingParentIdx else { continue }
+            let parentPl = placements[parentIdx]
+            let curDist = hypot(placements[i].xMM - parentPl.xMM, placements[i].yMM - parentPl.yMM)
+            guard curDist > 12.5 else { continue }
+
+            let fp = PhysicalFootprintLibrary.footprint(for: p.comp, style: placements[i].footprintStyle)
+            let isRot = (abs(placements[i].rotationDeg) % 180) == 90
+            let hw = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5
+            let hh = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5
+
+            let pFP = PhysicalFootprintLibrary.footprint(for: parts[parentIdx].comp, style: parentPl.footprintStyle)
+            let pRot = (abs(parentPl.rotationDeg) % 180) == 90
+            let phw = (pRot ? pFP.bodyHeightMM : pFP.bodyWidthMM) * 0.5
+            let phh = (pRot ? pFP.bodyWidthMM : pFP.bodyHeightMM) * 0.5
+
+            let stepX = phw + hw + gap + 0.5
+            let stepY = phh + hh + gap + 0.5
+            let candidates: [(Double, Double)] = [
+                (0, -stepY), (0, stepY), (-stepX, 0), (stepX, 0),
+                (-stepX, -stepY * 0.6), (stepX, -stepY * 0.6), (-stepX, stepY * 0.6), (stepX, stepY * 0.6),
+                (0, -(stepY + 2.54)), (0, (stepY + 2.54)), (-(stepX + 2.54), 0), ((stepX + 2.54), 0)
+            ]
+
+            for (ox, oy) in candidates {
+                let cx = PCBAutoLayoutEngine.snapToGrid(parentPl.xMM + ox, grid: 1.27)
+                let cy = PCBAutoLayoutEngine.snapToGrid(parentPl.yMM + oy, grid: 1.27)
+                let candDist = hypot(cx - parentPl.xMM, cy - parentPl.yMM)
+                guard candDist < min(curDist - 0.5, 13.4) else { continue }
+                if cx - hw < marginX || cx + hw > boardW - marginX || cy - hh < marginY || cy + hh > boardH - marginY { continue }
+                if topo.hasIsolationBarrier && abs(cx - midX) < 4.5 + hw { continue }
+                if mountCorners.contains(where: { abs(cx - $0.x) < hw + 3.2 && abs(cy - $0.y) < hh + 3.2 }) { continue }
+
+                var clash = false
+                for j in 0..<placements.count where j != i && placements[j].side == .front {
+                    let ofp = PhysicalFootprintLibrary.footprint(for: parts[j].comp, style: placements[j].footprintStyle)
+                    let orot = (abs(placements[j].rotationDeg) % 180) == 90
+                    let ohw = (orot ? ofp.bodyHeightMM : ofp.bodyWidthMM) * 0.5
+                    let ohh = (orot ? ofp.bodyWidthMM : ofp.bodyHeightMM) * 0.5
+                    if abs(cx - placements[j].xMM) < hw + ohw + gap && abs(cy - placements[j].yMM) < hh + ohh + gap {
+                        clash = true; break
+                    }
+                }
+                if !clash {
+                    placements[i].xMM = cx
+                    placements[i].yMM = cy
+                    break
+                }
+            }
+        }
     }
 
     private static func placeBackSideSMDDecoupling(

@@ -133,6 +133,35 @@ struct PCBThermalIsland: Identifiable, Equatable, Sendable {
     let estimatedTempC: Double
 }
 
+struct PCBPowerIntegrityMetric: Identifiable, Equatable, Sendable {
+    var id: String { netID }
+    let netID: String
+    let totalLengthMM: Double
+    let minWidthMM: Double
+    let peakCurrentA: Double
+    let resistanceOhm: Double
+    let voltageDropMV: Double
+    let parallelViaCount: Int
+}
+
+struct PCBDiffSkewMetric: Identifiable, Equatable, Sendable {
+    var id: String { "\(posNetID)-\(negNetID)" }
+    let posNetID: String
+    let negNetID: String
+    let role: String
+    let posLengthMM: Double
+    let negLengthMM: Double
+    var skewMM: Double { abs(posLengthMM - negLengthMM) }
+}
+
+struct PCBImpedanceSummary: Equatable, Sendable {
+    let outerMicrostripZ0Ohm: Double
+    let innerStriplineZ0Ohm: Double?
+    let differentialZdiffOhm: Double
+    let referenceHeightMM: Double
+    let erFR4: Double
+}
+
 struct PCBPhysicsReport: Sendable {
     let archetype: PCBDesignArchetype
     let isolationBarrierXMM: Double?
@@ -169,6 +198,10 @@ struct PCBPhysicsReport: Sendable {
     let totalLoopAreaMM2: Double
     let thermalViaCount: Int
     let gndStitchViaCount: Int
+    let fanoutViaCount: Int
+    let powerIntegrityMetrics: [PCBPowerIntegrityMetric]
+    let diffPairSkews: [PCBDiffSkewMetric]
+    let impedanceSummary: PCBImpedanceSummary
 
     static let empty = PCBPhysicsReport(
         archetype: .generalCircuit,
@@ -198,7 +231,11 @@ struct PCBPhysicsReport: Sendable {
         totalPowerW: 0,
         totalLoopAreaMM2: 0,
         thermalViaCount: 0,
-        gndStitchViaCount: 0
+        gndStitchViaCount: 0,
+        fanoutViaCount: 0,
+        powerIntegrityMetrics: [],
+        diffPairSkews: [],
+        impedanceSummary: PCBImpedanceSummary(outerMicrostripZ0Ohm: 50, innerStriplineZ0Ohm: nil, differentialZdiffOhm: 90, referenceHeightMM: 1.6, erFR4: 4.4)
     )
 }
 
@@ -1073,7 +1110,80 @@ enum PCBPhysicsAnalyzer {
             }
         }
 
-        // 5. Combine into 0..100 Engineering Sub-Scores & Overall Board Score
+        // 5. Power Integrity (DC Copper IR-Drop), Controlled Impedance (IPC-2141 Z0/Zdiff) & Differential Skew Audit
+        let fanoutViaCount = layout.vias.filter { $0.purpose == .fanout }.count
+        let copperThicknessMM = 0.035 // 1 oz copper
+        let rhoCuOhmMM = 0.00001724   // 1.724e-8 Ω·m = 1.724e-5 Ω·mm
+        var piMetrics: [PCBPowerIntegrityMetric] = []
+        for (netID, nClass) in cls.netClasses where nClass == .powerRail || nClass == .highCurrent {
+            let netTraces = layout.traces.filter { $0.netID == netID }
+            guard !netTraces.isEmpty else { continue }
+            var totalR = 0.0
+            var totalLen = 0.0
+            var minW = Double.greatestFiniteMagnitude
+            for tr in netTraces {
+                let len = tr.lengthMM
+                totalLen += len
+                minW = min(minW, tr.widthMM)
+                totalR += rhoCuOhmMM * len / max(1e-5, tr.widthMM * copperThicknessMM)
+            }
+            let peakI = max(netInfo.netPeakCurrentA[netID] ?? 0.0, nClass == .highCurrent ? 0.35 : 0.12)
+            let dropMV = totalR * peakI * 1000.0
+            let viaCnt = layout.vias.filter { $0.netID == netID && $0.purpose == .signal }.count
+            piMetrics.append(PCBPowerIntegrityMetric(
+                netID: netID,
+                totalLengthMM: totalLen,
+                minWidthMM: minW.isFinite ? minW : layout.defaultTraceWidthMM,
+                peakCurrentA: peakI,
+                resistanceOhm: totalR,
+                voltageDropMV: dropMV,
+                parallelViaCount: viaCnt
+            ))
+        }
+        piMetrics.sort { $0.voltageDropMV > $1.voltageDropMV }
+
+        // IPC-2141 FR-4 (εr = 4.4) microstrip & inner stripline controlled impedance calculation
+        let er = 4.4
+        let traceW = max(0.15, layout.defaultTraceWidthMM)
+        let refH: Double = {
+            switch layout.stackup {
+            case .twoLayer:  return 1.52 // Standard 1.6 mm 2L FR-4 core
+            case .fourLayer: return 0.21 // JLC04161H-7628 standard 4L prepreg (F.Cu to In1.Cu GND)
+            case .sixLayer:  return 0.16 // Standard 6L prepreg (F.Cu to In1.Cu GND)
+            }
+        }()
+        let microZ0 = (87.0 / sqrt(er + 1.41)) * log((5.98 * refH) / (0.8 * traceW + copperThicknessMM))
+        let clampedMicroZ0 = max(25.0, min(140.0, microZ0))
+        let striplineZ0: Double? = layout.stackup == .sixLayer
+            ? max(25.0, min(110.0, (60.0 / sqrt(er)) * log((4.0 * 0.38) / (0.67 * .pi * (0.8 * traceW + copperThicknessMM)))))
+            : nil
+        let edgeGap = max(layout.designRules.minClearanceMM, traceW * 0.8)
+        let zDiff = max(50.0, min(200.0, 2.0 * clampedMicroZ0 * (1.0 - 0.48 * exp(-0.96 * edgeGap / max(0.08, refH)))))
+        let impedanceSummary = PCBImpedanceSummary(
+            outerMicrostripZ0Ohm: clampedMicroZ0,
+            innerStriplineZ0Ohm: striplineZ0,
+            differentialZdiffOhm: zDiff,
+            referenceHeightMM: refH,
+            erFR4: er
+        )
+
+        // Differential Pair Length-Match Skew Summary
+        var diffSkews: [PCBDiffSkewMetric] = []
+        for pair in topo.diffNetPairs {
+            let lP = layout.traces.filter { $0.netID == pair.posNetID }.reduce(0.0) { $0 + $1.lengthMM }
+            let lN = layout.traces.filter { $0.netID == pair.negNetID }.reduce(0.0) { $0 + $1.lengthMM }
+            if lP > 0.5 && lN > 0.5 {
+                diffSkews.append(PCBDiffSkewMetric(
+                    posNetID: pair.posNetID,
+                    negNetID: pair.negNetID,
+                    role: pair.role,
+                    posLengthMM: lP,
+                    negLengthMM: lN
+                ))
+            }
+        }
+
+        // 6. Combine into 0..100 Engineering Sub-Scores & Overall Board Score
         let drc = PCBDrcEngine.runDRC(layout: layout, snapshot: snap)
         let drcErrors = drc.filter { $0.severity == "error" }.count
         let drcWarnings = drc.filter { $0.severity != "error" }.count
@@ -1112,7 +1222,11 @@ enum PCBPhysicsAnalyzer {
             totalPowerW: totalPowerW,
             totalLoopAreaMM2: totalLoopArea,
             thermalViaCount: thermalVias.count,
-            gndStitchViaCount: stitchVias.count
+            gndStitchViaCount: stitchVias.count,
+            fanoutViaCount: fanoutViaCount,
+            powerIntegrityMetrics: piMetrics,
+            diffPairSkews: diffSkews,
+            impedanceSummary: impedanceSummary
         )
     }
 
@@ -1306,8 +1420,39 @@ enum PCBPhysicsAnalyzer {
         md += "  - EMI / 3W Crosstalk / Loop Area (Ott): **\(report.emiScore) / 100**\n"
         md += "  - Ground Reference Plane Integrity (Hartley): **\(report.groundIntegrityScore) / 100**\n"
         md += "  - Manufacturability & DRC: **\(report.manufacturabilityScore) / 100** (\(drcErrors) errors, \(drcWarnings) warnings)\n"
-        md += "- **Via Summary:** \(layout.vias.filter { $0.purpose == .signal }.count) signal · \(report.thermalViaCount) thermal · \(report.gndStitchViaCount) EMI GND fence\n"
-        md += "- **Design Rules:** Min Trace \(String(format: "%.2f", layout.designRules.minTraceWidthMM)) mm · Clearance \(String(format: "%.2f", layout.designRules.minClearanceMM)) mm · Edge Keepout \(String(format: "%.2f", layout.designRules.edgeClearanceMM)) mm\n\n"
+        md += "- **Via Summary:** \(layout.vias.filter { $0.purpose == .signal }.count) signal · \(report.fanoutViaCount) SMD fanout · \(report.thermalViaCount) thermal · \(report.gndStitchViaCount) EMI GND fence\n"
+        let imp = report.impedanceSummary
+        let stripTxt = imp.innerStriplineZ0Ohm.map { String(format: " · Stripline %.0f Ω", $0) } ?? ""
+        md += "- **Stackup Impedance (FR-4 εr=\(String(format: "%.1f", imp.erFR4)), h=\(String(format: "%.2f", imp.referenceHeightMM)) mm):** Microstrip **\(String(format: "%.0f", imp.outerMicrostripZ0Ohm)) Ω**\(stripTxt) · Diff **\(String(format: "%.0f", imp.differentialZdiffOhm)) Ω**\n"
+        md += "- **Design Rules:** Min Trace \(String(format: "%.2f", layout.designRules.minTraceWidthMM)) mm · Clearance \(String(format: "%.2f", layout.designRules.minClearanceMM)) mm · Edge Keepout \(String(format: "%.2f", layout.designRules.edgeClearanceMM)) mm · Teardrops \(layout.teardropsEnabled ? "On" : "Off")\n\n"
+
+        if !layout.rooms.isEmpty {
+            md += "## Functional Subsystem Rooms\n"
+            for r in layout.rooms {
+                md += "- **\(r.name)** (\(r.memberIDs.count) parts, \(String(format: "%.0f×%.0f mm", r.widthMM, r.heightMM)))\n"
+            }
+            md += "\n"
+        }
+
+        if !report.powerIntegrityMetrics.isEmpty {
+            md += "## Power Integrity (DC Copper IR-Drop, 1 oz Cu)\n"
+            md += "| Rail / Net | Length | Min Width | Est. Current | Copper R | DC IR-Drop |\n"
+            md += "| :--- | ---: | ---: | ---: | ---: | ---: |\n"
+            for m in report.powerIntegrityMetrics.prefix(8) {
+                md += "| \(m.netID) | \(String(format: "%.1f mm", m.totalLengthMM)) | \(String(format: "%.2f mm", m.minWidthMM)) | \(EngineeringFormat.value(m.peakCurrentA, unit: "A")) | \(String(format: "%.1f mΩ", m.resistanceOhm * 1000)) | \(String(format: "%.1f mV", m.voltageDropMV)) |\n"
+            }
+            md += "\n"
+        }
+
+        if !report.diffPairSkews.isEmpty {
+            md += "## Differential Pair Length Matching\n"
+            md += "| Pair | Role | + Length | − Length | Skew |\n"
+            md += "| :--- | :--- | ---: | ---: | ---: |\n"
+            for s in report.diffPairSkews {
+                md += "| \(s.posNetID) / \(s.negNetID) | \(s.role) | \(String(format: "%.1f mm", s.posLengthMM)) | \(String(format: "%.1f mm", s.negLengthMM)) | \(String(format: "%.2f mm", s.skewMM)) |\n"
+            }
+            md += "\n"
+        }
 
         if !report.matchedPairs.isEmpty {
             md += "## Matched Analog Pairs\n"

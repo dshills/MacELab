@@ -203,6 +203,17 @@ enum PhysicalFootprintLibrary {
             )
 
         case "inductor":
+            if style == .smd {
+                return FootprintSpec(
+                    id: "L_SMD_6x6", name: "SMD Shielded Inductor (6×6 mm)", style: .smd,
+                    bodyWidthMM: 6.2, bodyHeightMM: 6.2, artwork: .inductor,
+                    straddlesTrench: false, breadboardSpanCols: 3,
+                    pads: [
+                        FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -2.4, yMM: 0, drillMM: 0, padWidthMM: 1.5, padHeightMM: 2.6, isSquare: false, isSMD: true),
+                        FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 2.4, yMM: 0, drillMM: 0, padWidthMM: 1.5, padHeightMM: 2.6, isSquare: false, isSMD: true)
+                    ]
+                )
+            }
             return FootprintSpec(
                 id: "L_Axial_7.62mm", name: "Axial Inductor (7.62 mm)", style: .tht,
                 bodyWidthMM: 8.4, bodyHeightMM: 3.8, artwork: .inductor,
@@ -214,6 +225,17 @@ enum PhysicalFootprintLibrary {
             )
 
         case "led":
+            if style == .smd {
+                return FootprintSpec(
+                    id: "LED_0805", name: "0805 SMD LED", style: .smd,
+                    bodyWidthMM: 2.6, bodyHeightMM: 1.5, artwork: .led,
+                    straddlesTrench: false, breadboardSpanCols: 1,
+                    pads: [
+                        FootprintPad(terminalName: terms.first(where: { $0 == "anode" }) ?? terms[safe: 0] ?? "anode", pinNumber: 1, xMM: -0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true),
+                        FootprintPad(terminalName: terms.first(where: { $0 == "cathode" }) ?? terms[safe: 1] ?? "cathode", pinNumber: 2, xMM: 0.95, yMM: 0, drillMM: 0, padWidthMM: 1.0, padHeightMM: 1.3, isSquare: false, isSMD: true)
+                    ]
+                )
+            }
             return FootprintSpec(
                 id: "LED_5mm", name: "5 mm LED (2.54 mm pitch)", style: .tht,
                 bodyWidthMM: 5.8, bodyHeightMM: 5.8, artwork: .led,
@@ -225,6 +247,17 @@ enum PhysicalFootprintLibrary {
             )
 
         case "diode", "schottky", "zener", "photodiode":
+            if style == .smd {
+                return FootprintSpec(
+                    id: "D_SMA_DO214AC", name: "SMA SMD Diode (DO-214AC)", style: .smd,
+                    bodyWidthMM: 5.2, bodyHeightMM: 2.8, artwork: .diode,
+                    straddlesTrench: false, breadboardSpanCols: 2,
+                    pads: [
+                        FootprintPad(terminalName: terms.first(where: { $0 == "anode" }) ?? terms[safe: 0] ?? "anode", pinNumber: 1, xMM: -2.0, yMM: 0, drillMM: 0, padWidthMM: 1.5, padHeightMM: 1.8, isSquare: false, isSMD: true),
+                        FootprintPad(terminalName: terms.first(where: { $0 == "cathode" }) ?? terms[safe: 1] ?? "cathode", pinNumber: 2, xMM: 2.0, yMM: 0, drillMM: 0, padWidthMM: 1.5, padHeightMM: 1.8, isSquare: true, isSMD: true)
+                    ]
+                )
+            }
             return FootprintSpec(
                 id: "D_DO41_7.62mm", name: "DO-41 Axial Diode", style: .tht,
                 bodyWidthMM: 8.4, bodyHeightMM: 3.2, artwork: .diode,
@@ -235,9 +268,21 @@ enum PhysicalFootprintLibrary {
                 ]
             )
 
-        case "npn", "pnp", "nmos", "pmos", "njfet", "pjfet", "scr", "triac", "linear-regulator":
-            let isPower = kind == "nmos" || kind == "pmos" || kind == "linear-regulator" || kind == "triac"
-            if style == .smd && !isPower {
+        case "npn", "pnp", "nmos", "pmos", "njfet", "pjfet", "scr", "triac", "linear-regulator", "ldo-regulator":
+            let isPower = kind == "nmos" || kind == "pmos" || kind == "linear-regulator" || kind == "ldo-regulator" || kind == "triac"
+            if style == .smd {
+                if isPower {
+                    return FootprintSpec(
+                        id: "TO-252_DPAK", name: "DPAK SMD (TO-252)", style: .smd,
+                        bodyWidthMM: 6.8, bodyHeightMM: 6.6, artwork: .to220Power,
+                        straddlesTrench: false, breadboardSpanCols: 3,
+                        pads: [
+                            FootprintPad(terminalName: terms[safe: 0] ?? "1", pinNumber: 1, xMM: -2.28, yMM: 2.8, drillMM: 0, padWidthMM: 1.3, padHeightMM: 2.1, isSquare: false, isSMD: true),
+                            FootprintPad(terminalName: terms[safe: 1] ?? "2", pinNumber: 2, xMM: 0, yMM: -1.7, drillMM: 0, padWidthMM: 5.4, padHeightMM: 3.4, isSquare: false, isSMD: true),
+                            FootprintPad(terminalName: terms[safe: 2] ?? "3", pinNumber: 3, xMM: 2.28, yMM: 2.8, drillMM: 0, padWidthMM: 1.3, padHeightMM: 2.1, isSquare: false, isSMD: true)
+                        ]
+                    )
+                }
                 return FootprintSpec(
                     id: "SOT-23", name: "SOT-23 SMD", style: .smd,
                     bodyWidthMM: 3.1, bodyHeightMM: 2.6, artwork: .to92Transistor,
@@ -357,7 +402,7 @@ enum PhysicalFootprintLibrary {
             // All ICs (opamp, comparator, timer555, logic gates, counters, shift registers, H-bridge, PWM, relay, transformer, optocoupler)
             let pinCount = max(4, terms.count)
             let dipPins = pinCount % 2 == 0 ? pinCount : pinCount + 1
-            if style == .smd && dipPins <= 16 {
+            if style == .smd && dipPins <= 28 {
                 return soicFootprint(id: "SOIC-\(dipPins)", name: "SOIC-\(dipPins) SMD", terminals: terms)
             }
             return dipFootprint(id: "DIP-\(dipPins)", name: "DIP-\(dipPins) (7.62 mm)", terminals: terms, artwork: .dipIC, style: .tht)
@@ -414,7 +459,7 @@ enum PhysicalFootprintLibrary {
                 xMM: startX + Double(colIdx) * pitch,
                 yMM: isTopRow ? -rowSpan * 0.5 : rowSpan * 0.5,
                 drillMM: 0,
-                padWidthMM: 0.65,
+                padWidthMM: 0.60,
                 padHeightMM: 1.55,
                 isSquare: false,
                 isSMD: true
@@ -632,6 +677,35 @@ struct PCBLayerVisibility: Equatable, Sendable {
     var ratsnest = true
     var padLabels = true
     var dimInactiveLayer = true
+    var subsystemRooms = true
+}
+
+enum PCBAssemblyMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto = "Auto"
+    case throughHole = "THT"
+    case mixedSMT = "Mixed SMD"
+    case fullSMD = "Full SMD"
+
+    var id: String { rawValue }
+    var subtitle: String {
+        switch self {
+        case .auto:        return "THT for classic boards, automatic Mixed SMD+THT on dense ≥ 60-part systems"
+        case .throughHole: return "Classic hobbyist through-hole DIP, axial & TO-220 packages"
+        case .mixedSMT:    return "Industrial Mixed-Tech: SOIC ICs + 0805 SMD passives, THT connectors & displays"
+        case .fullSMD:     return "High-density Surface-Mount: SOIC, DPAK, SMA, SOT-23 & 0805 packages"
+        }
+    }
+}
+
+struct PCBSubsystemRoom: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let domainTag: String // "power" | "analog" | "digital" | "drive" | "general"
+    let xMM: Double
+    let yMM: Double
+    let widthMM: Double
+    let heightMM: Double
+    let memberIDs: [String]
 }
 
 struct PCBPointMM: Codable, Equatable, Hashable, Sendable {
@@ -647,14 +721,25 @@ struct PCBPlacement: Codable, Identifiable, Equatable, Sendable {
     var rotationDeg: Int
     var footprintStyle: FootprintStyle
     var side: PCBBoardSide
+    /// Auto-de-clashed silkscreen reference designator offset relative to (xMM, yMM).
+    var silkscreenOffsetMM: PCBPointMM?
 
-    init(componentID: String, xMM: Double, yMM: Double, rotationDeg: Int, footprintStyle: FootprintStyle, side: PCBBoardSide = .front) {
+    init(
+        componentID: String,
+        xMM: Double,
+        yMM: Double,
+        rotationDeg: Int,
+        footprintStyle: FootprintStyle,
+        side: PCBBoardSide = .front,
+        silkscreenOffsetMM: PCBPointMM? = nil
+    ) {
         self.componentID = componentID
         self.xMM = xMM
         self.yMM = yMM
         self.rotationDeg = rotationDeg
         self.footprintStyle = footprintStyle
         self.side = side
+        self.silkscreenOffsetMM = silkscreenOffsetMM
     }
 
     init(from decoder: Decoder) throws {
@@ -665,6 +750,7 @@ struct PCBPlacement: Codable, Identifiable, Equatable, Sendable {
         rotationDeg = try c.decode(Int.self, forKey: .rotationDeg)
         footprintStyle = try c.decode(FootprintStyle.self, forKey: .footprintStyle)
         side = try c.decodeIfPresent(PCBBoardSide.self, forKey: .side) ?? .front
+        silkscreenOffsetMM = try c.decodeIfPresent(PCBPointMM.self, forKey: .silkscreenOffsetMM)
     }
 }
 
@@ -689,6 +775,7 @@ enum PCBViaPurpose: String, Codable, Equatable, Sendable {
     case signal
     case thermal
     case gndStitch
+    case fanout
 }
 
 enum PCBViewMode: String, CaseIterable, Identifiable, Sendable {
@@ -751,12 +838,14 @@ struct PCBVia: Codable, Identifiable, Equatable, Sendable {
 struct PCBLayout: Codable, Equatable, Sendable {
     /// Incremented whenever the automated PCB placement/routing engine advances so stale auto-generated
     /// layouts saved by older builds upgrade automatically while preserving user-customized boards.
-    static let currentEngineVersion: Int = 5
+    static let currentEngineVersion: Int = 6
 
     var widthMM: Double = 80.0
     var heightMM: Double = 55.0
     var cornerRadiusMM: Double = 3.0
     var stackup: PCBStackup = .twoLayer
+    var assemblyMode: PCBAssemblyMode = .auto
+    var teardropsEnabled: Bool = true
     var mountingHoles: Bool = true
     var groundPourEnabled: Bool = true
     var solderMask: SolderMaskFinish = .apolloTeal
@@ -766,6 +855,7 @@ struct PCBLayout: Codable, Equatable, Sendable {
     var placements: [PCBPlacement] = []
     var traces: [PCBTrace] = []
     var vias: [PCBVia] = []
+    var rooms: [PCBSubsystemRoom] = []
     var circuitSignature: String = ""
     var engineVersion: Int = PCBLayout.currentEngineVersion
     var isUserCustomized: Bool = false
@@ -778,6 +868,8 @@ struct PCBLayout: Codable, Equatable, Sendable {
         heightMM = try c.decodeIfPresent(Double.self, forKey: .heightMM) ?? 55.0
         cornerRadiusMM = try c.decodeIfPresent(Double.self, forKey: .cornerRadiusMM) ?? 3.0
         stackup = try c.decodeIfPresent(PCBStackup.self, forKey: .stackup) ?? .twoLayer
+        assemblyMode = try c.decodeIfPresent(PCBAssemblyMode.self, forKey: .assemblyMode) ?? .auto
+        teardropsEnabled = try c.decodeIfPresent(Bool.self, forKey: .teardropsEnabled) ?? true
         mountingHoles = try c.decodeIfPresent(Bool.self, forKey: .mountingHoles) ?? true
         groundPourEnabled = try c.decodeIfPresent(Bool.self, forKey: .groundPourEnabled) ?? true
         solderMask = try c.decodeIfPresent(SolderMaskFinish.self, forKey: .solderMask) ?? .apolloTeal
@@ -787,6 +879,7 @@ struct PCBLayout: Codable, Equatable, Sendable {
         placements = try c.decodeIfPresent([PCBPlacement].self, forKey: .placements) ?? []
         traces = try c.decodeIfPresent([PCBTrace].self, forKey: .traces) ?? []
         vias = try c.decodeIfPresent([PCBVia].self, forKey: .vias) ?? []
+        rooms = try c.decodeIfPresent([PCBSubsystemRoom].self, forKey: .rooms) ?? []
         circuitSignature = try c.decodeIfPresent(String.self, forKey: .circuitSignature) ?? ""
         engineVersion = try c.decodeIfPresent(Int.self, forKey: .engineVersion) ?? 1
         isUserCustomized = try c.decodeIfPresent(Bool.self, forKey: .isUserCustomized) ?? false

@@ -148,6 +148,59 @@ enum PhysicalNetlistHelper {
         let ry = localX * s + pad.yMM * c
         return PCBPointMM(x: placement.xMM + rx, y: placement.yMM + ry)
     }
+
+    /// World-axis-aligned half-dimensions (hw, hh) of a pad accounting for 90°/270° component rotation.
+    static func padWorldHalfSize(pad: FootprintPad, placement: PCBPlacement) -> (hw: Double, hh: Double) {
+        let isRot = (abs(placement.rotationDeg) % 180) == 90
+        return ((isRot ? pad.padHeightMM : pad.padWidthMM) * 0.5,
+                (isRot ? pad.padWidthMM : pad.padHeightMM) * 0.5)
+    }
+
+    /// Exact minimum edge distance from a trace segment (a..b) to a rectangular SMD pad (or circular THT pad).
+    static func segmentToPadEdgeDistance(a: PCBPointMM, b: PCBPointMM, padPt: PCBPointMM, hw: Double, hh: Double, isSMD: Bool) -> Double {
+        if !isSMD {
+            return PCBAutoLayoutEngine.distToSegment(p: padPt, a: a, b: b) - max(hw, hh)
+        }
+        // Sample-refined exact distance from segment (a..b) to axis-aligned box [padPt.x - hw, padPt.x + hw] x [padPt.y - hh, padPt.y + hh]
+        let minX = padPt.x - hw, maxX = padPt.x + hw
+        let minY = padPt.y - hh, maxY = padPt.y + hh
+        func ptToBox(_ p: PCBPointMM) -> Double {
+            let dx = p.x < minX ? (minX - p.x) : (p.x > maxX ? (p.x - maxX) : 0)
+            let dy = p.y < minY ? (minY - p.y) : (p.y > maxY ? (p.y - maxY) : 0)
+            return hypot(dx, dy)
+        }
+        var best = min(ptToBox(a), ptToBox(b))
+        if best <= 1e-6 { return 0 }
+        // Check closest points to the 4 corners & edges along the segment
+        let corners = [
+            PCBPointMM(x: minX, y: minY), PCBPointMM(x: maxX, y: minY),
+            PCBPointMM(x: maxX, y: maxY), PCBPointMM(x: minX, y: maxY)
+        ]
+        // Quick segment-box intersection test (Liang-Barsky)
+        let dx = b.x - a.x, dy = b.y - a.y
+        var t0 = 0.0, t1 = 1.0
+        let checks = [(-dx, a.x - minX), (dx, maxX - a.x), (-dy, a.y - minY), (dy, maxY - a.y)]
+        var intersects = true
+        for (p, q) in checks {
+            if abs(p) < 1e-12 {
+                if q < 0 { intersects = false; break }
+            } else {
+                let r = q / p
+                if p < 0 {
+                    if r > t1 { intersects = false; break }
+                    if r > t0 { t0 = r }
+                } else {
+                    if r < t0 { intersects = false; break }
+                    if r < t1 { t1 = r }
+                }
+            }
+        }
+        if intersects && t0 <= t1 { return 0 }
+        for c in corners {
+            best = min(best, PCBAutoLayoutEngine.distToSegment(p: c, a: a, b: b))
+        }
+        return best
+    }
 }
 
 // MARK: - Breadboard Auto-Builder & Wiring Verification
@@ -804,7 +857,7 @@ enum PCBDrcEngine {
             }
         }
 
-        // 3b. Trace-to-other-net-pad clearance check
+        // 3b. Trace-to-other-net-pad clearance check (exact rectangular box distance for SMD pads, circular for THT pads!)
         var padHits = 0
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
@@ -812,14 +865,17 @@ enum PCBDrcEngine {
             for pad in fp.pads {
                 let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]
                 let padPt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
-                let padRad = max(pad.padWidthMM, pad.padHeightMM) * 0.5
+                let (padHW, padHH) = PhysicalNetlistHelper.padWorldHalfSize(pad: pad, placement: pl)
                 for tr in layout.traces where tr.netID != padNet && tr.points.count >= 2 {
                     let layerClash = !pad.isSMD || (pl.side == .front ? tr.layer == .frontCopper : tr.layer == .backCopper)
                     guard layerClash else { continue }
-                    let minDist = padRad + tr.widthMM * 0.5 + minClearanceMM
+                    let minEdgeClearance = tr.widthMM * 0.5 + minClearanceMM
                     var hit = false
                     for k in 0..<(tr.points.count - 1) {
-                        if PCBAutoLayoutEngine.distToSegment(p: padPt, a: tr.points[k], b: tr.points[k + 1]) < minDist {
+                        if PhysicalNetlistHelper.segmentToPadEdgeDistance(
+                            a: tr.points[k], b: tr.points[k + 1],
+                            padPt: padPt, hw: padHW, hh: padHH, isSMD: pad.isSMD
+                        ) < minEdgeClearance {
                             hit = true; break
                         }
                     }
@@ -1152,12 +1208,27 @@ enum ManufacturingExporter {
             }
         }
 
-        // Copper Traces
+        // Copper Traces (+ optional IPC-6012 teardrop fillets at trace endpoints!)
         for tr in layout.traces where tr.points.count >= 2 {
             let ap = apertureForWidth(tr.widthMM)
             var block = "\(ap)\n\(fmtXY(tr.points[0].x, tr.points[0].y))D02*\n"
             for pt in tr.points.dropFirst() {
                 block += "\(fmtXY(pt.x, pt.y))D01*\n"
+            }
+            if layout.teardropsEnabled {
+                let tearAp = apertureForWidth(max(tr.widthMM * 1.45, 0.55))
+                let ends: [(PCBPointMM, PCBPointMM)] = [
+                    (tr.points[0], tr.points[1]),
+                    (tr.points[tr.points.count - 1], tr.points[tr.points.count - 2])
+                ]
+                for (e, adj) in ends {
+                    let dx = adj.x - e.x, dy = adj.y - e.y
+                    let len = hypot(dx, dy)
+                    if len > 0.45 {
+                        let t = min(0.35, 0.42 / len)
+                        block += "\(tearAp)\n\(fmtXY(e.x, e.y))D02*\n\(fmtXY(e.x + dx * t, e.y + dy * t))D01*\n"
+                    }
+                }
             }
             switch tr.layer {
             case .frontCopper:  fCu += block
