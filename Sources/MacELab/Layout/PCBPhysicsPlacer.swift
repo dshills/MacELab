@@ -23,6 +23,10 @@ enum PCBPhysicsPlacer {
         let isTempSensitive: Bool
         let isThermalTracker: Bool
         let isPowerSideSupply: Bool
+        let isIsolationBarrier: Bool
+        let isPrimarySide: Bool
+        let isSecondarySide: Bool
+        let isMagneticInductor: Bool
         let decouplingParentIdx: Int?
         let targetStageX: Double
         let targetRailY: Double
@@ -101,7 +105,15 @@ enum PCBPhysicsPlacer {
             return (p, a, b.maxDistMM, b.weight)
         }
 
-        // Build part specifications enriched with signal-flow stage & split-rail affinity
+        let ledBankIndices: [Int] = topo.alignedLEDBankIDs.compactMap { idToIdx[$0] }
+        let controlRowIndices: [Int] = topo.alignedControlRowIDs.compactMap { idToIdx[$0] }
+        let flybackIdxPairs: [(diode: Int, coil: Int)] = topo.flybackPairs.compactMap { p in
+            guard let d = idToIdx[p.diodeID], let c = idToIdx[p.coilID] else { return nil }
+            return (d, c)
+        }
+        let tightBoundSet: Set<Int> = Set(bindings.map(\.part))
+
+        // Build part specifications enriched with signal-flow stage & multi-archetype physics metadata
         var parts: [PartSpec] = physicalComps.map { comp in
             let style = existingStyles[comp.id] ?? .tht
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: style)
@@ -123,6 +135,10 @@ enum PCBPhysicsPlacer {
                 isTempSensitive: isTempSens,
                 isThermalTracker: isTracker,
                 isPowerSideSupply: topo.powerSideSupplyIDs.contains(comp.id),
+                isIsolationBarrier: topo.barrierDeviceIDs.contains(comp.id),
+                isPrimarySide: topo.primarySideIDs.contains(comp.id),
+                isSecondarySide: topo.secondarySideIDs.contains(comp.id),
+                isMagneticInductor: topo.magneticInductorIDs.contains(comp.id),
                 decouplingParentIdx: parentIdx,
                 targetStageX: topo.stageXNorm[comp.id] ?? 0.5,
                 targetRailY: topo.railAffinityY[comp.id] ?? 0.0,
@@ -131,16 +147,18 @@ enum PCBPhysicsPlacer {
             )
         }
 
-        // Build net connectivity hypergraph with audio/EMC/High-Z weights
+        // Build net connectivity hypergraph with audio/SMPS/EMC/High-Z weights
         var nets: [NetSpec] = []
         for (netID, terms) in netInfo.netToTerminals.sorted(by: { $0.key < $1.key }) {
             let memberSet = Set(terms.compactMap { idToIdx[String($0.split(separator: ".").first ?? "")] })
             guard memberSet.count >= 2 else { continue }
             let nClass = cls.netClasses[netID] ?? .signal
             let isHighZ = topo.highZCriticalNets.contains(netID)
+            let isSwitchNode = (topo.switchNodeNetID == netID)
             let isBusRail = topo.positiveRailNets.contains(netID) || topo.negativeRailNets.contains(netID)
             let weight: Double = {
-                if isHighZ { return 4.6 } // Ultra-short feedback summing & VAS Miller nodes!
+                if isSwitchNode { return 5.5 } // Microscopic SMPS high-dV/dt switch node!
+                if isHighZ { return 4.6 } // Ultra-short feedback summing, TIA input & VAS Miller nodes!
                 if isBusRail && topo.isSplitRail { return 0.75 } // Clean top/bottom bus handles horizontal span
                 switch nClass {
                 case .switchingAggressor: return 3.4
@@ -159,7 +177,7 @@ enum PCBPhysicsPlacer {
             }
         }
 
-        // 1. Pro Board Sizing (wide chassis aspect ratio for multi-stage audio amps + clean top/bottom rail bus corridors)
+        // 1. Pro Board Sizing (archetype-aware aspect ratio + isolation moat clearance)
         let channelMM: Double = {
             switch strategy {
             case .compact:     return 3.5
@@ -171,20 +189,24 @@ enum PCBPhysicsPlacer {
         let areaMultiplier: Double = {
             switch strategy {
             case .compact:     return 1.65
-            case .balanced:    return topo.isAudioPowerAmp ? 2.25 : 2.05
+            case .balanced:    return (topo.isAudioPowerAmp || topo.hasIsolationBarrier) ? 2.25 : 2.05
             case .ultraLowEMI: return 2.40
             case .maxThermal:  return 2.55
             }
         }()
         let totalPaddedArea = parts.reduce(0.0) { acc, p in
-            let extra = p.isHot ? (strategy == .maxThermal ? 5.5 : 3.5) : 0.0
+            let thermalExtra = p.isHot ? (strategy == .maxThermal ? 5.5 : 3.5) : 0.0
+            let dipBusExtra = p.fp.pads.count >= 8 ? 5.5 : 0.0
+            let extra = thermalExtra + dipBusExtra
             return acc + (p.fp.bodyWidthMM + channelMM + extra) * (p.fp.bodyHeightMM + channelMM + extra)
         }
         let targetArea = max(strategy == .compact ? 2600.0 : 3400.0, totalPaddedArea * areaMultiplier)
-        let aspect: Double = (topo.isAudioPowerAmp || parts.count >= 16) ? 1.62 : 1.42
+        let needsWideAspect = topo.isAudioPowerAmp || topo.hasIsolationBarrier || topo.archetype == .motorHBridge || parts.count >= 16
+        let aspect: Double = needsWideAspect ? 1.62 : 1.42
         let idealW = ceil((sqrt(targetArea * aspect)) / 5.0) * 5.0
         let idealH = ceil((sqrt(targetArea / aspect)) / 5.0) * 5.0
-        let boardW = max(strategy == .compact ? 55.0 : 65.0, min(200.0, idealW))
+        let minBoardW = topo.hasIsolationBarrier ? 85.0 : (strategy == .compact ? 55.0 : 65.0)
+        let boardW = max(minBoardW, min(200.0, idealW))
         let boardH = max(strategy == .compact ? 42.0 : 50.0, min(145.0, idealH))
         layout.widthMM = boardW
         layout.heightMM = boardH
@@ -195,6 +217,7 @@ enum PCBPhysicsPlacer {
         let marginY = topo.isSplitRail ? max(7.0, layout.designRules.edgeClearanceMM + 4.5) : max(5.0, layout.designRules.edgeClearanceMM + 3.0)
         let usableW = max(20.0, boardW - marginX * 2)
         let usableH = max(20.0, boardH - marginY * 2)
+        let midX = boardW * 0.5
         let midY = boardH * 0.5
 
         let mountCorners: [PCBPointMM] = layout.mountingHoles ? [
@@ -213,8 +236,23 @@ enum PCBPhysicsPlacer {
 
         func clampPosition(_ x: Double, _ y: Double, idx: Int, rot: Int) -> (Double, Double) {
             let (hw, hh) = halfSize(idx, rot: rot)
-            let minX = marginX + hw
-            let maxX = max(minX, boardW - marginX - hw)
+            var minX = marginX + hw
+            var maxX = max(minX, boardW - marginX - hw)
+            // Hard Galvanic Isolation Partitioning: Primary strictly LEFT of moat, Secondary strictly RIGHT, Barrier straddles midX!
+            if topo.hasIsolationBarrier {
+                let p = parts[idx]
+                if p.isIsolationBarrier {
+                    minX = max(minX, midX - 2.54)
+                    maxX = min(maxX, midX + 2.54)
+                    if maxX < minX { minX = midX; maxX = midX }
+                } else if p.isPrimarySide {
+                    let isoLimit = midX - 4.5 - hw
+                    if isoLimit >= minX { maxX = min(maxX, isoLimit) }
+                } else if p.isSecondarySide {
+                    let isoLimit = midX + 4.5 + hw
+                    if isoLimit <= maxX { minX = max(minX, isoLimit) }
+                }
+            }
             let minY = marginY + hh
             let maxY = max(minY, boardH - marginY - hh)
             let gx = PCBAutoLayoutEngine.snapToGrid(max(minX, min(maxX, x)), grid: 1.27)
@@ -304,19 +342,50 @@ enum PCBPhysicsPlacer {
             }
         }
 
-        // Seed high-priority passive tight bindings (Miller cap C1 -> VAS Q5, Feedback RF/RG -> Q1) cleanly outside pairs!
+        // Seed high-priority passive tight bindings (Miller cap, Feedback RF/RG, SMPS hot loop, TIA RF/CF, 555 RC) cleanly!
         var anchorSlotCount: [Int: Int] = [:]
-        for b in bindings where b.weight >= 8.0 && (parts[b.part].comp.kind == "capacitor" || parts[b.part].comp.kind == "resistor") {
+        for b in bindings where b.weight >= 8.0 && (parts[b.part].comp.kind == "capacitor" || parts[b.part].comp.kind == "resistor" || parts[b.part].comp.kind == "diode" || parts[b.part].comp.kind == "schottky") {
             let slot = anchorSlotCount[b.anchor, default: 0]
             anchorSlotCount[b.anchor] = slot + 1
             let (ahw, ahh) = halfSize(b.anchor, rot: rots[b.anchor])
             let (phw, phh) = halfSize(b.part, rot: rots[b.part])
-            // Place feedback resistors to the LEFT of Q1 (never wedging between Q1 & Q2!), Miller cap to the RIGHT of Q5
             let goLeft = parts[b.part].targetStageX < parts[b.anchor].targetStageX
             let dx = (goLeft ? -1.0 : 1.0) * (ahw + phw + 3.2)
             let dy = (slot == 0 ? 0.0 : (slot % 2 == 1 ? 1.0 : -1.0) * (ahh + phh + 3.0))
             let c = clampPosition(xs[b.anchor] + dx, ys[b.anchor] + dy, idx: b.part, rot: rots[b.part])
             xs[b.part] = c.0; ys[b.part] = c.1
+        }
+
+        // Seed flyback clamping diodes immediately snug beside their inductive coil/motor/relay!
+        for pair in flybackIdxPairs {
+            let (chw, chh) = halfSize(pair.coil, rot: rots[pair.coil])
+            let (dhw, dhh) = halfSize(pair.diode, rot: rots[pair.diode])
+            let c = clampPosition(xs[pair.coil] - (chw + dhw + 3.0), ys[pair.coil] - (chh + dhh) * 0.25, idx: pair.diode, rot: rots[pair.diode])
+            xs[pair.diode] = c.0; ys[pair.diode] = c.1
+        }
+
+        // Seed Front-Panel LED bit banks in a crisp evenly spaced top row (digital counters, shift registers)
+        if ledBankIndices.count >= 2 {
+            let bankY = marginY + 5.5
+            let spanW = min(usableW * 0.72, Double(ledBankIndices.count) * 10.5)
+            let startX = boardW * 0.5 - spanW * 0.5
+            let stepX = spanW / Double(max(1, ledBankIndices.count - 1))
+            for (k, idx) in ledBankIndices.enumerated() {
+                let c = clampPosition(startX + Double(k) * stepX, bankY, idx: idx, rot: rots[idx])
+                xs[idx] = c.0; ys[idx] = c.1
+            }
+        }
+
+        // Seed Front-Panel operator switch/pushbutton rows neatly along the bottom edge
+        if controlRowIndices.count >= 2 {
+            let rowY = boardH - marginY - 5.5
+            let spanW = min(usableW * 0.68, Double(controlRowIndices.count) * 12.0)
+            let startX = boardW * 0.5 - spanW * 0.5
+            let stepX = spanW / Double(max(1, controlRowIndices.count - 1))
+            for (k, idx) in controlRowIndices.enumerated() {
+                let c = clampPosition(startX + Double(k) * stepX, rowY, idx: idx, rot: rots[idx])
+                xs[idx] = c.0; ys[idx] = c.1
+            }
         }
 
         // Initial legalization to start annealing cleanly overlap-free
@@ -387,11 +456,65 @@ enum PCBPhysicsPlacer {
                 if ys[pair.lower] <= midY + 3.0 { cost += 60.0 }
             }
 
-            // 3e. Tight Analog/Thermal Bindings (V_BE Multiplier -> Power Output, Miller Cap -> VAS, RF/RG -> Q1, Zobel)
+            // 3e. Tight Analog/Thermal/SMPS/Flyback Bindings
             for b in bindings {
                 let d = hypot(xs[b.part] - xs[b.anchor], ys[b.part] - ys[b.anchor])
                 if d > b.maxDist {
                     cost += (d - b.maxDist) * b.weight
+                }
+            }
+
+            // 3e2. Archetype-Specific Master-Designer Constraints
+            // (a) Galvanic Isolation Barrier: barrier straddles midX, primary strictly left, secondary strictly right!
+            if topo.hasIsolationBarrier {
+                for i in 0..<parts.count {
+                    let p = parts[i]
+                    let (hw, _) = halfSize(i, rot: rots[i])
+                    if p.isIsolationBarrier {
+                        cost += abs(xs[i] - midX) * 18.0
+                    } else if p.isPrimarySide && (xs[i] + hw) > (midX - 4.2) {
+                        cost += 3500.0 + ((xs[i] + hw) - (midX - 4.2)) * 200.0
+                    } else if p.isSecondarySide && (xs[i] - hw) < (midX + 4.2) {
+                        cost += 3500.0 + ((midX + 4.2) - (xs[i] - hw)) * 200.0
+                    }
+                }
+            }
+
+            // (b) H-Bridge Symmetric "H" Geometry: Left Leg left of load, Right Leg right of load!
+            if topo.archetype == .motorHBridge && compPairs.count == 2 {
+                let leftLegX = (xs[compPairs[0].upper] + xs[compPairs[0].lower]) * 0.5
+                let rightLegX = (xs[compPairs[1].upper] + xs[compPairs[1].lower]) * 0.5
+                if rightLegX < leftLegX + 16.0 {
+                    cost += (leftLegX + 16.0 - rightLegX) * 10.0
+                }
+                for i in 0..<parts.count where parts[i].comp.kind == "dc-motor" || (parts[i].comp.kind == "resistor" && (parts[i].comp.value ?? 1000) <= 100) {
+                    if abs(parts[i].targetStageX - 0.56) < 0.08 {
+                        let centerX = (leftLegX + rightLegX) * 0.5
+                        cost += abs(xs[i] - centerX) * 4.5
+                        cost += abs(ys[i] - midY) * 3.5
+                    }
+                }
+            }
+
+            // (c) Front-Panel LED Bit-Bank & Operator Switch Row Alignment (Digital / Counters)
+            if ledBankIndices.count >= 2 {
+                let avgY = ledBankIndices.map { ys[$0] }.reduce(0, +) / Double(ledBankIndices.count)
+                for k in 0..<ledBankIndices.count {
+                    let idx = ledBankIndices[k]
+                    cost += abs(ys[idx] - avgY) * 18.0
+                    if k + 1 < ledBankIndices.count {
+                        let nextIdx = ledBankIndices[k + 1]
+                        if xs[nextIdx] < xs[idx] + 5.0 {
+                            cost += (xs[idx] + 5.0 - xs[nextIdx]) * 10.0
+                        }
+                    }
+                }
+            }
+            if controlRowIndices.count >= 2 {
+                let avgY = controlRowIndices.map { ys[$0] }.reduce(0, +) / Double(controlRowIndices.count)
+                for k in 0..<controlRowIndices.count {
+                    let idx = controlRowIndices[k]
+                    cost += abs(ys[idx] - avgY) * 12.0
                 }
             }
 
@@ -461,6 +584,17 @@ enum PCBPhysicsPlacer {
                             cost += (emiSep - dist) * 6.5 * emiWeight
                         }
                     }
+
+                    // SMPS Switching Inductor Magnetic Flux Keepout (repel sensitive/controller parts from switching L, keeping hot loop tight!)
+                    if topo.archetype == .switchingSMPS {
+                        let iIsFlux = pi.isMagneticInductor && !tightBoundSet.contains(j)
+                            && (pj.domain == .sensitiveAnalog || ["pwm-controller", "pulse-source", "timer555", "opamp", "comparator"].contains(pj.comp.kind))
+                        let jIsFlux = pj.isMagneticInductor && !tightBoundSet.contains(i)
+                            && (pi.domain == .sensitiveAnalog || ["pwm-controller", "pulse-source", "timer555", "opamp", "comparator"].contains(pi.comp.kind))
+                        if (iIsFlux || jIsFlux) && dist < 14.0 {
+                            cost += (14.0 - dist) * 5.5 * emiWeight
+                        }
+                    }
                 }
             }
 
@@ -473,7 +607,13 @@ enum PCBPhysicsPlacer {
             horizPartner[a] = b; horizPartner[b] = a
         }
 
-        var rng = SplitMix64(seed: UInt64(abs(layout.circuitSignature.hashValue)) ^ 0x51A7F00D)
+        // Stable 64-bit FNV-1a seed (deterministic across launches, unlike Swift's randomized String.hashValue!)
+        var stableHash: UInt64 = 14695981039346656037
+        for byte in layout.circuitSignature.utf8 {
+            stableHash ^= UInt64(byte)
+            stableHash &*= 1099511628211
+        }
+        var rng = SplitMix64(seed: stableHash ^ 0x51A7F00D)
         var currentCost = totalCost()
         var bestXS = xs, bestYS = ys, bestRots = rots
         var bestCost = currentCost
@@ -583,7 +723,9 @@ enum PCBPhysicsPlacer {
         applyArchitecturalSymmetryPolish(
             xs: &xs, ys: &ys, rots: rots,
             parts: parts, horizPairs: horizPairs, compPairs: compPairs,
-            midY: midY, mountCorners: mountCorners, clearanceGap: clearanceGap,
+            ledBankIndices: ledBankIndices, controlRowIndices: controlRowIndices,
+            hasIsolationBarrier: topo.hasIsolationBarrier,
+            midX: midX, midY: midY, mountCorners: mountCorners, clearanceGap: clearanceGap,
             halfSizeFn: halfSize, clampFn: clampPosition
         )
 
@@ -630,6 +772,10 @@ enum PCBPhysicsPlacer {
         parts: [PartSpec],
         horizPairs: [(Int, Int)],
         compPairs: [(upper: Int, lower: Int)],
+        ledBankIndices: [Int],
+        controlRowIndices: [Int],
+        hasIsolationBarrier: Bool,
+        midX: Double,
         midY: Double,
         mountCorners: [PCBPointMM],
         clearanceGap: Double,
@@ -651,7 +797,7 @@ enum PCBPhysicsPlacer {
             return true
         }
 
-        // 1. Snap complementary vertical pairs (Q11/Q12, Q6/Q7, RBD1/RBD2, RE1/RE2) into crisp vertical symmetry
+        // 1. Snap complementary vertical pairs (Class-AB Q11/Q12, H-Bridge half-bridge legs) into crisp vertical symmetry
         for pair in compPairs {
             let avgX = PCBAutoLayoutEngine.snapToGrid((xs[pair.upper] + xs[pair.lower]) * 0.5, grid: 1.27)
             let avgDist = max(8.0, ((midY - ys[pair.upper]) + (ys[pair.lower] - midY)) * 0.5)
@@ -676,6 +822,43 @@ enum PCBPhysicsPlacer {
                 && isSpotFree(b, x: cb.0, y: cb.1, ignoring: ignore) {
                 xs[a] = ca.0; ys[a] = ca.1
                 xs[b] = cb.0; ys[b] = cb.1
+            }
+        }
+
+        // 3. Snap galvanic isolation barrier devices cleanly onto the center isolation axis
+        if hasIsolationBarrier {
+            for i in 0..<parts.count where parts[i].isIsolationBarrier {
+                let c = clampFn(midX, ys[i], i, rots[i])
+                if isSpotFree(i, x: c.0, y: c.1, ignoring: [i]) {
+                    xs[i] = c.0; ys[i] = c.1
+                }
+            }
+        }
+
+        // 4. Snap front-panel LED bit bank & operator control row onto exact horizontal rows
+        for row in [ledBankIndices, controlRowIndices] where row.count >= 2 {
+            let avgY = PCBAutoLayoutEngine.snapToGrid(row.map { ys[$0] }.reduce(0, +) / Double(row.count), grid: 1.27)
+            let ignoreSet = Set(row)
+            var candidates: [(idx: Int, x: Double, y: Double)] = []
+            var ok = true
+            for idx in row {
+                let c = clampFn(xs[idx], avgY, idx, rots[idx])
+                if !isSpotFree(idx, x: c.0, y: c.1, ignoring: ignoreSet) { ok = false; break }
+                candidates.append((idx, c.0, c.1))
+            }
+            if ok {
+                // Verify no pair within the snapped row overlaps each other
+                for a in 0..<candidates.count {
+                    for b in (a + 1)..<candidates.count {
+                        let ca = candidates[a], cb = candidates[b]
+                        let reqX = halfSizeFn(ca.idx, rots[ca.idx]).hw + halfSizeFn(cb.idx, rots[cb.idx]).hw + clearanceGap * 0.8
+                        if abs(ca.x - cb.x) < reqX { ok = false; break }
+                    }
+                    if !ok { break }
+                }
+            }
+            if ok {
+                for c in candidates { xs[c.idx] = c.x; ys[c.idx] = c.y }
             }
         }
     }
@@ -784,6 +967,12 @@ enum PCBPhysicsPlacer {
                     || testPl.yMM - hh < marginY * 0.85 || testPl.yMM + hh > boardH - marginY * 0.85 {
                     continue
                 }
+                // Preserve galvanic isolation moat clearance during pad-level rotation optimization
+                if topo.hasIsolationBarrier {
+                    let midX = boardW * 0.5
+                    if parts[i].isPrimarySide && testPl.xMM + hw > midX - 4.0 { continue }
+                    if parts[i].isSecondarySide && testPl.xMM - hw < midX + 4.0 { continue }
+                }
                 let rect = CGRect(x: testPl.xMM - hw, y: testPl.yMM - hh, width: hw * 2, height: hh * 2)
                 if mountCorners.contains(where: { rect.insetBy(dx: -2.8, dy: -2.8).contains(CGPoint(x: $0.x, y: $0.y)) }) {
                     continue
@@ -882,6 +1071,10 @@ enum PCBStitchingEngine {
 
         func isSafeViaSpot(_ pt: PCBPointMM) -> Bool {
             if pt.x < edgeInset || pt.x > next.widthMM - edgeInset || pt.y < edgeInset || pt.y > next.heightMM - edgeInset {
+                return false
+            }
+            // Never place stitching or thermal vias inside a Galvanic Isolation Moat!
+            if topo.hasIsolationBarrier && abs(pt.x - next.widthMM * 0.5) < 5.0 {
                 return false
             }
             for hole in mountCorners {

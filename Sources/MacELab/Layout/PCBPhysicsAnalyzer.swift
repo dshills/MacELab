@@ -134,13 +134,18 @@ struct PCBThermalIsland: Identifiable, Equatable, Sendable {
 }
 
 struct PCBPhysicsReport: Sendable {
+    let archetype: PCBDesignArchetype
+    let isolationBarrierXMM: Double?
+    let switchNodeNetID: String?
+    let magneticInductorIDs: Set<String>
+    let flybackPairs: [(diodeID: String, coilID: String)]
     let componentDomains: [String: PCBDomain]
     let netClasses: [String: PCBNetClass]
     /// Maps decoupling capacitor ID -> parent IC / regulator / power device ID it bypasses.
     let decouplingParents: [String: String]
     /// Matched differential pairs & current mirrors that benefit from close thermal symmetry.
     let matchedPairs: [PCBMatchedPair]
-    /// Complementary push-pull vertical mirror pairs (e.g., upper NPN ↔ lower PNP).
+    /// Complementary push-pull vertical mirror pairs (e.g., upper NPN ↔ lower PNP, H-Bridge half-bridge legs).
     let complementaryPairs: [PCBComplementaryPair]
     /// Star Ground Hub coordinate at the high-current power/load return node (when applicable).
     let starGroundHubMM: PCBPointMM?
@@ -166,6 +171,11 @@ struct PCBPhysicsReport: Sendable {
     let gndStitchViaCount: Int
 
     static let empty = PCBPhysicsReport(
+        archetype: .generalCircuit,
+        isolationBarrierXMM: nil,
+        switchNodeNetID: nil,
+        magneticInductorIDs: [],
+        flybackPairs: [],
         componentDomains: [:],
         netClasses: [:],
         decouplingParents: [:],
@@ -221,7 +231,7 @@ enum PCBPhysicsAnalyzer {
                         powerRailNets.insert(n)
                     }
                 }
-            } else if comp.kind == "linear-regulator" {
+            } else if comp.kind == "linear-regulator" || comp.kind == "ldo-regulator" {
                 if let outN = netInfo.terminalToNet["\(comp.id).out"] ?? netInfo.terminalToNet["\(comp.id).output"] {
                     powerRailNets.insert(outN)
                 }
@@ -234,8 +244,10 @@ enum PCBPhysicsAnalyzer {
             if let existing = powerMap[comp.id], existing > 1e-4 { continue }
             // Analytical fallback so thermal placement works even before live simulation runs
             switch comp.kind {
-            case "linear-regulator":
+            case "linear-regulator", "ldo-regulator":
                 powerMap[comp.id] = 0.65
+            case "hbridge", "dc-motor":
+                powerMap[comp.id] = 0.55
             case "nmos", "pmos", "triac", "scr":
                 powerMap[comp.id] = 0.42
             case "npn", "pnp":
@@ -261,7 +273,7 @@ enum PCBPhysicsAnalyzer {
                 powerMap[comp.id] = 0.50
             case "led":
                 powerMap[comp.id] = 0.04
-            case "timer-555", "opamp":
+            case "timer555", "timer-555", "opamp", "pwm-controller":
                 powerMap[comp.id] = 0.08
             default:
                 powerMap[comp.id] = 0.015
@@ -272,11 +284,13 @@ enum PCBPhysicsAnalyzer {
         var domains: [String: PCBDomain] = [:]
         var decouplingParents: [String: String] = [:]
 
-        // First pass: non-capacitor components
+        // First pass: non-capacitor components (using exact ELab graph.go kinds!)
         let switchingKinds: Set<String> = [
-            "timer-555", "pulse-source", "finite-pulse-source", "inductor", "schmitt-trigger",
+            "timer555", "timer-555", "pwm-controller", "pulse-source", "finite-pulse-source", "inductor", "schmitt-trigger",
+            "logic-and", "logic-or", "logic-not", "logic-nand", "logic-nor", "logic-xor", "logic-xnor",
             "and-gate", "or-gate", "not-gate", "nand-gate", "nor-gate", "xor-gate",
-            "d-flip-flop", "jk-flip-flop", "sr-latch", "counter", "shift-register",
+            "d-flipflop", "jk-flipflop", "t-flipflop", "d-flip-flop", "jk-flip-flop", "sr-latch",
+            "binary-counter", "decade-counter", "bcd-decoder", "counter", "shift-register",
             "mux", "demux", "decoder", "clock", "relay"
         ]
         let analogKinds: Set<String> = [
@@ -285,12 +299,12 @@ enum PCBPhysicsAnalyzer {
         ]
         let edgeIOKinds: Set<String> = [
             "pushbutton", "bouncing-pushbutton", "switch", "potentiometer", "led",
-            "seven-segment", "speaker", "piezo", "active-buzzer", "battery", "dc-source"
+            "seven-segment", "speaker", "piezo", "active-buzzer", "battery", "dc-source", "ac-source"
         ]
 
         for comp in snap.components where PhysicalFootprintLibrary.isPhysicalPart(kind: comp.kind) {
             let watts = powerMap[comp.id] ?? 0
-            if comp.kind == "linear-regulator" || comp.kind == "electronic-load" || watts >= 0.22 {
+            if comp.kind == "linear-regulator" || comp.kind == "ldo-regulator" || comp.kind == "hbridge" || comp.kind == "electronic-load" || comp.kind == "transformer" || watts >= 0.22 {
                 domains[comp.id] = .powerThermal
             } else if switchingKinds.contains(comp.kind) {
                 domains[comp.id] = .switchingEMI
@@ -299,7 +313,7 @@ enum PCBPhysicsAnalyzer {
             } else if edgeIOKinds.contains(comp.kind) {
                 domains[comp.id] = .edgeIO
             } else if comp.kind == "nmos" || comp.kind == "pmos" {
-                // MOSFETs driven by pulse/555/logic are switching EMI aggressors AND thermal; else powerThermal
+                // MOSFETs driven by pulse/555/PWM/logic are switching EMI aggressors AND thermal; else powerThermal
                 let nearSwitching = sharesNetWith(compID: comp.id, matching: { switchingKinds.contains($0.kind) }, snap: snap, netInfo: netInfo, compsByID: compsByID)
                 domains[comp.id] = nearSwitching ? .switchingEMI : .powerThermal
             } else if comp.kind == "npn" || comp.kind == "pnp" {
@@ -311,7 +325,9 @@ enum PCBPhysicsAnalyzer {
 
         // Second pass: classify capacitors as local decoupling when connected between a supply rail and GND
         let activeICs = snap.components.filter {
-            ["timer-555", "opamp", "comparator", "linear-regulator", "counter", "d-flip-flop", "nmos", "pmos", "npn", "pnp"].contains($0.kind)
+            ["timer555", "timer-555", "pwm-controller", "opamp", "comparator", "linear-regulator", "ldo-regulator", "hbridge",
+             "binary-counter", "decade-counter", "bcd-decoder", "shift-register", "d-flipflop", "jk-flipflop", "t-flipflop",
+             "counter", "d-flip-flop", "nmos", "pmos", "npn", "pnp"].contains($0.kind)
         }
         for comp in snap.components where comp.kind == "capacitor" {
             let nets = comp.terminals.compactMap { netInfo.terminalToNet["\(comp.id).\($0)"] }
@@ -916,8 +932,8 @@ enum PCBPhysicsAnalyzer {
             }
         }
 
-        // High-Z critical node trace length check (scales cleanly by pin count: ~16 mm budget per MST hop)
-        for hzNet in topo.highZCriticalNets {
+        // High-Z critical node trace length check (scales cleanly by pin count: ~16.5 mm budget per MST hop)
+        for hzNet in topo.highZCriticalNets where hzNet != topo.switchNodeNetID {
             let pinCount = netInfo.netToTerminals[hzNet]?.count ?? 2
             let maxBudgetMM = max(30.0, Double(max(2, pinCount) - 1) * 16.5)
             let totalLen = layout.traces.filter { $0.netID == hzNet }.reduce(0.0) { $0 + $1.lengthMM }
@@ -929,11 +945,114 @@ enum PCBPhysicsAnalyzer {
                     category: .emi,
                     severity: "warning",
                     title: "High-impedance node \(hzNet) is \(String(format: "%.0f", totalLen)) mm long",
-                    explanation: "Long traces on high-impedance feedback or Miller compensation nodes act as antennas for hum and RF instability.",
-                    action: "Keep feedback divider and Miller capacitor tightly grouped right beside the input/VAS transistor pins.",
+                    explanation: "Long traces on high-impedance feedback, photodiode summing, or Miller compensation nodes act as antennas for hum and RF instability.",
+                    action: "Keep feedback divider / RF-CF network tightly grouped right beside the input/op-amp/VAS pins.",
                     locationMM: layout.traces.first(where: { $0.netID == hzNet })?.points.first,
                     componentID: nil
                 ))
+            }
+        }
+
+        // 4i. Multi-Archetype Professional Engineering Audits (Galvanic Isolation, SMPS Switch Node, Flyback Clamp, H-Bridge Symmetry)
+        let isoBarrierX: Double? = topo.hasIsolationBarrier ? (layout.widthMM * 0.5) : nil
+        if let midX = isoBarrierX {
+            var isoBreaches = 0
+            for pid in topo.primarySideIDs {
+                if let pl = placementsByID[pid], pl.xMM > midX - 2.5 {
+                    isoBreaches += 1
+                    emiPenalty += 15
+                    flowPenalty += 15
+                    if isoBreaches <= 2 {
+                        findings.append(PCBPhysicsFinding(
+                            code: "isolation-creepage-breach",
+                            category: .partitioning,
+                            severity: "error",
+                            title: "Primary-side part \(pid) intrudes into the Galvanic Isolation Moat",
+                            explanation: "Primary (high-voltage/input) and secondary (isolated output) circuits must stay separated across a copper-free safety creepage barrier.",
+                            action: "Move \(pid) to the left (Primary) side of the center isolation barrier.",
+                            locationMM: PCBPointMM(x: pl.xMM, y: pl.yMM),
+                            componentID: pid
+                        ))
+                    }
+                }
+            }
+            for sid in topo.secondarySideIDs {
+                if let pl = placementsByID[sid], pl.xMM < midX + 2.5 {
+                    isoBreaches += 1
+                    emiPenalty += 15
+                    flowPenalty += 15
+                    if isoBreaches <= 2 {
+                        findings.append(PCBPhysicsFinding(
+                            code: "isolation-creepage-breach",
+                            category: .partitioning,
+                            severity: "error",
+                            title: "Secondary-side part \(sid) intrudes into the Galvanic Isolation Moat",
+                            explanation: "Primary and secondary circuits must remain physically isolated across the transformer/optocoupler safety moat.",
+                            action: "Move \(sid) to the right (Secondary) side of the center isolation barrier.",
+                            locationMM: PCBPointMM(x: pl.xMM, y: pl.yMM),
+                            componentID: sid
+                        ))
+                    }
+                }
+            }
+        }
+
+        // SMPS Switch Node audit (keep high-dV/dt SW copper compact to suppress radiated EMI!)
+        if topo.archetype == .switchingSMPS, let swNet = topo.switchNodeNetID {
+            let swLen = layout.traces.filter { $0.netID == swNet }.reduce(0.0) { $0 + $1.lengthMM }
+            if swLen > 42.0 {
+                emiPenalty += 12
+                flowPenalty += 10
+                findings.append(PCBPhysicsFinding(
+                    code: "smps-sw-node-long",
+                    category: .emi,
+                    severity: "warning",
+                    title: "SMPS switch node \(swNet) is \(String(format: "%.0f", swLen)) mm long",
+                    explanation: "In switching converters, the switch node swings rapidly at high dV/dt and radiates RF noise like a monopole antenna if stretched out.",
+                    action: "Pack the switching MOSFET, catch diode, and inductor tightly together so the SW node is as short as possible.",
+                    locationMM: layout.traces.first(where: { $0.netID == swNet })?.points.first,
+                    componentID: nil
+                ))
+            }
+        }
+
+        // Flyback Clamping Diode proximity audit (prevent inductive voltage kickback spikes!)
+        for pair in topo.flybackPairs {
+            guard let dPl = placementsByID[pair.diodeID], let cPl = placementsByID[pair.coilID] else { continue }
+            let d = hypot(dPl.xMM - cPl.xMM, dPl.yMM - cPl.yMM)
+            if d > 22.0 {
+                emiPenalty += 8
+                findings.append(PCBPhysicsFinding(
+                    code: "flyback-diode-distance",
+                    category: .emi,
+                    severity: "warning",
+                    title: "Flyback diode \(pair.diodeID) sits \(String(format: "%.1f", d)) mm from \(pair.coilID)",
+                    explanation: "When a relay or motor turns off, its coil generates a high-voltage spike. A distant flyback diode adds inductance and lets that spike ring.",
+                    action: "Place \(pair.diodeID) immediately beside \(pair.coilID)’s terminals.",
+                    locationMM: PCBPointMM(x: dPl.xMM, y: dPl.yMM),
+                    componentID: pair.diodeID
+                ))
+            }
+        }
+
+        // H-Bridge Half-Bridge Symmetry audit
+        if topo.archetype == .motorHBridge {
+            for pair in topo.complementaryPairs {
+                guard let uPl = placementsByID[pair.upperID], let lPl = placementsByID[pair.lowerID] else { continue }
+                let dx = abs(uPl.xMM - lPl.xMM)
+                if dx > 14.0 {
+                    flowPenalty += 8
+                    findings.append(PCBPhysicsFinding(
+                        code: "hbridge-asymmetry",
+                        category: .partitioning,
+                        severity: "warning",
+                        title: "\(pair.role) switches \(pair.upperID)/\(pair.lowerID) misaligned by \(String(format: "%.1f", dx)) mm",
+                        explanation: "Aligning each high-side switch vertically above its low-side partner keeps high-current shoot-through/commutation loops tiny and balanced.",
+                        action: "Align \(pair.upperID) directly above \(pair.lowerID) on opposite sides of the motor load.",
+                        locationMM: PCBPointMM(x: (uPl.xMM + lPl.xMM) * 0.5, y: (uPl.yMM + lPl.yMM) * 0.5),
+                        componentID: pair.upperID
+                    ))
+                }
             }
         }
 
@@ -949,6 +1068,11 @@ enum PCBPhysicsAnalyzer {
         let overall = Int((Double(thermalScore) * 0.22 + Double(emiScore) * 0.26 + Double(groundScore) * 0.18 + Double(mfgScore) * 0.24 + Double(signalFlowScore) * 0.10).rounded())
 
         return PCBPhysicsReport(
+            archetype: topo.archetype,
+            isolationBarrierXMM: isoBarrierX,
+            switchNodeNetID: topo.switchNodeNetID,
+            magneticInductorIDs: topo.magneticInductorIDs,
+            flybackPairs: topo.flybackPairs,
             componentDomains: cls.componentDomains,
             netClasses: cls.netClasses,
             decouplingParents: cls.decouplingParents,
@@ -1154,6 +1278,7 @@ enum PCBPhysicsAnalyzer {
 
         var md = "# PCB Engineering Design Review — \(title)\n\n"
         md += "## Executive Summary\n"
+        md += "- **Detected Design Archetype:** \(report.archetype.rawValue)\n"
         md += "- **Board Dimensions:** \(String(format: "%.1f", layout.widthMM)) mm × \(String(format: "%.1f", layout.heightMM)) mm (2-Layer FR-4, 1.6 mm, 1 oz Cu)\n"
         md += "- **Overall Engineering Score:** **\(report.overallScore) / 100**\n"
         md += "  - Thermal Spreading (IPC-2152): **\(report.thermalScore) / 100** (Peak ~\(Int(report.maxBoardTempC.rounded())) °C, Total Power \(EngineeringFormat.value(report.totalPowerW, unit: "W")))\n"

@@ -169,7 +169,7 @@ enum PCBAStarRouter {
         guard !baseAirwires.isEmpty else { return clean }
 
         func priorityRank(_ netID: String) -> Int {
-            if topo.highZCriticalNets.contains(netID) { return 0 } // Ultra-short High-Z feedback & Miller nodes first!
+            if topo.switchNodeNetID == netID || topo.highZCriticalNets.contains(netID) { return 0 } // Microscopic SMPS SW node & High-Z nodes first!
             switch cls.netClasses[netID] ?? .signal {
             case .switchingAggressor: return 1 // Shortest switching loops next (lowest EMI)
             case .highCurrent:        return 2
@@ -189,7 +189,7 @@ enum PCBAStarRouter {
         // Pass 1: Physics-priority routing with bend penalty, bus-corridor bias, EMI 3W repulsion & strong B.Cu ground-plane preservation
         var best = runSinglePass(layout: clean, airwires: ordered, snap: snap, netInfo: netInfo, cls: cls, topo: topo, maxExpansions: 65_000, groundPenalty: 1.15)
         if best.fallbackIDs.isEmpty {
-            return smoothTraces(best.layout, snapshot: snap)
+            return smoothTraces(best.layout, snapshot: snap, topo: topo)
         }
 
         // Pass 2 & Pass 3: Multi-Pass Rip-Up & Reroute — promote congested wires first & widen search budget
@@ -214,7 +214,7 @@ enum PCBAStarRouter {
             currentOrder = promoted
             if best.fallbackIDs.isEmpty { break }
         }
-        return smoothTraces(best.layout, snapshot: snap)
+        return smoothTraces(best.layout, snapshot: snap, topo: topo)
     }
 
     private static func runSinglePass(
@@ -260,15 +260,17 @@ enum PCBAStarRouter {
         var maxRoutedWidthMM = max(next.designRules.minTraceWidthMM, next.defaultTraceWidthMM)
         for wire in airwires {
             let peakI = netInfo.netPeakCurrentA[wire.netID] ?? 0
-            let isPower = wire.netID == netInfo.supplyNetID || wire.netID == netInfo.groundNetID || peakI >= 0.25
+            let isSwitchNode = (topo.switchNodeNetID == wire.netID)
+            let isPower = wire.netID == netInfo.supplyNetID || wire.netID == netInfo.groundNetID || peakI >= 0.25 || isSwitchNode
             let w = max(
                 next.designRules.minTraceWidthMM,
-                max(next.defaultTraceWidthMM, isPower ? max(0.60, PCBAutoLayoutEngine.ipc2221RecommendedWidthMM(currentA: peakI)) : next.defaultTraceWidthMM)
+                max(next.defaultTraceWidthMM, isPower ? max(isSwitchNode ? 0.65 : 0.60, PCBAutoLayoutEngine.ipc2221RecommendedWidthMM(currentA: peakI)) : next.defaultTraceWidthMM)
             )
             maxRoutedWidthMM = max(maxRoutedWidthMM, w)
         }
 
         var owner = [Int32](repeating: 0, count: totalStates)
+        var wideOwner = [Int32](repeating: 0, count: totalStates)
         var emiCost = [Float](repeating: 0, count: totalStates)
         var padCenterOwner: [Int: Int32] = [:]
 
@@ -293,7 +295,7 @@ enum PCBAStarRouter {
             }
         }
 
-        func markDisc(cxMM: Double, cyMM: Double, radiusMM: Double, layer: Int?, value: Int32) {
+        func markDisc(cxMM: Double, cyMM: Double, radiusMM: Double, layer: Int?, value: Int32, into grid: inout [Int32]) {
             let rCells = Int(ceil(radiusMM / cellMM))
             let (cgx, cgy) = toCell(PCBPointMM(x: cxMM, y: cyMM))
             let layers = layer.map { [$0] } ?? [0, 1]
@@ -311,12 +313,12 @@ enum PCBAStarRouter {
                         if px * px + py * py <= r2 {
                             let idx = base + y * gw + x
                             if value == -1 {
-                                owner[idx] = -1
-                            } else if owner[idx] == 0 {
-                                owner[idx] = value
-                            } else if owner[idx] > 0 && owner[idx] != value {
+                                grid[idx] = -1
+                            } else if grid[idx] == 0 {
+                                grid[idx] = value
+                            } else if grid[idx] > 0 && grid[idx] != value {
                                 // Contested clearance zone between two different nets -> forbidden to all nets
-                                owner[idx] = -2
+                                grid[idx] = -2
                             }
                         }
                     }
@@ -332,6 +334,7 @@ enum PCBAStarRouter {
                 for x in 0..<gw {
                     if x < edgeCells || x >= gw - edgeCells || y < edgeCells || y >= gh - edgeCells {
                         owner[base + y * gw + x] = -1
+                        wideOwner[base + y * gw + x] = -1
                     }
                 }
             }
@@ -339,13 +342,17 @@ enum PCBAStarRouter {
         if next.mountingHoles {
             let inset = 4.0
             for c in [(inset, inset), (next.widthMM - inset, inset), (next.widthMM - inset, next.heightMM - inset), (inset, next.heightMM - inset)] {
-                markDisc(cxMM: c.0, cyMM: c.1, radiusMM: 3.25, layer: nil, value: -1)
+                markDisc(cxMM: c.0, cyMM: c.1, radiusMM: 3.25, layer: nil, value: -1, into: &owner)
+                markDisc(cxMM: c.0, cyMM: c.1, radiusMM: 3.25, layer: nil, value: -1, into: &wideOwner)
             }
         }
 
-        // 2. Mark all component pads with their owning net + worst-case clearance halo
+        // 2. Mark all component pads with DUAL clearance halos:
+        //    - `owner`: exact signal-trace clearance (leaves 2.54 mm DIP pin escape alleys OPEN!)
+        //    - `wideOwner`: worst-case power-trace clearance (guarantees 0 DRC errors on wide power/SW traces!)
         let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
-        let padClearance = next.designRules.minClearanceMM + maxRoutedWidthMM * 0.5 + cellMM * 0.55
+        let signalPadClearance = next.designRules.minClearanceMM + next.defaultTraceWidthMM * 0.5 + cellMM * 0.30
+        let widePadClearance = next.designRules.minClearanceMM + maxRoutedWidthMM * 0.5 + cellMM * 0.52
         for pl in next.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
@@ -353,9 +360,10 @@ enum PCBAStarRouter {
                 let pt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                 let netStr = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"] ?? "UNCONNECTED:\(pl.componentID).\(pad.terminalName)"
                 let nid = netIdx(netStr)
-                let padR = max(pad.padWidthMM, pad.padHeightMM) * 0.5 + padClearance
+                let baseR = max(pad.padWidthMM, pad.padHeightMM) * 0.5
                 let targetLayer: Int? = pad.isSMD ? (pl.side == .front ? 0 : 1) : nil
-                markDisc(cxMM: pt.x, cyMM: pt.y, radiusMM: padR, layer: targetLayer, value: nid)
+                markDisc(cxMM: pt.x, cyMM: pt.y, radiusMM: baseR + signalPadClearance, layer: targetLayer, value: nid, into: &owner)
+                markDisc(cxMM: pt.x, cyMM: pt.y, radiusMM: baseR + widePadClearance, layer: targetLayer, value: nid, into: &wideOwner)
 
                 let (pgx, pgy) = toCell(pt)
                 for ly in (targetLayer.map { [$0] } ?? [0, 1]) {
@@ -366,6 +374,7 @@ enum PCBAStarRouter {
         // Restore each pad's own exact center cell so routes can always enter/exit their own pad
         for (idx, nid) in padCenterOwner {
             owner[idx] = nid
+            wideOwner[idx] = nid
         }
 
         // 8-directional moves: (dx, dy, baseCost, isHorizontal, isVertical)
@@ -388,12 +397,15 @@ enum PCBAStarRouter {
         var traceSeq = 1
         var viaSeq = 1
 
-        func markRoutedSegment(from a: PCBPointMM, to b: PCBPointMM, layer: Int, radiusMM: Double, netID: Int32) {
+        func markRoutedSegment(from a: PCBPointMM, to b: PCBPointMM, layer: Int, signalRadiusMM: Double, wideRadiusMM: Double, netID: Int32) {
             let dist = hypot(b.x - a.x, b.y - a.y)
             let steps = max(1, Int(ceil(dist / (cellMM * 0.5))))
             for s in 0...steps {
                 let t = Double(s) / Double(steps)
-                markDisc(cxMM: a.x + (b.x - a.x) * t, cyMM: a.y + (b.y - a.y) * t, radiusMM: radiusMM, layer: layer, value: netID)
+                let px = a.x + (b.x - a.x) * t
+                let py = a.y + (b.y - a.y) * t
+                markDisc(cxMM: px, cyMM: py, radiusMM: signalRadiusMM, layer: layer, value: netID, into: &owner)
+                markDisc(cxMM: px, cyMM: py, radiusMM: wideRadiusMM, layer: layer, value: netID, into: &wideOwner)
             }
         }
 
@@ -405,12 +417,21 @@ enum PCBAStarRouter {
             let isAggressor = (netClass == .switchingAggressor)
             let preserveGroundPlane = next.groundPourEnabled && (netClass != .ground)
             let peakI = netInfo.netPeakCurrentA[wire.netID] ?? 0
-            let isPower = wire.netID == netInfo.supplyNetID || wire.netID == netInfo.groundNetID || peakI >= 0.25
+            let isSwitchNode = (topo.switchNodeNetID == wire.netID)
+            let isPower = wire.netID == netInfo.supplyNetID || wire.netID == netInfo.groundNetID || peakI >= 0.25 || isSwitchNode
             let widthMM = max(
                 next.designRules.minTraceWidthMM,
-                max(next.defaultTraceWidthMM, isPower ? max(0.60, PCBAutoLayoutEngine.ipc2221RecommendedWidthMM(currentA: peakI)) : next.defaultTraceWidthMM)
+                max(next.defaultTraceWidthMM, isPower ? max(isSwitchNode ? 0.65 : 0.60, PCBAutoLayoutEngine.ipc2221RecommendedWidthMM(currentA: peakI)) : next.defaultTraceWidthMM)
             )
-            let traceHalo = widthMM * 0.5 + maxRoutedWidthMM * 0.5 + next.designRules.minClearanceMM + cellMM * 0.60
+            let useWideGrid = widthMM > next.defaultTraceWidthMM + 0.05
+            let signalTraceHalo = widthMM * 0.5 + next.defaultTraceWidthMM * 0.5 + next.designRules.minClearanceMM + cellMM * 0.45
+            let wideTraceHalo = widthMM * 0.5 + maxRoutedWidthMM * 0.5 + next.designRules.minClearanceMM + cellMM * 0.55
+
+            // Galvanic Isolation Moat enforcement: same-side primary or secondary nets NEVER cross the center moat!
+            let isoMidX = next.widthMM * 0.5
+            let wireCrossesMoat = (wire.from.x <= isoMidX && wire.to.x >= isoMidX) || (wire.from.x >= isoMidX && wire.to.x <= isoMidX)
+            let enforceIsoMoat = topo.hasIsolationBarrier && !wireCrossesMoat
+            let isoHalfMoatMM = 2.2
 
             let (sx, sy) = toCell(wire.from)
             let (tx, ty) = toCell(wire.to)
@@ -475,15 +496,22 @@ enum PCBAStarRouter {
                     guard nx >= 0 && nx < gw && ny >= 0 && ny < gh else { continue }
                     let nst = layer * layerSize + ny * gw + nx
 
-                    let cellOwner = owner[nst]
+                    let cellOwner = useWideGrid ? wideOwner[nst] : owner[nst]
                     let isTarget = (nx == tx && ny == ty)
                     if cellOwner != 0 && cellOwner != nid && !isTarget {
                         continue
                     }
+                    // Strictly respect Galvanic Isolation Moat for same-side Primary / Secondary nets
+                    if enforceIsoMoat && !isTarget {
+                        let cellXMM = Double(nx) * cellMM
+                        if abs(cellXMM - isoMidX) < isoHalfMoatMM {
+                            continue
+                        }
+                    }
                     // Prevent 45° diagonals from corner-clipping a foreign net or keepout
                     if dx != 0 && dy != 0 {
-                        let s1 = owner[layer * layerSize + cy * gw + nx]
-                        let s2 = owner[layer * layerSize + ny * gw + cx]
+                        let s1 = useWideGrid ? wideOwner[layer * layerSize + cy * gw + nx] : owner[layer * layerSize + cy * gw + nx]
+                        let s2 = useWideGrid ? wideOwner[layer * layerSize + ny * gw + cx] : owner[layer * layerSize + ny * gw + cx]
                         if (s1 != 0 && s1 != nid) || (s2 != 0 && s2 != nid) {
                             continue
                         }
@@ -516,7 +544,7 @@ enum PCBAStarRouter {
                 // Via transition to opposite layer
                 let otherLayer = 1 - layer
                 let vst = otherLayer * layerSize + cy * gw + cx
-                let viaCellOwner = owner[vst]
+                let viaCellOwner = useWideGrid ? wideOwner[vst] : owner[vst]
                 if viaCellOwner == 0 || viaCellOwner == nid {
                     let candG = curG + viaCost
                     if visitEpoch[vst] != epoch || candG < gScore[vst] {
@@ -549,7 +577,7 @@ enum PCBAStarRouter {
                     next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: pcbLayer, widthMM: widthMM, points: simplified))
                     traceSeq += 1
                     for i in 0..<(simplified.count - 1) {
-                        markRoutedSegment(from: simplified[i], to: simplified[i + 1], layer: runLayer, radiusMM: traceHalo, netID: nid)
+                        markRoutedSegment(from: simplified[i], to: simplified[i + 1], layer: runLayer, signalRadiusMM: signalTraceHalo, wideRadiusMM: wideTraceHalo, netID: nid)
                         if isAggressor {
                             // Deposit soft 3W EMI repulsion field on same layer + broadside field on opposite layer
                             let a = simplified[i], b = simplified[i + 1]
@@ -568,6 +596,7 @@ enum PCBAStarRouter {
                     // Ensure pad center cells remain enterable by their own net
                     for (idx, pNid) in padCenterOwner {
                         owner[idx] = pNid
+                        wideOwner[idx] = pNid
                     }
                 }
 
@@ -591,7 +620,10 @@ enum PCBAStarRouter {
                             outerMM: next.designRules.minViaOuterMM
                         ))
                         viaSeq += 1
-                        markDisc(cxMM: viaPt.x, cyMM: viaPt.y, radiusMM: next.designRules.minViaOuterMM * 0.5 + maxRoutedWidthMM * 0.5 + next.designRules.minClearanceMM + cellMM * 0.55, layer: nil, value: nid)
+                        let sigViaR = next.designRules.minViaOuterMM * 0.5 + next.defaultTraceWidthMM * 0.5 + next.designRules.minClearanceMM + cellMM * 0.40
+                        let wideViaR = next.designRules.minViaOuterMM * 0.5 + maxRoutedWidthMM * 0.5 + next.designRules.minClearanceMM + cellMM * 0.55
+                        markDisc(cxMM: viaPt.x, cyMM: viaPt.y, radiusMM: sigViaR, layer: nil, value: nid, into: &owner)
+                        markDisc(cxMM: viaPt.x, cyMM: viaPt.y, radiusMM: wideViaR, layer: nil, value: nid, into: &wideOwner)
                         runLayer = ly
                         runPts = [viaPt]
                     } else {
@@ -613,9 +645,10 @@ enum PCBAStarRouter {
 
     /// Post-route clearance-verified 45° rubber-band smoother:
     /// Collapses grid staircases into crisp straight & 45°-chamfered runs while strictly preserving zero DRC violations!
-    private static func smoothTraces(_ layout: PCBLayout, snapshot: WorkbenchSnapshot) -> PCBLayout {
+    private static func smoothTraces(_ layout: PCBLayout, snapshot: WorkbenchSnapshot, topo: PCBTopologyPlan) -> PCBLayout {
         var result = layout
         let edgeMargin = max(1.0, layout.designRules.edgeClearanceMM * 0.85)
+        let isoMidX = layout.widthMM * 0.5
         let mountCorners: [PCBPointMM] = layout.mountingHoles ? [
             PCBPointMM(x: 4.0, y: 4.0),
             PCBPointMM(x: layout.widthMM - 4.0, y: 4.0),
@@ -623,9 +656,12 @@ enum PCBAStarRouter {
             PCBPointMM(x: 4.0, y: layout.heightMM - 4.0)
         ] : []
 
-        func inSafeBounds(_ pts: [PCBPointMM]) -> Bool {
+        func inSafeBounds(_ pts: [PCBPointMM], protectIsoMoat: Bool) -> Bool {
             for pt in pts {
                 if pt.x < edgeMargin || pt.x > result.widthMM - edgeMargin || pt.y < edgeMargin || pt.y > result.heightMM - edgeMargin {
+                    return false
+                }
+                if protectIsoMoat && abs(pt.x - isoMidX) < 2.2 {
                     return false
                 }
             }
@@ -633,6 +669,14 @@ enum PCBAStarRouter {
                 for hole in mountCorners {
                     if PCBAutoLayoutEngine.distToSegment(p: hole, a: pts[i], b: pts[i + 1]) < 3.1 {
                         return false
+                    }
+                }
+                if protectIsoMoat {
+                    let a = pts[i], b = pts[i + 1]
+                    if (a.x <= isoMidX + 2.2 && b.x >= isoMidX - 2.2) || (b.x <= isoMidX + 2.2 && a.x >= isoMidX - 2.2) {
+                        if min(a.x, b.x) < isoMidX + 2.2 && max(a.x, b.x) > isoMidX - 2.2 {
+                            return false
+                        }
                     }
                 }
             }
@@ -646,10 +690,12 @@ enum PCBAStarRouter {
             // Try clean 2-segment 45° miter shortcut from start to end first (best-case pro look!)
             let start = tr.points.first!
             let end = tr.points.last!
+            let traceCrossesMoat = (start.x <= isoMidX && end.x >= isoMidX) || (start.x >= isoMidX && end.x <= isoMidX)
+            let protectMoat = topo.hasIsolationBarrier && !traceCrossesMoat
             var replaced = false
             for horizFirst in [true, false] {
                 let cand = PCB45Miter.segments(from: start, to: end, horizontalFirst: horizFirst)
-                if inSafeBounds(cand),
+                if inSafeBounds(cand, protectIsoMoat: protectMoat),
                    !PCB45Miter.hasClearanceConflict(points: cand, layer: tr.layer, widthMM: tr.widthMM, netID: tr.netID, layout: result, snapshot: snapshot) {
                     result.traces[idx].points = simplifyCollinear(cand)
                     replaced = true
@@ -669,7 +715,7 @@ enum PCBAStarRouter {
                     for horizFirst in [true, false] {
                         let miter = PCB45Miter.segments(from: a, to: b, horizontalFirst: horizFirst)
                         if miter.count < (j - i + 1),
-                           inSafeBounds(miter),
+                           inSafeBounds(miter, protectIsoMoat: protectMoat),
                            !PCB45Miter.hasClearanceConflict(points: miter, layer: tr.layer, widthMM: tr.widthMM, netID: tr.netID, layout: result, snapshot: snapshot) {
                             pts.replaceSubrange(i...j, with: miter)
                             result.traces[idx].points = pts

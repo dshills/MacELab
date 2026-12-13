@@ -1430,6 +1430,7 @@ final class MacELabTests: XCTestCase {
         ))
 
         // 1. Topology Engine must discover all core Class-AB analog motifs purely from the netlist
+        XCTAssertEqual(topo.archetype, .audioPowerAmp, "Class-AB must be classified as .audioPowerAmp")
         XCTAssertTrue(topo.isSplitRail, "Class-AB must be detected as split-rail (+VCC / -VEE)")
         XCTAssertTrue(topo.isAudioPowerAmp, "Class-AB must be detected as an audio power amplifier")
         XCTAssertTrue(topo.thermalTrackerIDs.contains("Q10"), "Q10 V_BE multiplier must be detected automatically as thermal tracker")
@@ -1506,5 +1507,134 @@ final class MacELabTests: XCTestCase {
         store.syncPhysicalLayoutsIfNeeded()
         XCTAssertEqual(store.pcbLayout.engineVersion, PCBLayout.currentEngineVersion, "Stale v1 auto-generated PCB must auto-upgrade to v2")
         XCTAssertLessThan(store.pcbLayout.heightMM, 120.0, "Upgraded Class-AB board should replace old 138x146 naive grid")
+    }
+
+    /// Multi-Domain Professional PCB Layout Benchmark across ALL 6 Industry Design Archetypes:
+    ///   1. Switching SMPS / Buck (`buck`, `flyback`)
+    ///   2. H-Bridge / Motor & Inductive Drive (`discrete-hbridge`, `relay-flasher`)
+    ///   3. Galvanic Isolation & Linear PSU (`transformer-supply`, `opto-switch`, `regulator-supply`)
+    ///   4. Precision Analog / Photodiode TIA (`photodiode-tia`, `ac-opamp`)
+    ///   5. Digital / Mixed-Signal & Counters (`display-counter`, `binary-counter`, `comparator-counter`)
+    ///   (6. Audio Power Amp is verified at 100/100 in `testClassABAmplifierMasterDesignerPCBQuality`)
+    @MainActor
+    func testAllSixProfessionalPCBArchetypes() async throws {
+        let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-archetypes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        struct CaseSpec {
+            let exampleID: String
+            let expectedArchetype: PCBDesignArchetype
+            let expectIsolationMoat: Bool
+            let minScore: Int
+        }
+
+        let cases: [CaseSpec] = [
+            // 1. Switching SMPS
+            CaseSpec(exampleID: "buck", expectedArchetype: .switchingSMPS, expectIsolationMoat: false, minScore: 85),
+            CaseSpec(exampleID: "flyback", expectedArchetype: .switchingSMPS, expectIsolationMoat: false, minScore: 85),
+            // 2. H-Bridge & Inductive Motor/Relay Drive
+            CaseSpec(exampleID: "discrete-hbridge", expectedArchetype: .motorHBridge, expectIsolationMoat: false, minScore: 85),
+            CaseSpec(exampleID: "relay-flasher", expectedArchetype: .motorHBridge, expectIsolationMoat: false, minScore: 85),
+            // 3. Galvanic Isolation & Linear PSU
+            CaseSpec(exampleID: "transformer-supply", expectedArchetype: .isolatedPower, expectIsolationMoat: true, minScore: 85),
+            CaseSpec(exampleID: "opto-switch", expectedArchetype: .isolatedPower, expectIsolationMoat: true, minScore: 85),
+            CaseSpec(exampleID: "regulator-supply", expectedArchetype: .isolatedPower, expectIsolationMoat: false, minScore: 85),
+            // 4. Precision Analog / Photodiode TIA
+            CaseSpec(exampleID: "photodiode-tia", expectedArchetype: .precisionAnalog, expectIsolationMoat: false, minScore: 85),
+            CaseSpec(exampleID: "ac-opamp", expectedArchetype: .precisionAnalog, expectIsolationMoat: false, minScore: 85),
+            // 5. Digital / Mixed-Signal & Counters
+            CaseSpec(exampleID: "display-counter", expectedArchetype: .digitalMixedSignal, expectIsolationMoat: false, minScore: 82),
+            CaseSpec(exampleID: "binary-counter", expectedArchetype: .digitalMixedSignal, expectIsolationMoat: false, minScore: 82),
+            CaseSpec(exampleID: "comparator-counter", expectedArchetype: .digitalMixedSignal, expectIsolationMoat: false, minScore: 82)
+        ]
+
+        for c in cases {
+            _ = await store.runCommand("example.load", params: ["id": .string(c.exampleID), "discard_changes": .bool(true)])
+            store.autoOptimizePCB(strategy: .balanced)
+
+            let layout = store.pcbLayout
+            let netInfo = PhysicalNetlistHelper.buildNetInfo(from: store.snapshot)
+            let topo = PCBSignalFlowAnalyzer.analyze(snapshot: store.snapshot, netInfo: netInfo)
+            let report = PCBPhysicsAnalyzer.analyze(layout: layout, snapshot: store.snapshot)
+            let drc = PCBDrcEngine.runDRC(layout: layout, snapshot: store.snapshot)
+            let unrouted = PCBAutoLayoutEngine.computeRatsnest(layout: layout, snapshot: store.snapshot)
+            let hardErrors = drc.filter { $0.severity == "error" }
+            let plByID = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.componentID, $0) })
+
+            let sigVias = layout.vias.filter { $0.purpose == .signal }.count
+            let totalCuMM = layout.traces.reduce(0.0) { $0 + $1.lengthMM }
+            print(String(
+                format: "[ARCHETYPE %-18s] %-16s | %.0fx%.0f mm | Score %3d/100 (T:%d EMI:%d GND:%d Flow:%d DRC:%d) | %2d traces (%.0f mm Cu) | %d sig vias | Findings: %@",
+                (c.exampleID as NSString).utf8String!,
+                (topo.archetype.shortLabel as NSString).utf8String!,
+                layout.widthMM, layout.heightMM,
+                report.overallScore, report.thermalScore, report.emiScore, report.groundIntegrityScore, report.signalFlowScore, report.manufacturabilityScore,
+                layout.traces.count, totalCuMM, sigVias,
+                report.findings.map(\.code).joined(separator: ",")
+            ))
+
+            XCTAssertEqual(topo.archetype, c.expectedArchetype, "\(c.exampleID) should be classified as \(c.expectedArchetype.rawValue), got \(topo.archetype.rawValue)")
+            XCTAssertTrue(hardErrors.isEmpty, "\(c.exampleID) must have 0 hard DRC errors, got: \(hardErrors.map(\.title))")
+            XCTAssertTrue(unrouted.isEmpty, "\(c.exampleID) must have 0 unrouted airwires")
+            XCTAssertGreaterThanOrEqual(report.overallScore, c.minScore, "\(c.exampleID) Engineering Score should be ≥ \(c.minScore), got \(report.overallScore)")
+
+            // Archetype-specific structural verification
+            if c.expectIsolationMoat {
+                XCTAssertTrue(topo.hasIsolationBarrier, "\(c.exampleID) must detect galvanic isolation barrier")
+                let midX = try XCTUnwrap(report.isolationBarrierXMM, "\(c.exampleID) must report isolationBarrierXMM")
+                XCTAssertFalse(report.findings.contains(where: { $0.code == "isolation-creepage-breach" }), "\(c.exampleID) must have 0 galvanic creepage breaches")
+                for pid in topo.primarySideIDs {
+                    if let pl = plByID[pid] {
+                        XCTAssertLessThan(pl.xMM, midX - 2.5, "\(c.exampleID) primary part \(pid) must stay strictly left of isolation moat")
+                    }
+                }
+                for sid in topo.secondarySideIDs {
+                    if let pl = plByID[sid] {
+                        XCTAssertGreaterThan(pl.xMM, midX + 2.5, "\(c.exampleID) secondary part \(sid) must stay strictly right of isolation moat")
+                    }
+                }
+                // Verify no stitching/thermal via sits inside the isolation moat
+                for via in layout.vias where via.purpose != .signal {
+                    XCTAssertGreaterThanOrEqual(abs(via.xMM - midX), 4.8, "\(c.exampleID) stitching via \(via.id) must stay outside isolation moat")
+                }
+            }
+
+            if c.exampleID == "buck" {
+                XCTAssertNotNil(topo.switchNodeNetID, "Buck converter must automatically detect its high-dV/dt switch node")
+                XCTAssertFalse(topo.magneticInductorIDs.isEmpty, "Buck converter must detect switching inductor flux keepout")
+                XCTAssertFalse(report.findings.contains(where: { $0.code == "smps-sw-node-long" }), "Buck switch node must stay compact")
+            }
+
+            if c.exampleID == "discrete-hbridge" {
+                XCTAssertEqual(topo.complementaryPairs.count, 2, "Discrete H-Bridge must automatically detect both Left & Right half-bridge legs")
+                XCTAssertFalse(report.findings.contains(where: { $0.code == "hbridge-asymmetry" }), "H-Bridge legs must be vertically aligned")
+            }
+
+            if c.exampleID == "photodiode-tia" {
+                XCTAssertFalse(topo.highZCriticalNets.isEmpty, "Photodiode TIA must detect high-Z inverting summing junction")
+                XCTAssertFalse(report.findings.contains(where: { $0.code == "highz-trace-length" }), "Photodiode TIA inverting summing node must stay ultra-short")
+            }
+
+            if c.exampleID == "binary-counter" && topo.alignedLEDBankIDs.count >= 2 {
+                let ys = topo.alignedLEDBankIDs.compactMap { plByID[$0]?.yMM }
+                if let minY = ys.min(), let maxY = ys.max() {
+                    XCTAssertLessThanOrEqual(maxY - minY, 6.0, "Binary counter front-panel LED bit bank should align cleanly in a horizontal row")
+                }
+            }
+        }
     }
 }

@@ -706,7 +706,7 @@ struct PCBVia: Codable, Identifiable, Equatable, Sendable {
 struct PCBLayout: Codable, Equatable, Sendable {
     /// Incremented whenever the automated PCB placement/routing engine advances so stale auto-generated
     /// layouts saved by older builds upgrade automatically while preserving user-customized boards.
-    static let currentEngineVersion: Int = 2
+    static let currentEngineVersion: Int = 3
 
     var widthMM: Double = 80.0
     var heightMM: Double = 55.0

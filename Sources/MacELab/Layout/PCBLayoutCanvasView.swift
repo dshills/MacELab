@@ -137,15 +137,17 @@ struct PCBLayoutCanvasView: View {
                         } else {
                             drawGridMM(in: &context, geom: geom)
                             if visibility.groundPour {
-                                drawGroundPourWithThermals(in: &context, geom: geom, netInfo: currentNetInfo)
+                                drawGroundPourWithThermals(in: &context, geom: geom, netInfo: currentNetInfo, report: currentPhysics)
                             }
                         }
                         if !realisticPreview {
                             drawThermalHeatsinkIslands(in: &context, geom: geom, report: currentPhysics)
+                            drawGalvanicIsolationBarrier(in: &context, geom: geom, report: currentPhysics)
                         }
                         if viewMode == .emi {
                             drawSignalFlowStageBands(in: &context, geom: geom, report: currentPhysics)
                             drawEMILoopsUnderlay(in: &context, geom: geom, report: currentPhysics)
+                            drawArchetypePhysicsOverlays(in: &context, geom: geom, report: currentPhysics)
                         }
                         if visibility.backCopper {
                             drawCopperLayer(.backCopper, in: &context, geom: geom, netInfo: currentNetInfo)
@@ -1471,9 +1473,9 @@ struct PCBLayoutCanvasView: View {
         context.fill(dots, with: .color(.white.opacity(0.14)))
     }
 
-    /// Renders B.Cu GND copper pour with realistic clearance anti-pads around non-GND pads/traces
-    /// and 4-spoke thermal relief bridges connecting every GND pad to the pour!
-    private func drawGroundPourWithThermals(in context: inout GraphicsContext, geom: PCBGeometry, netInfo: PhysicalNetInfo) {
+    /// Renders B.Cu GND copper pour with realistic clearance anti-pads around non-GND pads/traces,
+    /// split Galvanic Isolation Moat when applicable, and 4-spoke thermal relief bridges!
+    private func drawGroundPourWithThermals(in context: inout GraphicsContext, geom: PCBGeometry, netInfo: PhysicalNetInfo, report: PCBPhysicsReport) {
         guard store.pcbLayout.groundPourEnabled else { return }
         let insetMM = max(1.2, store.pcbLayout.designRules.edgeClearanceMM)
         let inset = CGFloat(insetMM) * geom.pxPerMM
@@ -1499,6 +1501,14 @@ struct PCBLayoutCanvasView: View {
                 with: .color(Color(red: 0.28, green: 0.66, blue: 0.98).opacity(isGndHighlighted ? 0.85 : 0.35 * dimFactor)),
                 style: StrokeStyle(lineWidth: isGndHighlighted ? 1.5 : 1.0, dash: [6, 4])
             )
+        }
+
+        // Split ground pour cleanly along the Galvanic Isolation Moat (zero copper bridging Primary & Secondary!)
+        if let isoXMM = report.isolationBarrierXMM {
+            let moatHalfPx = CGFloat(3.8) * geom.pxPerMM
+            let cx = geom.mmToScreen(PCBPointMM(x: isoXMM, y: 0)).x
+            let moatRect = CGRect(x: cx - moatHalfPx, y: rect.minY - 1, width: moatHalfPx * 2, height: rect.height + 2)
+            context.fill(Path(moatRect), with: .color(boardBg))
         }
 
         // Clearance cutouts around non-GND traces on B.Cu
@@ -1658,6 +1668,80 @@ struct PCBLayoutCanvasView: View {
     }
 
     // MARK: - Thermal Camera, Copper Heatsink Islands, Matched Pairs & EMI Overlays
+
+    private func drawGalvanicIsolationBarrier(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
+        guard let isoXMM = report.isolationBarrierXMM else { return }
+        let cx = geom.mmToScreen(PCBPointMM(x: isoXMM, y: 0)).x
+        let halfW = CGFloat(3.8) * geom.pxPerMM
+        let band = CGRect(x: cx - halfW, y: geom.boardRect.minY + 2, width: halfW * 2, height: geom.boardRect.height - 4)
+        let warnGold = Color(red: 1.0, green: 0.76, blue: 0.16)
+        context.fill(Path(band), with: .color(warnGold.opacity(viewMode == .emi ? 0.14 : 0.06)))
+
+        var centerLine = Path()
+        centerLine.move(to: CGPoint(x: cx, y: geom.boardRect.minY + 3))
+        centerLine.addLine(to: CGPoint(x: cx, y: geom.boardRect.maxY - 3))
+        context.stroke(centerLine, with: .color(warnGold.opacity(0.75)), style: StrokeStyle(lineWidth: 1.4, dash: [6, 4]))
+
+        context.draw(
+            Text("⚡ ISOLATION MOAT")
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(warnGold),
+            at: CGPoint(x: cx, y: geom.boardRect.maxY + 10),
+            anchor: .top
+        )
+        if viewMode == .emi {
+            context.draw(
+                Text("PRIMARY")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Color(red: 1.0, green: 0.56, blue: 0.30).opacity(0.85)),
+                at: CGPoint(x: (geom.boardRect.minX + cx - halfW) * 0.5, y: geom.boardRect.maxY + 10),
+                anchor: .top
+            )
+            context.draw(
+                Text("ISOLATED SECONDARY")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.30, green: 0.90, blue: 0.80).opacity(0.85)),
+                at: CGPoint(x: (cx + halfW + geom.boardRect.maxX) * 0.5, y: geom.boardRect.maxY + 10),
+                anchor: .top
+            )
+        }
+    }
+
+    private func drawArchetypePhysicsOverlays(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
+        // 1. SMPS Switching Inductor Magnetic Flux Keepout Rings
+        for indID in report.magneticInductorIDs {
+            guard let pl = store.pcbLayout.placements.first(where: { $0.componentID == indID }) else { continue }
+            let c = geom.mmToScreen(PCBPointMM(x: pl.xMM, y: pl.yMM))
+            let magenta = Color(red: 0.96, green: 0.36, blue: 0.78)
+            for ringMM in [7.0, 12.5] {
+                let r = CGFloat(ringMM) * geom.pxPerMM
+                context.stroke(
+                    Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
+                    with: .color(magenta.opacity(ringMM < 10 ? 0.55 : 0.30)),
+                    style: StrokeStyle(lineWidth: 1.1, dash: [4, 4])
+                )
+            }
+            context.draw(
+                Text("FLUX KEEPOUT")
+                    .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(magenta.opacity(0.85)),
+                at: CGPoint(x: c.x, y: c.y - CGFloat(12.5) * geom.pxPerMM - 4),
+                anchor: .bottom
+            )
+        }
+
+        // 2. Flyback Clamping Diode Snug Links
+        for pair in report.flybackPairs {
+            guard let dPl = store.pcbLayout.placements.first(where: { $0.componentID == pair.diodeID }),
+                  let cPl = store.pcbLayout.placements.first(where: { $0.componentID == pair.coilID }) else { continue }
+            let a = geom.mmToScreen(PCBPointMM(x: dPl.xMM, y: dPl.yMM))
+            let b = geom.mmToScreen(PCBPointMM(x: cPl.xMM, y: cPl.yMM))
+            var link = Path()
+            link.move(to: a); link.addLine(to: b)
+            let amber = Color(red: 1.0, green: 0.68, blue: 0.22)
+            context.stroke(link, with: .color(amber.opacity(0.85)), style: StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
+        }
+    }
 
     private func drawSignalFlowStageBands(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
         guard !report.stageByComponent.isEmpty, store.pcbLayout.placements.count >= 6 else { return }
@@ -1898,6 +1982,12 @@ struct PCBLayoutCanvasView: View {
                 Text("Score \(report.overallScore)")
                     .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(tone)
+                Text(report.archetype.shortLabel)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(palette.accentSoft, in: Capsule())
+                    .foregroundStyle(palette.accent)
                 Text("· T \(report.thermalScore) · EMI \(report.emiScore) · GND \(report.groundIntegrityScore)")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -1919,8 +2009,16 @@ struct PCBLayoutCanvasView: View {
         return VStack(alignment: .leading, spacing: 11) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Board Engineering Audit")
-                        .font(.system(size: 14, weight: .bold))
+                    HStack(spacing: 6) {
+                        Text("Board Engineering Audit")
+                            .font(.system(size: 14, weight: .bold))
+                        Text(report.archetype.shortLabel)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.accentSoft, in: Capsule())
+                            .foregroundStyle(palette.accent)
+                    }
                     Text("IPC-2152 Thermal · Ott 3W/Loop EMI · Hartley Return Plane")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
