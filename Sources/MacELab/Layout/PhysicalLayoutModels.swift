@@ -366,6 +366,35 @@ struct BreadboardHole: Codable, Hashable, Equatable, Sendable {
             return "\(letters[max(0, min(4, row))])\(col)"
         }
     }
+
+    var shortLabel: String {
+        switch zone {
+        case .topPlus: return "T+\(col)"
+        case .topMinus: return "T−\(col)"
+        case .bottomPlus: return "B+\(col)"
+        case .bottomMinus: return "B−\(col)"
+        case .upperStrip, .lowerStrip: return label
+        }
+    }
+
+    var isPowerRail: Bool {
+        switch zone {
+        case .topPlus, .topMinus, .bottomPlus, .bottomMinus: return true
+        case .upperStrip, .lowerStrip: return false
+        }
+    }
+
+    /// Vertical coordinate in 2.54 mm breadboard pitch units (centered at 0 on the DIP trench).
+    var pitchY: Double {
+        switch zone {
+        case .topPlus:     return -8.0
+        case .topMinus:    return -7.0
+        case .upperStrip:  return -5.0 + Double(max(0, min(4, row)))
+        case .lowerStrip:  return 1.0 + Double(max(0, min(4, row)))
+        case .bottomPlus:  return 7.0
+        case .bottomMinus: return 8.0
+        }
+    }
 }
 
 struct BreadboardPlacement: Codable, Identifiable, Equatable, Sendable {
@@ -385,6 +414,47 @@ struct BreadboardJumper: Codable, Identifiable, Equatable, Sendable {
     var to: BreadboardHole
     var colorHex: String
     var netID: String?
+
+    /// Physical distance between jumper endpoints in 2.54 mm pitch units (hole spacings).
+    var spanPitchUnits: Double {
+        hypot(Double(to.col - from.col), to.pitchY - from.pitchY)
+    }
+
+    /// Practical integer hole-span for picking pre-cut breadboard jumper wires.
+    var lengthHoles: Int {
+        max(1, Int(spanPitchUnits.rounded()))
+    }
+
+    /// Physical wire span in millimeters (excluding vertical bent ends).
+    var lengthMM: Double {
+        ((spanPitchUnits * 2.54) * 10.0).rounded() / 10.0
+    }
+
+    /// Standard pre-cut breadboard wire kit length bucket.
+    var kitLengthLabel: String {
+        switch lengthHoles {
+        case 1...3:  return "Short (2–3 holes · ~7 mm)"
+        case 4...6:  return "Medium (4–6 holes · ~13 mm)"
+        case 7...11: return "Long (7–11 holes · ~22 mm)"
+        default:     return "Extra-Long (\(lengthHoles)+ holes · Flex)"
+        }
+    }
+
+    var colorName: String {
+        switch colorHex.uppercased() {
+        case "#EF4444": return "Red"
+        case "#1E293B": return "Black"
+        case "#38BDF8": return "Cyan"
+        case "#F59E0B": return "Amber"
+        case "#22C55E": return "Green"
+        case "#A855F7": return "Purple"
+        case "#EC4899": return "Pink"
+        case "#14B8A6": return "Teal"
+        case "#F97316": return "Orange"
+        case "#818CF8": return "Indigo"
+        default:        return "Jumper"
+        }
+    }
 }
 
 struct BreadboardLayout: Codable, Equatable, Sendable {
@@ -400,6 +470,66 @@ struct BreadboardIssue: Identifiable, Equatable, Sendable {
     let title: String
     let detail: String
     let highlightComponentID: String?
+}
+
+// MARK: - Guided Step-by-Step Breadboard Build Plan
+
+enum BreadboardBuildPhase: Int, CaseIterable, Identifiable, Sendable {
+    case powerSetup = 1
+    case semiconductors = 2
+    case passives = 3
+    case jumpers = 4
+
+    var id: Int { rawValue }
+    var title: String {
+        switch self {
+        case .powerSetup:     return "1. Power & Rails"
+        case .semiconductors: return "2. ICs & Polarized Parts"
+        case .passives:       return "3. Resistors, Caps & Controls"
+        case .jumpers:        return "4. Jumper Wires"
+        }
+    }
+    var shortBadge: String {
+        switch self {
+        case .powerSetup:     return "POWER"
+        case .semiconductors: return "IC / SEMI"
+        case .passives:       return "PASSIVE"
+        case .jumpers:        return "WIRE"
+        }
+    }
+}
+
+struct BreadboardBuildStep: Identifiable, Equatable, Sendable {
+    let id: String
+    let stepNumber: Int
+    let phase: BreadboardBuildPhase
+    let title: String
+    let subtitle: String
+    let pinInstructions: [String]
+    let orientationTip: String?
+    let componentID: String?
+    let jumperID: String?
+    let targetHoles: [BreadboardHole]
+    let focusCol: Int
+    let colorHex: String?
+}
+
+struct BreadboardWireKitItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let colorName: String
+    let colorHex: String
+    let kitLengthLabel: String
+    let count: Int
+    let minHoles: Int
+    let maxHoles: Int
+}
+
+struct BreadboardBuildPlan: Equatable, Sendable {
+    let steps: [BreadboardBuildStep]
+    let wireKit: [BreadboardWireKitItem]
+    let sharedStripConnectionsSaved: Int
+
+    static let empty = BreadboardBuildPlan(steps: [], wireKit: [], sharedStripConnectionsSaved: 0)
 }
 
 // MARK: - 2-Layer, 4-Layer & 6-Layer Pro PCB Models

@@ -181,10 +181,23 @@ final class WorkbenchStore: ObservableObject {
         didSet {
             breadboardLayoutRevision &+= 1
             cachedBreadboardIssues = nil
+            cachedBreadboardBuildPlan = nil
+            if oldValue.circuitSignature != breadboardLayout.circuitSignature {
+                breadboardActiveStepIndex = 0
+                breadboardCompletedStepIDs.removeAll()
+                breadboardHighlightedNetID = nil
+            }
         }
     }
+    @Published var breadboardGuideMode = false
+    @Published var breadboardActiveStepIndex = 0
+    @Published var breadboardCompletedStepIDs: Set<String> = []
+    @Published var breadboardHighlightedNetID: String? = nil
+    @Published var breadboardFocusTargetCol: Int? = nil
+    @Published var breadboardFocusToken: Int = 0
     private var breadboardLayoutRevision: UInt64 = 0
     private var cachedBreadboardIssues: (key: String, value: [BreadboardIssue])?
+    private var cachedBreadboardBuildPlan: (key: String, value: BreadboardBuildPlan)?
     @Published var pcbLayout = PCBLayout() {
         didSet {
             pcbLayoutRevision &+= 1
@@ -615,6 +628,17 @@ final class WorkbenchStore: ObservableObject {
         let issues = BreadboardWiringChecker.check(layout: breadboardLayout, snapshot: snap)
         cachedBreadboardIssues = (key, issues)
         return issues
+    }
+
+    var breadboardBuildPlan: BreadboardBuildPlan {
+        let snap = snapshot
+        let key = "\(breadboardLayoutRevision)|\(breadboardLayout.circuitSignature)|\(snap?.components.count ?? 0)|\(snap?.wires.count ?? 0)"
+        if let cached = cachedBreadboardBuildPlan, cached.key == key {
+            return cached.value
+        }
+        let plan = BreadboardAutoBuilder.buildPlan(layout: breadboardLayout, snapshot: snap)
+        cachedBreadboardBuildPlan = (key, plan)
+        return plan
     }
 
     /// Full example catalog combining all ELab live-simulated examples and large-scale 6-layer industrial PCB references.
@@ -1875,15 +1899,45 @@ final class WorkbenchStore: ObservableObject {
 
     func autoBuildBreadboard() {
         breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
+        breadboardActiveStepIndex = 0
+        breadboardCompletedStepIDs.removeAll()
         savePhysicalLayouts()
         notify("Auto-built breadboard layout")
     }
 
     func setBreadboardSize(_ size: BreadboardSize) {
-        breadboardLayout.size = size
-        breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
-        breadboardLayout.size = size
+        breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot, preferredSize: size)
         savePhysicalLayouts()
+    }
+
+    func focusBreadboard(col: Int) {
+        breadboardFocusTargetCol = max(1, min(breadboardLayout.size.columns, col))
+        breadboardFocusToken &+= 1
+    }
+
+    func toggleBreadboardStepCompleted(_ stepID: String) {
+        if breadboardCompletedStepIDs.contains(stepID) {
+            breadboardCompletedStepIDs.remove(stepID)
+        } else {
+            breadboardCompletedStepIDs.insert(stepID)
+        }
+    }
+
+    func advanceBreadboardStep(markingCurrentDone: Bool) {
+        let steps = breadboardBuildPlan.steps
+        guard !steps.isEmpty else { return }
+        let idx = max(0, min(steps.count - 1, breadboardActiveStepIndex))
+        if markingCurrentDone {
+            breadboardCompletedStepIDs.insert(steps[idx].id)
+        }
+        let nextIdx = min(steps.count - 1, idx + 1)
+        breadboardActiveStepIndex = nextIdx
+        focusBreadboard(col: steps[nextIdx].focusCol)
+    }
+
+    func resetBreadboardBuildProgress() {
+        breadboardActiveStepIndex = 0
+        breadboardCompletedStepIDs.removeAll()
     }
 
     func moveBreadboardPart(componentID: String, toCol: Int, isLowerHalf: Bool) {

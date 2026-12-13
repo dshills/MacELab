@@ -226,7 +226,7 @@ enum PhysicalNetlistHelper {
 enum BreadboardAutoBuilder {
     static let signalWireColors = ["#38BDF8", "#F59E0B", "#A855F7", "#22C55E", "#EC4899", "#14B8A6", "#F97316", "#818CF8"]
 
-    static func autoBuild(from snapshot: WorkbenchSnapshot?) -> BreadboardLayout {
+    static func autoBuild(from snapshot: WorkbenchSnapshot?, preferredSize: BreadboardSize? = nil) -> BreadboardLayout {
         guard let snap = snapshot else { return BreadboardLayout() }
         let physicalComps = snap.components
             .filter { PhysicalFootprintLibrary.isPhysicalPart(kind: $0.kind) }
@@ -235,37 +235,76 @@ enum BreadboardAutoBuilder {
                 return a.position.y < b.position.y
             }
 
-        let size: BreadboardSize = {
+        let autoSize: BreadboardSize = {
             if physicalComps.count > 22 { return .dual1660 }
             if physicalComps.count > 10 { return .full830 }
             return .half400
+        }()
+        let size: BreadboardSize = {
+            guard let pref = preferredSize else { return autoSize }
+            return pref.columns >= autoSize.columns ? pref : pref
         }()
         let maxCol = size.columns
         let dense = physicalComps.count > 20
         let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
 
         var placements: [BreadboardPlacement] = []
-        var usedUpperCols: Set<Int> = []
-        var usedLowerCols: Set<Int> = []
+        var occupiedHoles: Set<BreadboardHole> = []
+        var stripOwnerNet: [String: String] = [:]          // stripID -> schematic netID (or unique sentinel)
+        var netStrips: [String: [(zone: BreadboardHole.Zone, col: Int)]] = [:] // netID -> strips holding it
+        var reservedUpperCols: Set<Int> = []
+        var reservedLowerCols: Set<Int> = []
 
-        // 1. Place trench-straddling parts (DIP ICs, tactile buttons) first
+        func netKey(compID: String, term: String) -> String {
+            netInfo.terminalToNet["\(compID).\(term)"] ?? "UNCONN:\(compID).\(term)"
+        }
+
+        func stripID(_ zone: BreadboardHole.Zone, _ col: Int) -> String {
+            zone == .upperStrip ? "TOP:\(col)" : "BOT:\(col)"
+        }
+
+        func freeRows(zone: BreadboardHole.Zone, col: Int, preferOrder: [Int]) -> [Int] {
+            preferOrder.filter { !occupiedHoles.contains(BreadboardHole(zone: zone, col: col, row: $0)) }
+        }
+
+        func canUseStrip(zone: BreadboardHole.Zone, col: Int, forNet net: String, minFreeHoles: Int = 1) -> Bool {
+            guard col >= 2 && col <= maxCol - 1 else { return false }
+            let sid = stripID(zone, col)
+            if let existing = stripOwnerNet[sid], existing != net { return false }
+            let freeCount = (0..<5).filter { !occupiedHoles.contains(BreadboardHole(zone: zone, col: col, row: $0)) }.count
+            return freeCount >= minFreeHoles
+        }
+
+        func registerPin(_ hole: BreadboardHole, net: String) {
+            occupiedHoles.insert(hole)
+            let sid = hole.stripID
+            if stripOwnerNet[sid] == nil {
+                stripOwnerNet[sid] = net
+                if !net.hasPrefix("UNCONN:") {
+                    netStrips[net, default: []].append((hole.zone, hole.col))
+                }
+            }
+            if hole.zone == .upperStrip { reservedUpperCols.insert(hole.col) }
+            else if hole.zone == .lowerStrip { reservedLowerCols.insert(hole.col) }
+        }
+
+        // 1. Place trench-straddling parts (DIP ICs, 7-segment displays, tactile buttons) first in signal-flow order
         var cursorTrench = 3
         var remaining: [ComponentModel] = []
         for comp in physicalComps {
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: .tht)
             if fp.straddlesTrench {
                 let span = max(2, fp.breadboardSpanCols)
-                if cursorTrench + span <= maxCol - 1 {
+                if cursorTrench + span <= maxCol - 2 {
                     var pinHoles: [String: BreadboardHole] = [:]
                     let half = max(1, (comp.terminals.count + 1) / 2)
                     for (idx, term) in comp.terminals.enumerated() {
                         let isTop = idx >= half
                         let offset = isTop ? (half - 1 - (idx - half)) : idx
-                        let col = min(maxCol, cursorTrench + offset)
+                        let col = min(maxCol - 1, cursorTrench + offset)
                         let hole = BreadboardHole(zone: isTop ? .upperStrip : .lowerStrip, col: col, row: isTop ? 4 : 0)
                         pinHoles[term] = hole
-                        usedUpperCols.insert(col)
-                        usedLowerCols.insert(col)
+                        registerPin(hole, net: netKey(compID: comp.id, term: term))
                     }
                     placements.append(BreadboardPlacement(
                         componentID: comp.id,
@@ -281,71 +320,213 @@ enum BreadboardAutoBuilder {
             remaining.append(comp)
         }
 
-        // 2. Place remaining 2-pin and 3-pin parts alternating cleanly between upper & lower halves with zero strip collisions
+        // 2. Place remaining 2-pin and 3-pin parts using Shared-Strip Chaining + Signal-Flow Affinity!
+        //    When two connected parts can share a 5-hole strip directly (e.g., R1 -> LED1 or IC pin -> pull-up),
+        //    plugging them into the same strip eliminates redundant jumper wires and makes physical assembly 2x easier!
         var upperCursor = 2
         var lowerCursor = 2
 
-        func findFreeSpan(start: Int, span: Int, used: Set<Int>) -> Int? {
-            var c = max(2, start)
-            while c + span <= maxCol - 1 {
-                let range = c...(c + span)
-                if range.allSatisfy({ !used.contains($0) }) {
-                    return c
+        func findFreeSpan(near targetCol: Int, span: Int, zone: BreadboardHole.Zone, countPins: Int = 2) -> Int? {
+            let used = zone == .lowerStrip ? reservedLowerCols : reservedUpperCols
+            let minC = 2, maxStart = maxCol - 2 - span
+            guard maxStart >= minC else { return nil }
+            let clamped = max(minC, min(maxStart, targetCol))
+            // Search outward from targetCol so connected parts stay right beside each other
+            for delta in 0...(maxStart - minC) {
+                for sign in [1, -1] {
+                    if delta == 0 && sign == -1 { continue }
+                    let c = clamped + delta * sign
+                    guard c >= minC && c <= maxStart else { continue }
+                    if countPins == 2 {
+                        // Ensure both endpoints are unused AND intermediate columns don't have tall colliding parts
+                        let range = c...(c + span)
+                        if range.allSatisfy({ !used.contains($0) }) { return c }
+                    } else {
+                        let range = c...(c + span)
+                        if range.allSatisfy({ !used.contains($0) }) { return c }
+                    }
                 }
-                c += 1
-            }
-            // Retry from column 2 in case gaps exist earlier
-            c = 2
-            while c + span <= maxCol - 1 {
-                let range = c...(c + span)
-                if range.allSatisfy({ !used.contains($0) }) {
-                    return c
-                }
-                c += 1
             }
             return nil
+        }
+
+        func preferredRowOrder(zone: BreadboardHole.Zone, isSupplyOrGnd: Bool) -> [Int] {
+            if zone == .upperStrip {
+                return isSupplyOrGnd ? [1, 2, 0, 3, 4] : [2, 1, 3, 0, 4]
+            } else {
+                return isSupplyOrGnd ? [3, 2, 4, 1, 0] : [2, 3, 1, 4, 0]
+            }
+        }
+
+        func isRailNet(_ net: String) -> Bool {
+            net == netInfo.groundNetID || net == netInfo.supplyNetID
         }
 
         for (idx, comp) in remaining.enumerated() {
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: .tht)
             let terms = comp.terminals.isEmpty ? ["1", "2"] : comp.terminals
             let minSpan = max(1, terms.count - 1)
-            let span = dense ? min(max(minSpan, 2), max(minSpan, fp.breadboardSpanCols)) : max(minSpan, fp.breadboardSpanCols)
-            let wantLower = (idx % 2 == 1) && (lowerCursor <= upperCursor + 4)
+            let defaultSpan = dense ? min(max(minSpan, 2), max(minSpan, fp.breadboardSpanCols)) : max(minSpan, min(4, fp.breadboardSpanCols))
+
+            // 2a. For 2-pin parts, try Shared-Strip Chaining first!
+            if terms.count == 2 {
+                let n0 = netKey(compID: comp.id, term: terms[0])
+                let n1 = netKey(compID: comp.id, term: terms[1])
+                var placedShared = false
+
+                // Case A: Both ends already exist on the SAME half within 1...5 columns -> bridge directly (0 jumpers!)
+                if !isRailNet(n0) && !isRailNet(n1) && n0 != n1,
+                   let strips0 = netStrips[n0], let strips1 = netStrips[n1] {
+                    var bestBridge: (zone: BreadboardHole.Zone, c0: Int, c1: Int, r0: Int, r1: Int, dist: Int)?
+                    for s0 in strips0 {
+                        for s1 in strips1 where s0.zone == s1.zone && s0.col != s1.col {
+                            let d = abs(s1.col - s0.col)
+                            guard d >= 1 && d <= 5 else { continue }
+                            let rows0 = freeRows(zone: s0.zone, col: s0.col, preferOrder: preferredRowOrder(zone: s0.zone, isSupplyOrGnd: false))
+                            let rows1 = freeRows(zone: s1.zone, col: s1.col, preferOrder: preferredRowOrder(zone: s1.zone, isSupplyOrGnd: false))
+                            guard let r0 = rows0.first, let r1 = rows1.first else { continue }
+                            let sharedRow = rows0.first(where: { rows1.contains($0) })
+                            let chosenR0 = sharedRow ?? r0
+                            let chosenR1 = sharedRow ?? r1
+                            if bestBridge == nil || d < bestBridge!.dist {
+                                bestBridge = (s0.zone, s0.col, s1.col, chosenR0, chosenR1, d)
+                            }
+                        }
+                    }
+                    if let b = bestBridge {
+                        let h0 = BreadboardHole(zone: b.zone, col: b.c0, row: b.r0)
+                        let h1 = BreadboardHole(zone: b.zone, col: b.c1, row: b.r1)
+                        registerPin(h0, net: n0)
+                        registerPin(h1, net: n1)
+                        placements.append(BreadboardPlacement(
+                            componentID: comp.id,
+                            pinHoles: [terms[0]: h0, terms[1]: h1],
+                            anchorCol: min(b.c0, b.c1),
+                            isLowerHalf: b.zone == .lowerStrip,
+                            rotatedVertical: false
+                        ))
+                        placedShared = true
+                    }
+                }
+
+                // Case B: One end belongs to an existing signal strip -> plug directly into that strip & extend cleanly!
+                if !placedShared && n0 != n1 {
+                    let candidates: [(anchorIdx: Int, anchorNet: String, otherNet: String)] = [
+                        (0, n0, n1), (1, n1, n0)
+                    ]
+                    outerShared: for cand in candidates {
+                        guard !isRailNet(cand.anchorNet), let existingStrips = netStrips[cand.anchorNet] else { continue }
+                        for st in existingStrips {
+                            // Keep at least 2 free holes on the strip (1 for this leg, 1 spare for jumpers/probes)
+                            guard canUseStrip(zone: st.zone, col: st.col, forNet: cand.anchorNet, minFreeHoles: 2) else { continue }
+                            let used = st.zone == .lowerStrip ? reservedLowerCols : reservedUpperCols
+                            let trySpans = Array(Set([defaultSpan, max(2, defaultSpan - 1), min(4, defaultSpan + 1), 2, 3])).sorted()
+                            for sp in trySpans {
+                                for dir in [1, -1] {
+                                    let otherCol = st.col + dir * sp
+                                    guard otherCol >= 2 && otherCol <= maxCol - 2 else { continue }
+                                    guard !used.contains(otherCol) else { continue }
+                                    guard canUseStrip(zone: st.zone, col: otherCol, forNet: cand.otherNet, minFreeHoles: 2) else { continue }
+                                    let anchorRows = freeRows(zone: st.zone, col: st.col, preferOrder: preferredRowOrder(zone: st.zone, isSupplyOrGnd: false))
+                                    guard let rA = anchorRows.first else { continue }
+                                    let otherRows = freeRows(zone: st.zone, col: otherCol, preferOrder: [rA] + preferredRowOrder(zone: st.zone, isSupplyOrGnd: isRailNet(cand.otherNet)))
+                                    guard let rO = otherRows.first else { continue }
+
+                                    let hA = BreadboardHole(zone: st.zone, col: st.col, row: rA)
+                                    let hO = BreadboardHole(zone: st.zone, col: otherCol, row: rO)
+                                    let h0 = cand.anchorIdx == 0 ? hA : hO
+                                    let h1 = cand.anchorIdx == 0 ? hO : hA
+                                    registerPin(h0, net: n0)
+                                    registerPin(h1, net: n1)
+                                    placements.append(BreadboardPlacement(
+                                        componentID: comp.id,
+                                        pinHoles: [terms[0]: h0, terms[1]: h1],
+                                        anchorCol: min(st.col, otherCol),
+                                        isLowerHalf: st.zone == .lowerStrip,
+                                        rotatedVertical: false
+                                    ))
+                                    placedShared = true
+                                    break outerShared
+                                }
+                            }
+                        }
+                    }
+                }
+                if placedShared { continue }
+            }
+
+            // 2b. Standard clean placement with signal-flow neighbor affinity
+            var neighborCols: [(col: Int, lower: Bool)] = []
+            for term in terms {
+                let n = netKey(compID: comp.id, term: term)
+                if !isRailNet(n), let strips = netStrips[n] {
+                    for st in strips { neighborCols.append((st.col, st.zone == .lowerStrip)) }
+                }
+            }
+            let preferLower: Bool = {
+                if !neighborCols.isEmpty {
+                    let lowerVotes = neighborCols.filter(\.lower).count
+                    return lowerVotes * 2 > neighborCols.count
+                }
+                return (idx % 2 == 1) && (lowerCursor <= upperCursor + 4)
+            }()
+            let targetCol: Int = {
+                if !neighborCols.isEmpty {
+                    let avg = neighborCols.map(\.col).reduce(0, +) / neighborCols.count
+                    return max(2, min(maxCol - 2 - defaultSpan, avg))
+                }
+                return preferLower ? lowerCursor : upperCursor
+            }()
 
             let chosen: (lower: Bool, col: Int) = {
-                if wantLower {
-                    if let c = findFreeSpan(start: lowerCursor, span: span, used: usedLowerCols) { return (true, c) }
-                    if let c = findFreeSpan(start: upperCursor, span: span, used: usedUpperCols) { return (false, c) }
+                if preferLower {
+                    if let c = findFreeSpan(near: targetCol, span: defaultSpan, zone: .lowerStrip, countPins: terms.count) { return (true, c) }
+                    if let c = findFreeSpan(near: targetCol, span: defaultSpan, zone: .upperStrip, countPins: terms.count) { return (false, c) }
                 } else {
-                    if let c = findFreeSpan(start: upperCursor, span: span, used: usedUpperCols) { return (false, c) }
-                    if let c = findFreeSpan(start: lowerCursor, span: span, used: usedLowerCols) { return (true, c) }
+                    if let c = findFreeSpan(near: targetCol, span: defaultSpan, zone: .upperStrip, countPins: terms.count) { return (false, c) }
+                    if let c = findFreeSpan(near: targetCol, span: defaultSpan, zone: .lowerStrip, countPins: terms.count) { return (true, c) }
                 }
-                return (wantLower, max(2, min(maxCol - span, wantLower ? lowerCursor : upperCursor)))
+                // Fallback compact span search if board is very dense
+                for fallbackZone: BreadboardHole.Zone in [.upperStrip, .lowerStrip] {
+                    if let c = findFreeSpan(near: 2, span: minSpan, zone: fallbackZone, countPins: terms.count) {
+                        return (fallbackZone == .lowerStrip, c)
+                    }
+                }
+                return (preferLower, max(2, min(maxCol - 2 - minSpan, preferLower ? lowerCursor : upperCursor)))
             }()
 
             let zone: BreadboardHole.Zone = chosen.lower ? .lowerStrip : .upperStrip
             let startCol = chosen.col
+            let actualSpan = (startCol + defaultSpan <= maxCol - 2) ? defaultSpan : minSpan
+            let pinRow = 2
 
             var pinHoles: [String: BreadboardHole] = [:]
-            let pinRow = 2
             if terms.count == 2 {
-                pinHoles[terms[0]] = BreadboardHole(zone: zone, col: startCol, row: pinRow)
-                pinHoles[terms[1]] = BreadboardHole(zone: zone, col: min(maxCol, startCol + span), row: pinRow)
+                let c0 = startCol
+                let c1 = min(maxCol - 1, startCol + actualSpan)
+                let r0 = freeRows(zone: zone, col: c0, preferOrder: [pinRow, 1, 3, 0, 4]).first ?? pinRow
+                let r1 = freeRows(zone: zone, col: c1, preferOrder: [r0, 1, 3, 0, 4]).first ?? pinRow
+                let h0 = BreadboardHole(zone: zone, col: c0, row: r0)
+                let h1 = BreadboardHole(zone: zone, col: c1, row: r1)
+                pinHoles[terms[0]] = h0
+                pinHoles[terms[1]] = h1
+                registerPin(h0, net: netKey(compID: comp.id, term: terms[0]))
+                registerPin(h1, net: netKey(compID: comp.id, term: terms[1]))
             } else {
                 for (pIdx, t) in terms.enumerated() {
-                    pinHoles[t] = BreadboardHole(zone: zone, col: min(maxCol, startCol + pIdx), row: pinRow)
+                    let c = min(maxCol - 1, startCol + pIdx)
+                    let r = freeRows(zone: zone, col: c, preferOrder: [pinRow, 1, 3, 0, 4]).first ?? pinRow
+                    let h = BreadboardHole(zone: zone, col: c, row: r)
+                    pinHoles[t] = h
+                    registerPin(h, net: netKey(compID: comp.id, term: t))
                 }
             }
 
             let gap = dense ? 1 : 2
-            for c in startCol...min(maxCol, startCol + span) {
-                if chosen.lower { usedLowerCols.insert(c) } else { usedUpperCols.insert(c) }
-            }
             if chosen.lower {
-                lowerCursor = min(maxCol - 2, startCol + span + gap)
+                lowerCursor = min(maxCol - 3, max(lowerCursor, startCol + actualSpan + gap))
             } else {
-                upperCursor = min(maxCol - 2, startCol + span + gap)
+                upperCursor = min(maxCol - 3, max(upperCursor, startCol + actualSpan + gap))
             }
 
             placements.append(BreadboardPlacement(
@@ -357,16 +538,22 @@ enum BreadboardAutoBuilder {
             ))
         }
 
-        // 3. Build color-coded jumper wires connecting every schematic net
+        // 3. Build neat, color-coded, zero-collision jumper wires connecting every schematic net
         var jumpers: [BreadboardJumper] = []
-        var occupiedHoles: Set<BreadboardHole> = Set(placements.flatMap { $0.pinHoles.values })
 
-        func pickFreeHoleInStrip(near hole: BreadboardHole, preferEdge: Bool = false) -> BreadboardHole {
+        func pickFreeHoleInStrip(near hole: BreadboardHole, preferEdge: Bool = false, preferTrench: Bool = false) -> BreadboardHole? {
             let candidateRows: [Int] = {
                 switch hole.zone {
-                case .upperStrip: return preferEdge ? [0, 1, 2, 3, 4] : [1, 3, 0, 4, 2]
-                case .lowerStrip: return preferEdge ? [4, 3, 2, 1, 0] : [3, 1, 4, 0, 2]
-                default: return [0]
+                case .upperStrip:
+                    if preferEdge { return [0, 1, 2, 3, 4] }
+                    if preferTrench { return [4, 3, 2, 1, 0] }
+                    return [1, 3, 0, 4, 2]
+                case .lowerStrip:
+                    if preferEdge { return [4, 3, 2, 1, 0] }
+                    if preferTrench { return [0, 1, 2, 3, 4] }
+                    return [3, 1, 4, 0, 2]
+                default:
+                    return [0]
                 }
             }()
             for r in candidateRows {
@@ -376,10 +563,25 @@ enum BreadboardAutoBuilder {
                     return cand
                 }
             }
-            return hole
+            return nil
         }
 
-        // Lookup terminal -> placed breadboard hole
+        func pickFreeRailHole(zone: BreadboardHole.Zone, nearCol: Int) -> BreadboardHole {
+            for d in 0..<maxCol {
+                for sgn in [1, -1] {
+                    if d == 0 && sgn == -1 { continue }
+                    let c = nearCol + d * sgn
+                    guard c >= 1 && c <= maxCol else { continue }
+                    let cand = BreadboardHole(zone: zone, col: c, row: 0)
+                    if !occupiedHoles.contains(cand) {
+                        occupiedHoles.insert(cand)
+                        return cand
+                    }
+                }
+            }
+            return BreadboardHole(zone: zone, col: max(1, min(maxCol, nearCol)), row: 0)
+        }
+
         var termToHole: [String: BreadboardHole] = [:]
         for pl in placements {
             for (term, hole) in pl.pinHoles {
@@ -393,7 +595,6 @@ enum BreadboardAutoBuilder {
             let holes = terms.compactMap { termToHole[$0] }
             guard !holes.isEmpty else { continue }
 
-            // Deduplicate by stripID so terminals already on the same strip don't need a redundant wire
             var uniqueStrips: [String: BreadboardHole] = [:]
             for h in holes {
                 if uniqueStrips[h.stripID] == nil {
@@ -406,7 +607,6 @@ enum BreadboardAutoBuilder {
             let isSupply = netID == netInfo.supplyNetID
 
             if isGround || isSupply {
-                // Route every pin on GND or +V directly to its nearest power rail!
                 let wireColor = isGround ? "#1E293B" : "#EF4444"
                 var usedTopRail = false
                 var usedBotRail = false
@@ -416,26 +616,41 @@ enum BreadboardAutoBuilder {
                     let railZone: BreadboardHole.Zone = isGround
                         ? (useTop ? .topMinus : .bottomMinus)
                         : (useTop ? .topPlus : .bottomPlus)
-                    let fromHole = pickFreeHoleInStrip(near: rep, preferEdge: true)
-                    let toRail = BreadboardHole(zone: railZone, col: rep.col, row: 0)
-                    occupiedHoles.insert(toRail)
+                    let fromHole = pickFreeHoleInStrip(near: rep, preferEdge: true) ?? rep
+                    let toRail = pickFreeRailHole(zone: railZone, nearCol: rep.col)
                     jumpers.append(BreadboardJumper(id: "J\(jumperSeq)", from: fromHole, to: toRail, colorHex: wireColor, netID: netID))
                     jumperSeq += 1
                 }
-                // Bridge top and bottom rails if both sides use this rail
                 if usedTopRail && usedBotRail {
                     let bridgeCol = maxCol - (isGround ? 1 : 2)
-                    let topR = BreadboardHole(zone: isGround ? .topMinus : .topPlus, col: bridgeCol, row: 0)
-                    let botR = BreadboardHole(zone: isGround ? .bottomMinus : .bottomPlus, col: bridgeCol, row: 0)
+                    let topR = pickFreeRailHole(zone: isGround ? .topMinus : .topPlus, nearCol: bridgeCol)
+                    let botR = pickFreeRailHole(zone: isGround ? .bottomMinus : .bottomPlus, nearCol: bridgeCol)
                     jumpers.append(BreadboardJumper(id: "J\(jumperSeq)", from: topR, to: botR, colorHex: wireColor, netID: netID))
                     jumperSeq += 1
                 }
             } else if stripReps.count >= 2 {
                 let wireColor = signalWireColors[colorIdx % signalWireColors.count]
                 colorIdx += 1
-                for i in 0..<(stripReps.count - 1) {
-                    let a = pickFreeHoleInStrip(near: stripReps[i])
-                    let b = pickFreeHoleInStrip(near: stripReps[i + 1])
+                // Minimum-spanning-tree nearest-neighbor chain so wires are as short & tidy as possible!
+                var remainingReps = stripReps
+                var connectedReps = [remainingReps.removeFirst()]
+                while !remainingReps.isEmpty {
+                    var bestPair: (cIdx: Int, rIdx: Int, dist: Double)?
+                    for (ci, cHole) in connectedReps.enumerated() {
+                        for (ri, rHole) in remainingReps.enumerated() {
+                            let d = hypot(Double(cHole.col - rHole.col), cHole.pitchY - rHole.pitchY)
+                            if bestPair == nil || d < bestPair!.dist {
+                                bestPair = (ci, ri, d)
+                            }
+                        }
+                    }
+                    guard let bp = bestPair else { break }
+                    let src = connectedReps[bp.cIdx]
+                    let dst = remainingReps.remove(at: bp.rIdx)
+                    connectedReps.append(dst)
+                    let crossesTrench = src.zone != dst.zone
+                    let a = pickFreeHoleInStrip(near: src, preferTrench: crossesTrench) ?? src
+                    let b = pickFreeHoleInStrip(near: dst, preferTrench: crossesTrench) ?? dst
                     jumpers.append(BreadboardJumper(id: "J\(jumperSeq)", from: a, to: b, colorHex: wireColor, netID: netID))
                     jumperSeq += 1
                 }
@@ -448,6 +663,198 @@ enum BreadboardAutoBuilder {
             jumpers: jumpers,
             circuitSignature: PhysicalNetlistHelper.circuitSignature(for: snap)
         )
+    }
+
+    /// Generates an ordered, beginner-friendly step-by-step physical assembly walkthrough & pre-cut wire kit.
+    static func buildPlan(layout: BreadboardLayout, snapshot: WorkbenchSnapshot?) -> BreadboardBuildPlan {
+        guard let snap = snapshot else { return .empty }
+        let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+
+        // Count how many physical pin-pairs already share a breadboard strip directly (saved jumpers!)
+        var stripPinCounts: [String: Int] = [:]
+        for pl in layout.placements {
+            for hole in pl.pinHoles.values {
+                stripPinCounts[hole.stripID, default: 0] += 1
+            }
+        }
+        let sharedSaved = stripPinCounts.values.reduce(0) { $0 + max(0, $1 - 1) }
+
+        func phaseFor(kind: String) -> BreadboardBuildPhase {
+            switch kind {
+            case "dc-source", "battery", "sine-source", "pulse-source", "finite-pulse-source", "linear-regulator", "ldo-regulator":
+                return .powerSetup
+            case "led", "diode", "zener", "schottky", "photodiode", "npn", "pnp", "nmos", "pmos", "njfet", "pjfet", "scr", "triac",
+                 "seven-segment", "timer555", "timer-555", "opamp", "comparator", "decade-counter", "bcd-decoder", "shift-register",
+                 "optocoupler", "pwm-controller":
+                return .semiconductors
+            default:
+                return .passives
+            }
+        }
+
+        func friendlyPinName(_ term: String, kind: String) -> String {
+            switch (kind, term.lowercased()) {
+            case ("led", "anode"): return "Anode (+ long leg)"
+            case ("led", "cathode"): return "Cathode (− flat edge)"
+            case ("diode", "cathode"), ("zener", "cathode"), ("schottky", "cathode"): return "Cathode (− silver band)"
+            case ("diode", "anode"), ("zener", "anode"), ("schottky", "anode"): return "Anode (+)"
+            case (_, "positive"): return "+ Positive"
+            case (_, "negative"): return "− Negative"
+            case (_, "base"): return "Base (B)"
+            case (_, "collector"): return "Collector (C)"
+            case (_, "emitter"): return "Emitter (E)"
+            case (_, "gate"): return "Gate (G)"
+            case (_, "drain"): return "Drain (D)"
+            case (_, "source"): return "Source (S)"
+            case (_, "wiper"): return "Wiper (center)"
+            default: return term
+            }
+        }
+
+        var rawSteps: [(phase: BreadboardBuildPhase, sortKey: (Int, String), step: BreadboardBuildStep)] = []
+
+        // 1. Component insertion steps
+        for pl in layout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let phase = phaseFor(kind: comp.kind)
+            let valStr: String = {
+                if let v = comp.value, let u = comp.unit, !u.isEmpty {
+                    return " (\(EngineeringFormat.value(v, unit: u)))"
+                }
+                return ""
+            }()
+            let orderedTerms = comp.terminals.filter { pl.pinHoles[$0] != nil }
+            let pinList = orderedTerms.isEmpty ? pl.pinHoles.keys.sorted() : orderedTerms
+            let targetHoles = pinList.compactMap { pl.pinHoles[$0] }
+            let pinInstructions = pinList.compactMap { term -> String? in
+                guard let h = pl.pinHoles[term] else { return nil }
+                return "\(friendlyPinName(term, kind: comp.kind)) → \(h.label)"
+            }
+            let holeSummary: String = {
+                if targetHoles.count == 2 { return "\(targetHoles[0].label) → \(targetHoles[1].label)" }
+                if let first = targetHoles.first, let last = targetHoles.last {
+                    return "\(first.label) … \(last.label) (\(targetHoles.count) pins)"
+                }
+                return "Col \(pl.anchorCol)"
+            }()
+            var tip = BreadboardGuideSidebarView.pinoutTip(for: comp.kind)
+            if comp.kind == "resistor", let ohms = comp.value {
+                let bandNames = ResistorColorBands.bands(forOhms: ohms).map(\.name).joined(separator: " · ")
+                tip = "Color bands: \(bandNames)"
+            }
+            let step = BreadboardBuildStep(
+                id: "part:\(pl.componentID)",
+                stepNumber: 0,
+                phase: phase,
+                title: "Insert \(pl.componentID)\(valStr)",
+                subtitle: holeSummary,
+                pinInstructions: pinInstructions,
+                orientationTip: tip,
+                componentID: pl.componentID,
+                jumperID: nil,
+                targetHoles: targetHoles,
+                focusCol: pl.anchorCol,
+                colorHex: nil
+            )
+            rawSteps.append((phase, (pl.anchorCol, pl.componentID), step))
+        }
+
+        // 2. Jumper wire steps (Rail bridges in Phase 1; power/ground/signal jumpers in Phase 4 sorted cleanly)
+        for j in layout.jumpers {
+            let isRailBridge = j.from.isPowerRail && j.to.isPowerRail
+            let phase: BreadboardBuildPhase = isRailBridge ? .powerSetup : .jumpers
+            let roleTag: String = {
+                if let n = j.netID {
+                    if n == netInfo.supplyNetID { return " (+V Power)" }
+                    if n == netInfo.groundNetID { return " (Ground)" }
+                    return " (\(n))"
+                }
+                return ""
+            }()
+            let priority = isRailBridge ? 0 : (j.colorHex.uppercased() == "#EF4444" ? 1 : (j.colorHex.uppercased() == "#1E293B" ? 2 : 3))
+            let title = isRailBridge
+                ? "Bridge \(j.colorName) Rail (\(j.id))"
+                : "Wire \(j.id) · \(j.colorName)\(roleTag)"
+            let subtitle = "\(j.from.label) → \(j.to.label) · \(j.lengthHoles)h (\(String(format: "%.1f", j.lengthMM)) mm)"
+            let step = BreadboardBuildStep(
+                id: "wire:\(j.id)",
+                stepNumber: 0,
+                phase: phase,
+                title: title,
+                subtitle: subtitle,
+                pinInstructions: [
+                    "Start end → \(j.from.label)",
+                    "Finish end → \(j.to.label)",
+                    "Wire size: \(j.kitLengthLabel)"
+                ],
+                orientationTip: isRailBridge ? "Links the top and bottom power rails together." : nil,
+                componentID: nil,
+                jumperID: j.id,
+                targetHoles: [j.from, j.to],
+                focusCol: (j.from.col + j.to.col) / 2,
+                colorHex: j.colorHex
+            )
+            rawSteps.append((phase, (priority * 1000 + min(j.from.col, j.to.col), j.id), step))
+        }
+
+        let sorted = rawSteps.sorted { a, b in
+            if a.phase.rawValue != b.phase.rawValue { return a.phase.rawValue < b.phase.rawValue }
+            if a.sortKey.0 != b.sortKey.0 { return a.sortKey.0 < b.sortKey.0 }
+            return a.sortKey.1 < b.sortKey.1
+        }
+        let numbered = sorted.enumerated().map { idx, entry in
+            BreadboardBuildStep(
+                id: entry.step.id,
+                stepNumber: idx + 1,
+                phase: entry.step.phase,
+                title: entry.step.title,
+                subtitle: entry.step.subtitle,
+                pinInstructions: entry.step.pinInstructions,
+                orientationTip: entry.step.orientationTip,
+                componentID: entry.step.componentID,
+                jumperID: entry.step.jumperID,
+                targetHoles: entry.step.targetHoles,
+                focusCol: entry.step.focusCol,
+                colorHex: entry.step.colorHex
+            )
+        }
+
+        // 3. Pre-cut wire kit summary grouped by (colorName, kitLengthLabel)
+        struct KitKey: Hashable { let colorName: String; let colorHex: String; let kitLabel: String }
+        var kitCounts: [KitKey: (count: Int, minH: Int, maxH: Int)] = [:]
+        for j in layout.jumpers {
+            let k = KitKey(colorName: j.colorName, colorHex: j.colorHex, kitLabel: j.kitLengthLabel)
+            if var cur = kitCounts[k] {
+                cur.count += 1
+                cur.minH = min(cur.minH, j.lengthHoles)
+                cur.maxH = max(cur.maxH, j.lengthHoles)
+                kitCounts[k] = cur
+            } else {
+                kitCounts[k] = (1, j.lengthHoles, j.lengthHoles)
+            }
+        }
+        let wireKit = kitCounts.map { k, v in
+            BreadboardWireKitItem(
+                id: "\(k.colorName)|\(k.kitLabel)",
+                colorName: k.colorName,
+                colorHex: k.colorHex,
+                kitLengthLabel: k.kitLabel,
+                count: v.count,
+                minHoles: v.minH,
+                maxHoles: v.maxH
+            )
+        }.sorted { a, b in
+            if a.colorName != b.colorName {
+                // Red & Black power wires first
+                let rank: (String) -> Int = { $0 == "Red" ? 0 : ($0 == "Black" ? 1 : 2) }
+                if rank(a.colorName) != rank(b.colorName) { return rank(a.colorName) < rank(b.colorName) }
+                return a.colorName < b.colorName
+            }
+            return a.minHoles < b.minHoles
+        }
+
+        return BreadboardBuildPlan(steps: numbered, wireKit: wireKit, sharedStripConnectionsSaved: sharedSaved)
     }
 
     /// Translates a placed component to a new anchor column / half cleanly.

@@ -2244,4 +2244,98 @@ final class MacELabTests: XCTestCase {
         _ = await store.runCommand("example.load", params: ["id": .string("hbridge-motor"), "discard_changes": .bool(true)])
         XCTAssertFalse(store.motorSpeedMap().isEmpty, "H-Bridge motor circuit should expose live motor speed map for 3D spinning rotor")
     }
+
+    @MainActor
+    func testBreadboard3DCameraSharedStripsAndBuildPlan() async throws {
+        // 1. Verify exact 3D perspective camera projection <-> ray-plane unprojection across Zoom, Pan, Tilt (0°..55°), and Yaw (-35°..+35°)
+        let configs: [(zoom: CGFloat, pan: CGSize, tilt: Double, yaw: Double)] = [
+            (1.0, .zero, 0, 0),
+            (1.5, CGSize(width: 4, height: -2), 28, 0),
+            (2.8, CGSize(width: -8, height: 3), 48, 22),
+            (0.75, CGSize(width: 6, height: 1), 52, -30)
+        ]
+        for cfg in configs {
+            let geom = BreadboardCameraGeometry(
+                canvasSize: CGSize(width: 1200, height: 700),
+                columns: 63,
+                zoom: cfg.zoom,
+                panPitch: cfg.pan,
+                tiltDeg: cfg.tilt,
+                yawDeg: cfg.yaw
+            )
+            let sampleHoles = [
+                BreadboardHole(zone: .topPlus, col: 4, row: 0),
+                BreadboardHole(zone: .upperStrip, col: 18, row: 2),
+                BreadboardHole(zone: .lowerStrip, col: 35, row: 4),
+                BreadboardHole(zone: .bottomMinus, col: 58, row: 0)
+            ]
+            for hole in sampleHoles {
+                let screenPt = geom.projectHole(hole, z: 0)
+                let back = try XCTUnwrap(geom.unprojectToBoard(screenPt), "Unprojection must succeed for \(hole.label)")
+                XCTAssertEqual(Double(back.x), Double(geom.boardX(forCol: hole.col)), accuracy: 1e-4)
+                XCTAssertEqual(Double(back.y), hole.pitchY, accuracy: 1e-4)
+                XCTAssertEqual(geom.hitTestHole(at: screenPt), hole, "Hit test must resolve exact hole \(hole.label) under zoom=\(cfg.zoom), tilt=\(cfg.tilt), yaw=\(cfg.yaw)")
+            }
+        }
+
+        // 2. Verify shared-strip auto-build, zero hole collisions, zero wiring errors, and complete Build Plan across diverse circuits
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-bb3d-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        for exID in ["led", "rc", "npn", "555-flasher", "display-counter", "full-class-ab"] {
+            _ = await store.runCommand("example.load", params: ["id": .string(exID), "discard_changes": .bool(true)])
+            let bb = BreadboardAutoBuilder.autoBuild(from: store.snapshot)
+            let issues = BreadboardWiringChecker.check(layout: bb, snapshot: store.snapshot)
+            XCTAssertTrue(issues.isEmpty, "Upgraded BreadboardAutoBuilder for \(exID) must have 0 wiring issues, got: \(issues.map(\.title))")
+
+            // Zero hole collisions across all component pins and jumper endpoints!
+            var seenHoles: Set<BreadboardHole> = []
+            for pl in bb.placements {
+                for h in pl.pinHoles.values {
+                    XCTAssertTrue(seenHoles.insert(h).inserted, "\(exID): component pin hole \(h.label) collided with another pin!")
+                }
+            }
+            for j in bb.jumpers {
+                XCTAssertTrue(seenHoles.insert(j.from).inserted, "\(exID): jumper \(j.id) start hole \(j.from.label) collided!")
+                XCTAssertTrue(seenHoles.insert(j.to).inserted, "\(exID): jumper \(j.id) end hole \(j.to.label) collided!")
+                XCTAssertGreaterThanOrEqual(j.lengthHoles, 1)
+                XCTAssertGreaterThan(j.lengthMM, 0)
+            }
+
+            // Build plan must cover every placed part & jumper and produce a wire kit summary
+            let plan = BreadboardAutoBuilder.buildPlan(layout: bb, snapshot: store.snapshot)
+            XCTAssertEqual(plan.steps.count, bb.placements.count + bb.jumpers.count, "\(exID): build plan must include every part and jumper")
+            XCTAssertFalse(plan.steps.isEmpty)
+            if !bb.jumpers.isEmpty {
+                XCTAssertFalse(plan.wireKit.isEmpty, "\(exID): wire kit should summarize required jumper lengths & colors")
+            }
+            if exID == "led" || exID == "555-flasher" || exID == "full-class-ab" {
+                XCTAssertGreaterThan(plan.sharedStripConnectionsSaved, 0, "\(exID): shared-strip chaining should eliminate redundant jumpers")
+            }
+        }
+
+        // 3. Verify step-by-step progress & focus state on WorkbenchStore
+        store.breadboardGuideMode = true
+        store.breadboardActiveStepIndex = 0
+        let firstStepID = try XCTUnwrap(store.breadboardBuildPlan.steps.first?.id)
+        store.advanceBreadboardStep(markingCurrentDone: true)
+        XCTAssertTrue(store.breadboardCompletedStepIDs.contains(firstStepID))
+        XCTAssertEqual(store.breadboardActiveStepIndex, min(1, store.breadboardBuildPlan.steps.count - 1))
+        XCTAssertNotNil(store.breadboardFocusTargetCol)
+    }
 }
