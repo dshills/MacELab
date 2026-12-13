@@ -182,6 +182,7 @@ final class WorkbenchStore: ObservableObject {
     @Published var isBusy = false
     @Published var isOptimizingPCB = false
     @Published var isViewingLocalIndustrialPCB = false
+    @Published var isActiveTab = true
     private var optimizingIndustrialSignature: String?
     private var forceAcceptNextBackendEnvelope = false
 
@@ -281,10 +282,14 @@ final class WorkbenchStore: ObservableObject {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
+                if !self.isActiveTab {
+                    try? await Task.sleep(nanoseconds: 750_000_000)
+                    continue
+                }
                 let delayNs = self.pollingIntervalNanoseconds()
                 try? await Task.sleep(nanoseconds: delayNs)
                 if Task.isCancelled { break }
-                if !self.isBusy {
+                if !self.isBusy && self.isActiveTab {
                     await self.pollOnce()
                 }
             }

@@ -3,6 +3,7 @@ import AppKit
 
 struct MainWorkbenchView: View {
     @ObservedObject var store: WorkbenchStore
+    var tabManager: WorkbenchTabManager? = nil
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.openWindow) private var openWindow
 
@@ -17,7 +18,7 @@ struct MainWorkbenchView: View {
 
     var body: some View {
         ZStack {
-            if store.isConnected {
+            if store.isConnected || (tabManager?.tabs.count ?? 0) > 1 {
                 workbenchBody
             } else {
                 startupOverlay
@@ -84,6 +85,13 @@ struct MainWorkbenchView: View {
         VStack(spacing: 0) {
             topHeaderBar
 
+            if let tabManager {
+                WorkbenchTabBar(tabManager: tabManager, palette: palette)
+            }
+
+            if !store.isConnected {
+                startupOverlay
+            } else {
             HStack(spacing: 0) {
                 if store.showSidebar {
                     PartsSidebarView(store: store, palette: palette)
@@ -91,7 +99,7 @@ struct MainWorkbenchView: View {
                     Rectangle().fill(palette.borderSubtle).frame(width: 1)
                 }
 
-                // Center: Active Workspace Canvas (Schematic | Breadboard | 2-Layer PCB) + Resizable Instrument Bench
+                // Center: Active Workspace Canvas (Schematic | Breadboard | PCB | 3D) + Resizable Instrument Bench
                 VStack(spacing: 0) {
                     Group {
                         switch store.canvasMode {
@@ -105,6 +113,7 @@ struct MainWorkbenchView: View {
                             PCB3DCanvasView(store: store, palette: palette)
                         }
                     }
+                    .id(tabManager?.activeTabID)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if store.showInstruments {
@@ -164,6 +173,7 @@ struct MainWorkbenchView: View {
                     InspectorView(store: store, palette: palette)
                         .frame(width: inspectorWidth)
                 }
+            }
             }
 
             bottomStatusBar
@@ -353,6 +363,7 @@ struct MainWorkbenchView: View {
                     ForEach(AppAppearance.allCases) { theme in
                         Button {
                             store.appearance = theme
+                            tabManager?.syncAppearanceAcrossTabs(theme)
                         } label: {
                             Label(theme.label, systemImage: store.appearance == theme ? "checkmark" : theme.iconName)
                         }
@@ -546,9 +557,23 @@ struct MainWorkbenchView: View {
     private func modalContent(for modal: ActiveSheetModal) -> some View {
         switch modal {
         case .examples:
-            ExamplesBrowserSheet(store: store)
+            ExamplesBrowserSheet(
+                store: store,
+                onOpenInNewTab: tabManager.map { mgr in
+                    { id, title in
+                        mgr.openNewTab(blank: false, exampleID: id, exampleTitle: title)
+                    }
+                }
+            )
         case .projects:
-            ProjectsLibrarySheet(store: store)
+            ProjectsLibrarySheet(
+                store: store,
+                onOpenInNewTab: tabManager.map { mgr in
+                    { entry, isRecovery in
+                        mgr.openNewTab(blank: false, projectEntry: entry, isRecovery: isRecovery)
+                    }
+                }
+            )
         case .compareChange(let partID):
             CompareChangeSheet(store: store, partID: partID)
         case .schematicReplay(let recID):

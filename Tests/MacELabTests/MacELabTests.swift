@@ -2257,4 +2257,75 @@ final class MacELabTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(placedIDs.count, 80, "Industrial PCB must immediately populate ≥ 80 placements for 3D view")
         XCTAssertTrue(placedIDs.isSubset(of: indIDs), "Every 3D PCB placement must match the newly loaded circuit's components")
     }
+
+    /// Verifies multi-tab workspace isolation: multiple schematics open simultaneously in one window
+    /// maintain independent backend sessions, canvas modes, background polling throttling, and clean closing.
+    @MainActor
+    func testMultiTabIndependentSchemasSwitchingAndClosing() async throws {
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-tabs-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let engine = EngineProcessManager()
+        defer { engine.shutdownGracefully() }
+
+        let mgr = WorkbenchTabManager(engineManager: engine, persistPrimaryCookie: false)
+        defer { mgr.detachAllTabs() }
+        await mgr.bootstrapInitialTabIfNeeded()
+        XCTAssertEqual(mgr.tabs.count, 1)
+        XCTAssertTrue(mgr.activeStore.isConnected)
+
+        let tab1 = mgr.tabs[0]
+        _ = await tab1.store.runCommand("example.load", params: ["id": .string("led"), "discard_changes": .bool(true)])
+        tab1.store.canvasMode = .schematic
+        XCTAssertEqual(tab1.store.snapshot?.example?.info.id, "led")
+
+        // Open a 2nd tab with RC circuit in PCB mode
+        let tab2 = mgr.openNewTab(blank: false, exampleID: "rc", exampleTitle: "RC charging")
+        // Wait for tab2 bootstrap + example load
+        for _ in 0..<40 {
+            if tab2.store.snapshot?.example?.info.id == "rc" { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        tab2.store.canvasMode = .pcb
+        XCTAssertEqual(mgr.tabs.count, 2)
+        XCTAssertEqual(mgr.activeTabID, tab2.id)
+        XCTAssertTrue(tab2.store.isActiveTab)
+        XCTAssertFalse(tab1.store.isActiveTab, "Background tab must throttle polling when inactive")
+        XCTAssertEqual(tab2.store.snapshot?.example?.info.id, "rc")
+        XCTAssertEqual(tab1.store.snapshot?.example?.info.id, "led", "Opening tab 2 must not alter tab 1")
+
+        let tok1 = await tab1.store.client?.currentWorkspaceToken()
+        let tok2 = await tab2.store.client?.currentWorkspaceToken()
+        XCTAssertNotNil(tok1)
+        XCTAssertNotNil(tok2)
+        XCTAssertNotEqual(tok1, tok2, "Each tab must have an isolated ELab workspace session cookie")
+
+        // Switch tabs via Next / Previous and verify each tab retains its own circuit and canvas mode
+        mgr.selectPreviousTab()
+        XCTAssertEqual(mgr.activeTabID, tab1.id)
+        XCTAssertTrue(tab1.store.isActiveTab)
+        XCTAssertFalse(tab2.store.isActiveTab)
+        XCTAssertEqual(mgr.activeStore.canvasMode, .schematic)
+
+        mgr.selectNextTab()
+        XCTAssertEqual(mgr.activeTabID, tab2.id)
+        XCTAssertEqual(mgr.activeStore.canvasMode, .pcb)
+
+        // Close tab 2 cleanly and verify tab 1 becomes active again
+        mgr.closeTab(tab2.id, force: true)
+        XCTAssertEqual(mgr.tabs.count, 1)
+        XCTAssertEqual(mgr.activeTabID, tab1.id)
+        XCTAssertTrue(tab1.store.isActiveTab)
+        XCTAssertEqual(mgr.activeStore.snapshot?.example?.info.id, "led")
+    }
 }

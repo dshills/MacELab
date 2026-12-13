@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct ProjectsLibrarySheet: View {
     @ObservedObject var store: WorkbenchStore
+    var onOpenInNewTab: ((ProjectEntry, Bool) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     enum Tab: String, CaseIterable, Identifiable {
@@ -157,6 +158,16 @@ struct ProjectsLibrarySheet: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             } else {
+                if let onOpenInNewTab {
+                    Button("New Tab") {
+                        dismiss()
+                        onOpenInNewTab(entry, isRecovery)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Open in a new workspace tab")
+                }
+
                 Button(isRecovery ? "Recover Copy" : "Open") {
                     store.openSavedProject(entry, isRecovery: isRecovery)
                 }

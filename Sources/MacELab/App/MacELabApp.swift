@@ -8,8 +8,9 @@ final class WindowSessionRegistry {
     static let shared = WindowSessionRegistry()
 
     private var primaryOwnerID: UUID?
-    private var activeStores: [UUID: WorkbenchStore] = [:]
+    private var activeTabManagers: [UUID: WorkbenchTabManager] = [:]
     weak var lastFocusedStore: WorkbenchStore?
+    weak var lastFocusedTabManager: WorkbenchTabManager?
 
     func claimSlot(for windowID: UUID) -> Bool {
         if primaryOwnerID == nil {
@@ -19,26 +20,28 @@ final class WindowSessionRegistry {
         return false
     }
 
-    func register(store: WorkbenchStore, for windowID: UUID) {
-        activeStores[windowID] = store
-        lastFocusedStore = store
+    func register(tabManager: WorkbenchTabManager, for windowID: UUID) {
+        activeTabManagers[windowID] = tabManager
+        lastFocusedTabManager = tabManager
+        lastFocusedStore = tabManager.activeStore
     }
 
     func release(windowID: UUID) {
-        activeStores.removeValue(forKey: windowID)
+        activeTabManagers.removeValue(forKey: windowID)
         if primaryOwnerID == windowID {
             primaryOwnerID = nil
         }
-        if lastFocusedStore == nil || !activeStores.values.contains(where: { $0 === lastFocusedStore }) {
-            lastFocusedStore = activeStores.values.first
+        if lastFocusedTabManager == nil || !activeTabManagers.values.contains(where: { $0 === lastFocusedTabManager }) {
+            lastFocusedTabManager = activeTabManagers.values.first
+            lastFocusedStore = lastFocusedTabManager?.activeStore
         }
     }
 
     func detachAllWindows() {
-        for store in activeStores.values {
-            store.detachWindow()
+        for mgr in activeTabManagers.values {
+            mgr.detachAllTabs()
         }
-        activeStores.removeAll()
+        activeTabManagers.removeAll()
         primaryOwnerID = nil
     }
 }
@@ -47,10 +50,19 @@ private struct ActiveWorkbenchStoreKey: FocusedValueKey {
     typealias Value = WorkbenchStore
 }
 
+private struct ActiveTabManagerKey: FocusedValueKey {
+    typealias Value = WorkbenchTabManager
+}
+
 extension FocusedValues {
     var activeWorkbenchStore: WorkbenchStore? {
         get { self[ActiveWorkbenchStoreKey.self] }
         set { self[ActiveWorkbenchStoreKey.self] = newValue }
+    }
+
+    var activeTabManager: WorkbenchTabManager? {
+        get { self[ActiveTabManagerKey.self] }
+        set { self[ActiveTabManagerKey.self] = newValue }
     }
 }
 
@@ -71,49 +83,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        if let first = urls.first {
+        guard !urls.isEmpty else { return }
+        if let tabManager = WindowSessionRegistry.shared.lastFocusedTabManager {
+            for url in urls {
+                tabManager.openNewTab(blank: false, fileURL: url)
+            }
+        } else if let first = urls.first {
             WindowSessionRegistry.shared.lastFocusedStore?.openElabFile(at: first)
         }
     }
 }
 
-/// Hosts an independent WorkbenchStore per macOS window, sharing a single local ELab Go engine.
+/// Hosts a tabbed multi-schematic WorkbenchTabManager per macOS window, sharing a single local ELab Go engine.
 private struct WorkbenchWindowHostView: View {
     private let windowID: UUID
-    @StateObject private var store: WorkbenchStore
+    @StateObject private var tabManager: WorkbenchTabManager
     @Environment(\.controlActiveState) private var controlActiveState
 
     init() {
         let id = UUID()
         let isPrimary = WindowSessionRegistry.shared.claimSlot(for: id)
         self.windowID = id
-        self._store = StateObject(
-            wrappedValue: WorkbenchStore(
+        self._tabManager = StateObject(
+            wrappedValue: WorkbenchTabManager(
                 engineManager: EngineProcessManager.shared,
-                persistCookie: isPrimary,
-                ownsEngineLifecycle: false
+                persistPrimaryCookie: isPrimary
             )
         )
     }
 
     var body: some View {
-        MainWorkbenchView(store: store)
+        let activeStore = tabManager.activeStore
+        MainWorkbenchView(store: activeStore, tabManager: tabManager)
             .frame(minWidth: 1120, minHeight: 700)
-            .navigationTitle(store.isDirty ? "\(store.documentTitle) — Edited" : store.documentTitle)
-            .focusedSceneValue(\.activeWorkbenchStore, store)
+            .navigationTitle(activeStore.isDirty ? "\(activeStore.documentTitle) — Edited" : activeStore.documentTitle)
+            .focusedSceneValue(\.activeWorkbenchStore, activeStore)
+            .focusedSceneValue(\.activeTabManager, tabManager)
             .onAppear {
-                WindowSessionRegistry.shared.register(store: store, for: windowID)
-                if !store.isConnected && store.startupError == nil {
-                    Task { await store.bootstrap() }
-                }
+                WindowSessionRegistry.shared.register(tabManager: tabManager, for: windowID)
+                Task { await tabManager.bootstrapInitialTabIfNeeded() }
             }
             .onChange(of: controlActiveState) { _, active in
                 if active == .key {
-                    WindowSessionRegistry.shared.lastFocusedStore = store
+                    WindowSessionRegistry.shared.lastFocusedTabManager = tabManager
+                    WindowSessionRegistry.shared.lastFocusedStore = tabManager.activeStore
                 }
             }
             .onDisappear {
-                store.detachWindow()
+                tabManager.detachAllTabs()
                 WindowSessionRegistry.shared.release(windowID: windowID)
             }
     }
@@ -121,6 +138,7 @@ private struct WorkbenchWindowHostView: View {
 
 private struct MacELabCommands: Commands {
     @FocusedValue(\.activeWorkbenchStore) private var focusedStore: WorkbenchStore?
+    @FocusedValue(\.activeTabManager) private var focusedTabManager: WorkbenchTabManager?
     @ObservedObject private var recentStore = RecentCircuitsStore.shared
     @Environment(\.openWindow) private var openWindow
 
@@ -128,9 +146,15 @@ private struct MacELabCommands: Commands {
         focusedStore ?? WindowSessionRegistry.shared.lastFocusedStore
     }
 
+    private var tabManager: WorkbenchTabManager? {
+        focusedTabManager ?? WindowSessionRegistry.shared.lastFocusedTabManager
+    }
+
     var body: some Commands {
         // File Menu
         CommandGroup(replacing: .newItem) {
+            Button("New Tab") { tabManager?.openNewTab(blank: true) }
+                .keyboardShortcut("t", modifiers: .command)
             Button("New Blank Circuit") { store?.newBlankCircuit() }
                 .keyboardShortcut("n", modifiers: .command)
             Button("New Window") { openWindow(id: "workbench") }
@@ -140,6 +164,23 @@ private struct MacELabCommands: Commands {
             Divider()
             Button("Open .elab File…") { store?.openElabFilePanel() }
                 .keyboardShortcut("o", modifiers: .command)
+            Button("Open .elab File in New Tab…") { tabManager?.openFileInNewTabPanel() }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+            Divider()
+            Button("Close Tab") {
+                if let mgr = tabManager {
+                    mgr.closeTab(mgr.activeTabID)
+                }
+            }
+            .keyboardShortcut("w", modifiers: .command)
+            .disabled((tabManager?.tabs.count ?? 0) <= 1)
+            Button("Previous Tab") { tabManager?.selectPreviousTab() }
+                .keyboardShortcut("[", modifiers: [.command, .shift])
+                .disabled((tabManager?.tabs.count ?? 0) <= 1)
+            Button("Next Tab") { tabManager?.selectNextTab() }
+                .keyboardShortcut("]", modifiers: [.command, .shift])
+                .disabled((tabManager?.tabs.count ?? 0) <= 1)
+            Divider()
             Menu("Open Recent") {
                 if recentStore.items.isEmpty {
                     Text("No Recent Circuits")

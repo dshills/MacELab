@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ExamplesBrowserSheet: View {
     @ObservedObject var store: WorkbenchStore
+    var onOpenInNewTab: ((String, String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var systemScheme
 
@@ -155,7 +156,7 @@ struct ExamplesBrowserSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Explore Example Circuits")
                         .font(.system(size: 17, weight: .bold))
-                    Text("\(allExamples.count) circuits (\(store.catalog?.examples.count ?? 95) live-simulated + \(IndustrialPCBExamples.industrialExamples.count) 6-layer industrial PCB references) — click any card to load it.")
+                    Text("\(allExamples.count) circuits (\(store.catalog?.examples.count ?? 95) live-simulated + \(IndustrialPCBExamples.industrialExamples.count) 6-layer industrial PCB references) — click to load, or ⌥-click / + to open in a new tab.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -233,8 +234,13 @@ struct ExamplesBrowserSheet: View {
                                 let isCurrent = store.snapshot?.example?.info.id == ex.id
                                 let isHovered = hoveredID == ex.id
                                 Button {
+                                    let optionHeld = NSEvent.modifierFlags.contains(.option)
                                     dismiss()
-                                    store.loadExample(ex.id, title: ex.title)
+                                    if optionHeld, let onOpenInNewTab {
+                                        onOpenInNewTab(ex.id, ex.title)
+                                    } else {
+                                        store.loadExample(ex.id, title: ex.title)
+                                    }
                                 } label: {
                                     VStack(alignment: .leading, spacing: 0) {
                                         // Retina vector mini-schematic viewport
@@ -320,15 +326,33 @@ struct ExamplesBrowserSheet: View {
 
                                                 Spacer()
 
-                                                HStack(spacing: 3) {
-                                                    if isHovered {
-                                                        Text("Load")
-                                                            .font(.system(size: 10.5, weight: .semibold))
+                                                HStack(spacing: 6) {
+                                                    if isHovered, let onOpenInNewTab {
+                                                        Button {
+                                                            dismiss()
+                                                            onOpenInNewTab(ex.id, ex.title)
+                                                        } label: {
+                                                            Image(systemName: "plus.rectangle.on.rectangle")
+                                                                .font(.system(size: 11, weight: .semibold))
+                                                                .padding(.horizontal, 5)
+                                                                .padding(.vertical, 2)
+                                                                .background(palette.accentSoft, in: Capsule())
+                                                                .foregroundStyle(palette.accent)
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                        .help("Open in New Tab (⌥-click)")
                                                     }
-                                                    Image(systemName: "arrow.right.circle.fill")
-                                                        .font(.system(size: 12.5))
+
+                                                    HStack(spacing: 3) {
+                                                        if isHovered {
+                                                            Text("Load")
+                                                                .font(.system(size: 10.5, weight: .semibold))
+                                                        }
+                                                        Image(systemName: "arrow.right.circle.fill")
+                                                            .font(.system(size: 12.5))
+                                                    }
+                                                    .foregroundStyle(isHovered || isCurrent ? palette.accent : palette.accent.opacity(0.65))
                                                 }
-                                                .foregroundStyle(isHovered || isCurrent ? palette.accent : palette.accent.opacity(0.65))
                                             }
                                         }
                                         .padding(10)
