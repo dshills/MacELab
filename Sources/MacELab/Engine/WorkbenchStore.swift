@@ -170,6 +170,7 @@ final class WorkbenchStore: ObservableObject {
     @Published var canvasMode: WorkspaceCanvasMode = .schematic
     @Published var breadboardLayout = BreadboardLayout()
     @Published var pcbLayout = PCBLayout()
+    @Published var pcbLayoutStrategy: PCBLayoutStrategy = .balanced
     @Published var canUndoPCB = false
     @Published var canRedoPCB = false
     private var pcbUndoStack: [PCBLayout] = []
@@ -1362,8 +1363,7 @@ final class WorkbenchStore: ObservableObject {
             return
         }
         breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
-        let placed = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout.placements.isEmpty ? nil : pcbLayout)
-        pcbLayout = PCBAutoLayoutEngine.autoRoute(layout: placed, snapshot: snapshot)
+        pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: snapshot, existing: pcbLayout.placements.isEmpty ? nil : pcbLayout)
         clearPCBUndoHistory()
     }
 
@@ -1450,20 +1450,39 @@ final class WorkbenchStore: ObservableObject {
 
     func autoPlacePCB() {
         pushPCBUndo()
-        pcbLayout = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout)
+        pcbLayout = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout, strategy: pcbLayoutStrategy)
         savePhysicalLayouts()
-        notify("Auto-placed \(pcbLayout.placements.count) PCB footprints")
+        notify("Physics-placed \(pcbLayout.placements.count) PCB footprints (\(pcbLayoutStrategy.rawValue))")
     }
 
     func autoRoutePCB() {
         pushPCBUndo()
         if pcbLayout.placements.isEmpty {
-            pcbLayout = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout)
+            pcbLayout = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout, strategy: pcbLayoutStrategy)
         }
         pcbLayout = PCBAutoLayoutEngine.autoRoute(layout: pcbLayout, snapshot: snapshot)
         savePhysicalLayouts()
         let remaining = PCBAutoLayoutEngine.computeRatsnest(layout: pcbLayout, snapshot: snapshot).count
         notify("Auto-routed \(pcbLayout.traces.count) traces & \(pcbLayout.vias.count) vias (\(remaining) unrouted)")
+    }
+
+    func autoOptimizePCB(strategy: PCBLayoutStrategy? = nil) {
+        if let strategy { pcbLayoutStrategy = strategy }
+        pushPCBUndo()
+        pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: snapshot, existing: pcbLayout, strategy: pcbLayoutStrategy)
+        savePhysicalLayouts()
+        let report = PCBPhysicsAnalyzer.analyze(layout: pcbLayout, snapshot: snapshot)
+        let remaining = PCBAutoLayoutEngine.computeRatsnest(layout: pcbLayout, snapshot: snapshot).count
+        notify("\(pcbLayoutStrategy.rawValue): Score \(report.overallScore)/100 (Thermal \(report.thermalScore) · EMI \(report.emiScore) · \(remaining) unrouted)")
+    }
+
+    func stitchPCBVias() {
+        pushPCBUndo()
+        pcbLayout = PCBStitchingEngine.addThermalAndGroundVias(layout: pcbLayout, snapshot: snapshot, strategy: pcbLayoutStrategy)
+        savePhysicalLayouts()
+        let thermal = pcbLayout.vias.filter { $0.purpose == .thermal }.count
+        let stitch = pcbLayout.vias.filter { $0.purpose == .gndStitch }.count
+        notify("Stitched \(thermal) thermal vias & \(stitch) EMI ground vias")
     }
 
     func movePCBPart(componentID: String, to point: PCBPointMM) {

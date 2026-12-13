@@ -155,15 +155,78 @@ enum PCBAStarRouter {
     }
 
     static func routeAll(layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> PCBLayout {
+        guard let snap = snapshot else {
+            var empty = layout; empty.traces = []; empty.vias = []; return empty
+        }
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        let cls = PCBPhysicsAnalyzer.classify(snapshot: snap, netInfo: netInfo)
+        var clean = layout
+        clean.traces = []
+        clean.vias = []
+
+        let baseAirwires = PCBAutoLayoutEngine.computeRatsnest(layout: clean, snapshot: snap)
+        guard !baseAirwires.isEmpty else { return clean }
+
+        func priorityRank(_ netID: String) -> Int {
+            switch cls.netClasses[netID] ?? .signal {
+            case .switchingAggressor: return 0 // Shortest switching loops first (lowest EMI)
+            case .highCurrent:        return 1
+            case .powerRail:          return 2
+            case .sensitiveAnalog:    return 3
+            case .signal:             return 4
+            case .ground:             return 5
+            }
+        }
+
+        let ordered = baseAirwires.sorted { a, b in
+            let ra = priorityRank(a.netID), rb = priorityRank(b.netID)
+            if ra != rb { return ra < rb }
+            return hypot(a.to.x - a.from.x, a.to.y - a.from.y) < hypot(b.to.x - b.from.x, b.to.y - b.from.y)
+        }
+
+        // Pass 1: Physics-priority routing with EMI 3W repulsion & B.Cu ground-plane preservation
+        var best = runSinglePass(layout: clean, airwires: ordered, snap: snap, netInfo: netInfo, cls: cls, maxExpansions: 65_000, groundPenalty: 0.55)
+        if best.fallbackIDs.isEmpty {
+            return best.layout
+        }
+
+        // Pass 2 & Pass 3: Multi-Pass Rip-Up & Reroute — promote congested wires first & widen search budget
+        var currentOrder = ordered
+        for passIdx in 2...3 {
+            let promoted = currentOrder.filter { best.fallbackIDs.contains($0.id) }
+                + currentOrder.filter { !best.fallbackIDs.contains($0.id) }
+            let cand = runSinglePass(
+                layout: clean,
+                airwires: promoted,
+                snap: snap,
+                netInfo: netInfo,
+                cls: cls,
+                maxExpansions: passIdx == 2 ? 95_000 : 120_000,
+                groundPenalty: passIdx == 2 ? 0.25 : 0.10
+            )
+            if cand.fallbackIDs.count < best.fallbackIDs.count
+                || (cand.fallbackIDs.count == best.fallbackIDs.count && cand.layout.vias.count < best.layout.vias.count) {
+                best = cand
+            }
+            currentOrder = promoted
+            if best.fallbackIDs.isEmpty { break }
+        }
+        return best.layout
+    }
+
+    private static func runSinglePass(
+        layout: PCBLayout,
+        airwires: [PCBRatsnestLine],
+        snap: WorkbenchSnapshot,
+        netInfo: PhysicalNetInfo,
+        cls: PCBPhysicsAnalyzer.CircuitClassification,
+        maxExpansions: Int,
+        groundPenalty: Float
+    ) -> (layout: PCBLayout, fallbackIDs: Set<String>) {
         var next = layout
         next.traces = []
         next.vias = []
-
-        guard let snap = snapshot else { return next }
-        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
-        let airwires = PCBAutoLayoutEngine.computeRatsnest(layout: next, snapshot: snap)
-            .sorted { hypot($0.to.x - $0.from.x, $0.to.y - $0.from.y) < hypot($1.to.x - $1.from.x, $1.to.y - $1.from.y) }
-        guard !airwires.isEmpty else { return next }
+        var fallbackIDs: Set<String> = []
 
         let gw = max(16, min(360, Int(ceil(next.widthMM / cellMM)) + 1))
         let gh = max(16, min(300, Int(ceil(next.heightMM / cellMM)) + 1))
@@ -202,7 +265,29 @@ enum PCBAStarRouter {
         }
 
         var owner = [Int32](repeating: 0, count: totalStates)
+        var emiCost = [Float](repeating: 0, count: totalStates)
         var padCenterOwner: [Int: Int32] = [:]
+
+        func depositEMICost(cxMM: Double, cyMM: Double, radiusMM: Double, layer: Int, amount: Float) {
+            let rCells = Int(ceil(radiusMM / cellMM))
+            let (cgx, cgy) = toCell(PCBPointMM(x: cxMM, y: cyMM))
+            let base = layer * layerSize
+            let r2 = radiusMM * radiusMM
+            for dy in -rCells...rCells {
+                let y = cgy + dy
+                guard y >= 0 && y < gh else { continue }
+                for dx in -rCells...rCells {
+                    let x = cgx + dx
+                    guard x >= 0 && x < gw else { continue }
+                    let px = Double(x) * cellMM - cxMM
+                    let py = Double(y) * cellMM - cyMM
+                    if px * px + py * py <= r2 {
+                        let idx = base + y * gw + x
+                        if emiCost[idx] < amount { emiCost[idx] = amount }
+                    }
+                }
+            }
+        }
 
         func markDisc(cxMM: Double, cyMM: Double, radiusMM: Double, layer: Int?, value: Int32) {
             let rCells = Int(ceil(radiusMM / cellMM))
@@ -308,9 +393,13 @@ enum PCBAStarRouter {
             }
         }
 
-        // 3. Route each airwire via 2-layer A*
+        // 3. Route each airwire via Physics-Aware 2-layer A*
         for wire in airwires {
             let nid = netIdx(wire.netID)
+            let netClass = cls.netClasses[wire.netID] ?? .signal
+            let isSensitive = (netClass == .sensitiveAnalog)
+            let isAggressor = (netClass == .switchingAggressor)
+            let preserveGroundPlane = next.groundPourEnabled && (netClass != .ground)
             let peakI = netInfo.netPeakCurrentA[wire.netID] ?? 0
             let isPower = wire.netID == netInfo.supplyNetID || wire.netID == netInfo.groundNetID || peakI >= 0.25
             let widthMM = max(
@@ -338,7 +427,6 @@ enum PCBAStarRouter {
 
             var goalState: Int = -1
             var expansions = 0
-            let maxExpansions = 28_000
 
             while let current = heap.pop() {
                 expansions += 1
@@ -378,12 +466,16 @@ enum PCBAStarRouter {
                         }
                     }
 
-                    // Direction bias: F.Cu prefers horizontal, B.Cu prefers vertical
+                    // Direction bias + Ground-Plane Preservation (Rick Hartley EMC rule) + EMI 3W repulsion
                     var dirPenalty: Float = 0
-                    if layer == 0 && isV { dirPenalty = 0.28 }
-                    if layer == 1 && isH { dirPenalty = 0.28 }
+                    if layer == 0 && isV { dirPenalty = 0.22 }
+                    if layer == 1 && isH { dirPenalty = 0.22 }
+                    // Strongly prefer F.Cu so B.Cu ground reference plane stays unbroken (use B.Cu for short crossover jumps)
+                    let groundSlotPenalty: Float = (preserveGroundPlane && layer == 1) ? groundPenalty : 0
+                    // Sensitive analog traces steer ≥ 3W away from switching aggressor traces
+                    let emiPenalty: Float = isSensitive ? emiCost[nst] : (isAggressor ? emiCost[nst] * 0.45 : 0)
 
-                    let candG = curG + stepCost + dirPenalty
+                    let candG = curG + stepCost + dirPenalty + groundSlotPenalty + emiPenalty
                     if visitEpoch[nst] != epoch || candG < gScore[nst] {
                         visitEpoch[nst] = epoch
                         gScore[nst] = candG
@@ -430,6 +522,20 @@ enum PCBAStarRouter {
                     traceSeq += 1
                     for i in 0..<(simplified.count - 1) {
                         markRoutedSegment(from: simplified[i], to: simplified[i + 1], layer: runLayer, radiusMM: traceHalo, netID: nid)
+                        if isAggressor {
+                            // Deposit soft 3W EMI repulsion field on same layer + broadside field on opposite layer
+                            let a = simplified[i], b = simplified[i + 1]
+                            let dist = hypot(b.x - a.x, b.y - a.y)
+                            let steps = max(1, Int(ceil(dist / (cellMM * 1.2))))
+                            let r3W = max(1.4, widthMM * 3.5)
+                            for s in 0...steps {
+                                let t = Double(s) / Double(steps)
+                                let px = a.x + (b.x - a.x) * t
+                                let py = a.y + (b.y - a.y) * t
+                                depositEMICost(cxMM: px, cyMM: py, radiusMM: r3W, layer: runLayer, amount: 3.4)
+                                depositEMICost(cxMM: px, cyMM: py, radiusMM: widthMM * 1.8, layer: 1 - runLayer, amount: 1.8)
+                            }
+                        }
                     }
                     // Ensure pad center cells remain enterable by their own net
                     for (idx, pNid) in padCenterOwner {
@@ -466,14 +572,15 @@ enum PCBAStarRouter {
                 }
                 flushRun()
             } else {
-                // Clean 45° fallback if an unusually congested corner couldn't find a clearance-free cell
+                // Record fallback so Pass 2 rip-up & reroute can promote this wire to first priority
+                fallbackIDs.insert(wire.id)
                 let segs = PCB45Miter.segments(from: wire.from, to: wire.to, horizontalFirst: true)
                 next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .frontCopper, widthMM: widthMM, points: segs))
                 traceSeq += 1
             }
         }
 
-        return next
+        return (next, fallbackIDs)
     }
 
     private static func simplifyCollinear(_ pts: [PCBPointMM]) -> [PCBPointMM] {

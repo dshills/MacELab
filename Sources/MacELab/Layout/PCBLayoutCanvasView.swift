@@ -21,11 +21,14 @@ struct PCBLayoutCanvasView: View {
 
     @State private var activeTool: PCBTool = .move
     @State private var activeLayer: PCBLayer = .frontCopper
-    @State private var realisticPreview = false
+    @State private var viewMode: PCBViewMode = .cad
     @State private var visibility = PCBLayerVisibility()
     @State private var showLayersPopover = false
     @State private var showBoardSetupPopover = false
+    @State private var showPhysicsAdvisorPopover = false
     @State private var showDRCEndpoints = false
+
+    private var realisticPreview: Bool { viewMode == .realistic }
 
     // Viewport pan & zoom
     @State private var viewZoom: CGFloat = 1.0
@@ -65,6 +68,10 @@ struct PCBLayoutCanvasView: View {
 
     private var drcViolations: [PCBDrcViolation] {
         PCBDrcEngine.runDRC(layout: store.pcbLayout, snapshot: store.snapshot)
+    }
+
+    private var physicsReport: PCBPhysicsReport {
+        PCBPhysicsAnalyzer.analyze(layout: store.pcbLayout, snapshot: store.snapshot)
     }
 
     private var activeRouteSegments: [PCBPointMM] {
@@ -115,6 +122,7 @@ struct PCBLayoutCanvasView: View {
                 )
                 let currentNetInfo = netInfo
                 let currentViolations = drcViolations
+                let currentPhysics = physicsReport
                 let snapPad = snappedSameNetPad()
                 let hasClash = activeRouteHasClash
 
@@ -124,18 +132,34 @@ struct PCBLayoutCanvasView: View {
                     // Main Retina CAD Canvas
                     Canvas { context, _ in
                         drawBoardSubstrate(in: &context, geom: geom)
-                        drawGridMM(in: &context, geom: geom)
-                        if visibility.groundPour {
-                            drawGroundPourWithThermals(in: &context, geom: geom, netInfo: currentNetInfo)
+                        if viewMode == .thermal {
+                            drawThermalHeatmapOverlay(in: &context, geom: geom, report: currentPhysics)
+                        } else {
+                            drawGridMM(in: &context, geom: geom)
+                            if visibility.groundPour {
+                                drawGroundPourWithThermals(in: &context, geom: geom, netInfo: currentNetInfo)
+                            }
+                        }
+                        if !realisticPreview {
+                            drawThermalHeatsinkIslands(in: &context, geom: geom, report: currentPhysics)
+                        }
+                        if viewMode == .emi {
+                            drawEMILoopsUnderlay(in: &context, geom: geom, report: currentPhysics)
                         }
                         if visibility.backCopper {
-                            drawCopperLayer(.backCopper, in: &context, geom: geom)
+                            drawCopperLayer(.backCopper, in: &context, geom: geom, netInfo: currentNetInfo)
                         }
                         if visibility.frontCopper {
-                            drawCopperLayer(.frontCopper, in: &context, geom: geom)
+                            drawCopperLayer(.frontCopper, in: &context, geom: geom, netInfo: currentNetInfo)
                         }
                         drawVias(in: &context, geom: geom)
                         drawFootprints(in: &context, geom: geom, netInfo: currentNetInfo)
+                        if viewMode == .thermal {
+                            drawThermalComponentBadges(in: &context, geom: geom, report: currentPhysics)
+                        } else if viewMode == .emi {
+                            drawEMIDomainBadges(in: &context, geom: geom, report: currentPhysics)
+                            drawMatchedPairLinks(in: &context, geom: geom, report: currentPhysics)
+                        }
                         if !realisticPreview && visibility.ratsnest {
                             drawRatsnest(in: &context, geom: geom)
                         }
@@ -194,7 +218,8 @@ struct PCBLayoutCanvasView: View {
 
                     // Overlay HUDs (inset below top/left millimeter rulers)
                     VStack {
-                        HStack(alignment: .top, spacing: 10) {
+                        HStack(alignment: .top, spacing: 8) {
+                            engineeringScorePill(report: currentPhysics)
                             drcStatusBanner(issues: currentViolations)
                             Spacer()
                             VStack(alignment: .trailing, spacing: 6) {
@@ -212,6 +237,23 @@ struct PCBLayoutCanvasView: View {
                         .padding(.trailing, 12)
 
                         Spacer()
+
+                        // Mode-specific Physics Legend (Thermal Camera Scale or EMI Domain Key)
+                        if viewMode == .thermal {
+                            HStack {
+                                thermalScaleLegend(report: currentPhysics)
+                                Spacer()
+                            }
+                            .padding(.leading, rulerThickness + 10)
+                            .padding(.bottom, 4)
+                        } else if viewMode == .emi {
+                            HStack {
+                                emiDomainLegend(report: currentPhysics)
+                                Spacer()
+                            }
+                            .padding(.leading, rulerThickness + 10)
+                            .padding(.bottom, 4)
+                        }
 
                         // Bottom HUD: coordinates & hints left, route/trace/measure actions & zoom pill right
                         HStack(alignment: .bottom, spacing: 8) {
@@ -394,26 +436,66 @@ struct PCBLayoutCanvasView: View {
 
                 Divider().frame(height: 18)
 
+                // Primary 1-Click Automated Physics Layout (Domain Place + EMI/Thermal A* Route + Thermal/GND Vias)
                 Button {
-                    store.autoPlacePCB()
+                    store.autoOptimizePCB()
                     routingNetID = nil; routingPoints = []
                 } label: {
-                    Label("Auto-Place", systemImage: "square.grid.3x3")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button {
-                    store.autoRoutePCB()
-                    routingNetID = nil; routingPoints = []
-                } label: {
-                    Label("Auto-Route", systemImage: "wand.and.stars")
+                    Label("Auto-Layout", systemImage: "wand.and.stars")
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(palette.accent)
                 .controlSize(.small)
+                .help("Automated industry-standard layout: EMI/Thermal domain placement, 2-layer A* routing & via stitching (⇧⌘L)")
+
+                // Strategy Presets & Individual Layout Steps Menu
+                Menu {
+                    Section("Optimization Strategy") {
+                        ForEach(PCBLayoutStrategy.allCases) { strat in
+                            Button {
+                                store.autoOptimizePCB(strategy: strat)
+                                routingNetID = nil; routingPoints = []
+                            } label: {
+                                Label(
+                                    strat.rawValue,
+                                    systemImage: store.pcbLayoutStrategy == strat ? "checkmark.circle.fill" : "circle"
+                                )
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        store.autoPlacePCB()
+                        routingNetID = nil; routingPoints = []
+                    } label: {
+                        Label("Physics Auto-Place Only", systemImage: "square.grid.3x3")
+                    }
+                    Button {
+                        store.autoRoutePCB()
+                        routingNetID = nil; routingPoints = []
+                    } label: {
+                        Label("EMI / 3W A* Auto-Route Only", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                    }
+                    Button {
+                        store.stitchPCBVias()
+                    } label: {
+                        Label("Stitch Thermal & GND Vias", systemImage: "circle.grid.cross")
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(store.pcbLayoutStrategy.rawValue)
+                            .font(.system(size: 10.5, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Choose automated layout optimization strategy or run individual stages")
 
                 Toggle("GND Pour", isOn: Binding(
                     get: { store.pcbLayout.groundPourEnabled },
@@ -422,14 +504,30 @@ struct PCBLayoutCanvasView: View {
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11, weight: .medium))
 
-                Button {
-                    realisticPreview.toggle()
-                } label: {
-                    Label(realisticPreview ? "CAD" : "Preview", systemImage: realisticPreview ? "square.stack.3d.down.right" : "sparkles")
-                        .font(.system(size: 11, weight: .medium))
+                // 4-Mode Physics Visualization Lens: CAD | Thermal | EMI | Preview
+                HStack(spacing: 2) {
+                    ForEach(PCBViewMode.allCases) { mode in
+                        let active = viewMode == mode
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                viewMode = mode
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: viewModeIcon(mode)).font(.system(size: 9.5))
+                                Text(mode.rawValue).font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                            }
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 3.5)
+                            .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 5))
+                            .foregroundStyle(active ? palette.accent : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .padding(2)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
 
                 Button {
                     showBoardSetupPopover = true
@@ -1449,7 +1547,7 @@ struct PCBLayoutCanvasView: View {
         }
     }
 
-    private func drawCopperLayer(_ layer: PCBLayer, in context: inout GraphicsContext, geom: PCBGeometry) {
+    private func drawCopperLayer(_ layer: PCBLayer, in context: inout GraphicsContext, geom: PCBGeometry, netInfo: PhysicalNetInfo) {
         let baseColor: Color = {
             if realisticPreview {
                 let c = store.pcbLayout.solderMask.rgb
@@ -1479,12 +1577,49 @@ struct PCBLayoutCanvasView: View {
                 return layerDim
             }()
 
+            // Live current-density halo in EMI mode for power/high-current traces
+            let peakI = netInfo.netPeakCurrentA[tr.netID] ?? 0
+            if viewMode == .emi && peakI >= 0.025 {
+                let intensity = min(1.0, peakI / 0.5)
+                context.stroke(
+                    p,
+                    with: .color(Color(red: 1.0, green: 0.72, blue: 0.16).opacity(0.22 + 0.35 * intensity)),
+                    style: StrokeStyle(lineWidth: wPx + 4.5, lineCap: .round, lineJoin: .round)
+                )
+            }
+
             if selectedTraceID == tr.id {
                 context.stroke(p, with: .color(palette.selectionGlow.opacity(0.65)), style: StrokeStyle(lineWidth: wPx + 5.5, lineCap: .round, lineJoin: .round))
             } else if isNetHit {
                 context.stroke(p, with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.45)), style: StrokeStyle(lineWidth: wPx + 5.0, lineCap: .round, lineJoin: .round))
             }
             context.stroke(p, with: .color(baseColor.opacity(alpha)), style: StrokeStyle(lineWidth: wPx, lineCap: .round, lineJoin: .round))
+
+            // Teardrop pad entry fillets at trace endpoints (reliability stress relief when zoomed in)
+            if geom.pxPerMM >= 7.0 {
+                let endpoints: [(PCBPointMM, PCBPointMM)] = [
+                    (tr.points[0], tr.points[1]),
+                    (tr.points[tr.points.count - 1], tr.points[tr.points.count - 2])
+                ]
+                for (endMM, adjMM) in endpoints {
+                    let sEnd = geom.mmToScreen(endMM)
+                    let sAdj = geom.mmToScreen(adjMM)
+                    let dx = sAdj.x - sEnd.x, dy = sAdj.y - sEnd.y
+                    let len = hypot(dx, dy)
+                    guard len > wPx * 1.4 else { continue }
+                    let ux = dx / len, uy = dy / len
+                    let nx = -uy, ny = ux
+                    let tipDist = min(len * 0.45, wPx * 1.85)
+                    let baseHalf = wPx * 0.88
+                    var tear = Path()
+                    tear.move(to: CGPoint(x: sEnd.x + nx * baseHalf, y: sEnd.y + ny * baseHalf))
+                    tear.addLine(to: CGPoint(x: sEnd.x + ux * tipDist + nx * (wPx * 0.45), y: sEnd.y + uy * tipDist + ny * (wPx * 0.45)))
+                    tear.addLine(to: CGPoint(x: sEnd.x + ux * tipDist - nx * (wPx * 0.45), y: sEnd.y + uy * tipDist - ny * (wPx * 0.45)))
+                    tear.addLine(to: CGPoint(x: sEnd.x - nx * baseHalf, y: sEnd.y - ny * baseHalf))
+                    tear.closeSubpath()
+                    context.fill(tear, with: .color(baseColor.opacity(alpha)))
+                }
+            }
         }
     }
 
@@ -1499,9 +1634,396 @@ struct PCBLayoutCanvasView: View {
                 let gr = outerR + 3.0
                 context.fill(Path(ellipseIn: CGRect(x: sp.x - gr, y: sp.y - gr, width: gr * 2, height: gr * 2)), with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.50)))
             }
-            context.fill(Path(ellipseIn: CGRect(x: sp.x - outerR, y: sp.y - outerR, width: outerR * 2, height: outerR * 2)), with: .color(Color(red: 0.88, green: 0.74, blue: 0.34)))
+            let ringColor: Color = {
+                if realisticPreview { return Color(red: 0.88, green: 0.74, blue: 0.34) }
+                switch via.purpose {
+                case .signal:    return Color(red: 0.88, green: 0.74, blue: 0.34)
+                case .thermal:   return Color(red: 1.00, green: 0.58, blue: 0.20)
+                case .gndStitch: return Color(red: 0.32, green: 0.86, blue: 0.72)
+                }
+            }()
+            if !realisticPreview && via.purpose != .signal {
+                let haloR = outerR + 1.8
+                context.stroke(
+                    Path(ellipseIn: CGRect(x: sp.x - haloR, y: sp.y - haloR, width: haloR * 2, height: haloR * 2)),
+                    with: .color(ringColor.opacity(0.65)),
+                    lineWidth: 1.0
+                )
+            }
+            context.fill(Path(ellipseIn: CGRect(x: sp.x - outerR, y: sp.y - outerR, width: outerR * 2, height: outerR * 2)), with: .color(ringColor))
             context.fill(Path(ellipseIn: CGRect(x: sp.x - drillR, y: sp.y - drillR, width: drillR * 2, height: drillR * 2)), with: .color(Color(red: 0.06, green: 0.07, blue: 0.09)))
         }
+    }
+
+    // MARK: - Thermal Camera, Copper Heatsink Islands, Matched Pairs & EMI Overlays
+
+    private func drawThermalHeatsinkIslands(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
+        for island in report.thermalIslands {
+            let tl = geom.mmToScreen(PCBPointMM(x: island.rectMM.minX, y: island.rectMM.minY))
+            let br = geom.mmToScreen(PCBPointMM(x: island.rectMM.maxX, y: island.rectMM.maxY))
+            let rect = CGRect(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y)
+            let copperTone = Color(red: 0.98, green: 0.58, blue: 0.20)
+            context.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(copperTone.opacity(viewMode == .thermal ? 0.14 : 0.08)))
+            context.stroke(
+                Path(roundedRect: rect, cornerRadius: 4),
+                with: .color(copperTone.opacity(viewMode == .thermal ? 0.65 : 0.34)),
+                style: StrokeStyle(lineWidth: 1.0, dash: [3, 3])
+            )
+        }
+    }
+
+    private func drawMatchedPairLinks(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
+        for pair in report.matchedPairs {
+            guard let plA = store.pcbLayout.placements.first(where: { $0.componentID == pair.firstID }),
+                  let plB = store.pcbLayout.placements.first(where: { $0.componentID == pair.secondID }) else { continue }
+            let a = geom.mmToScreen(PCBPointMM(x: plA.xMM, y: plA.yMM))
+            let b = geom.mmToScreen(PCBPointMM(x: plB.xMM, y: plB.yMM))
+            var link = Path()
+            link.move(to: a)
+            link.addLine(to: b)
+            let cyan = Color(red: 0.20, green: 0.94, blue: 0.96)
+            context.stroke(link, with: .color(cyan.opacity(0.9)), style: StrokeStyle(lineWidth: 1.8, dash: [4, 2]))
+            let mid = CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 - 9)
+            context.draw(
+                Text("PAIR \(pair.firstID)↔\(pair.secondID)")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .foregroundStyle(cyan),
+                at: mid,
+                anchor: .center
+            )
+        }
+    }
+
+    private func drawThermalHeatmapOverlay(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
+        let grid = report.thermalGrid
+        guard grid.cols >= 2 && grid.rows >= 2 else { return }
+        let r = CGFloat(store.pcbLayout.cornerRadiusMM) * geom.pxPerMM
+        let clipPath = Path(roundedRect: geom.boardRect, cornerRadius: r)
+        let cellW = geom.boardRect.width / CGFloat(grid.cols - 1)
+        let cellH = geom.boardRect.height / CGFloat(grid.rows - 1)
+        let maxScale = max(65.0, report.maxBoardTempC + 6.0)
+
+        context.drawLayer { layerCtx in
+            layerCtx.clip(to: clipPath)
+            for row in 0..<(grid.rows - 1) {
+                for col in 0..<(grid.cols - 1) {
+                    let t = (grid.tempsC[row * grid.cols + col]
+                        + grid.tempsC[row * grid.cols + col + 1]
+                        + grid.tempsC[(row + 1) * grid.cols + col]
+                        + grid.tempsC[(row + 1) * grid.cols + col + 1]) * 0.25
+                    let color = PCBPhysicsAnalyzer.ironbowColor(tempC: t, minC: grid.ambientC, maxC: maxScale)
+                    let cellRect = CGRect(
+                        x: geom.boardRect.minX + CGFloat(col) * cellW - 0.5,
+                        y: geom.boardRect.minY + CGFloat(row) * cellH - 0.5,
+                        width: cellW + 1.2,
+                        height: cellH + 1.2
+                    )
+                    layerCtx.fill(Path(cellRect), with: .color(color.opacity(0.84)))
+                }
+            }
+        }
+    }
+
+    private func drawThermalComponentBadges(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
+        for pl in store.pcbLayout.placements {
+            guard let est = report.thermalEstimates[pl.componentID], est.estimatedTempC >= 30.0 else { continue }
+            let sp = geom.mmToScreen(PCBPointMM(x: pl.xMM, y: pl.yMM))
+            let badgeColor: Color = est.estimatedTempC >= 70
+                ? Color(red: 1.0, green: 0.28, blue: 0.20)
+                : (est.estimatedTempC >= 48 ? Color(red: 1.0, green: 0.68, blue: 0.16) : Color(red: 0.96, green: 0.88, blue: 0.56))
+            let pillRect = CGRect(x: sp.x - 22, y: sp.y + 8, width: 44, height: 14)
+            context.fill(Path(roundedRect: pillRect, cornerRadius: 5), with: .color(Color.black.opacity(0.76)))
+            context.stroke(Path(roundedRect: pillRect, cornerRadius: 5), with: .color(badgeColor.opacity(0.85)), lineWidth: 0.9)
+            context.draw(
+                Text("\(Int(est.estimatedTempC.rounded()))°C")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(badgeColor),
+                at: CGPoint(x: sp.x, y: sp.y + 15),
+                anchor: .center
+            )
+        }
+    }
+
+    private func drawEMILoopsUnderlay(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
+        for loop in report.currentLoops.prefix(6) where loop.hullPointsMM.count >= 3 {
+            var p = Path()
+            for (idx, pt) in loop.hullPointsMM.enumerated() {
+                let sp = geom.mmToScreen(pt)
+                if idx == 0 { p.move(to: sp) } else { p.addLine(to: sp) }
+            }
+            p.closeSubpath()
+            let tone: Color = loop.isHighRisk
+                ? Color(red: 1.0, green: 0.24, blue: 0.44)
+                : (loop.domain == .switchingAggressor ? Color(red: 0.94, green: 0.28, blue: 0.72) : Color(red: 0.98, green: 0.64, blue: 0.18))
+            context.fill(p, with: .color(tone.opacity(loop.isHighRisk ? 0.20 : 0.11)))
+            context.stroke(p, with: .color(tone.opacity(0.75)), style: StrokeStyle(lineWidth: loop.isHighRisk ? 1.8 : 1.2, dash: [5, 3]))
+
+            // Centroid loop-area & inductance readout
+            let cx = loop.hullPointsMM.map(\.x).reduce(0, +) / Double(loop.hullPointsMM.count)
+            let cy = loop.hullPointsMM.map(\.y).reduce(0, +) / Double(loop.hullPointsMM.count)
+            let sp = geom.mmToScreen(PCBPointMM(x: cx, y: cy))
+            context.draw(
+                Text("\(loop.netID): \(Int(loop.areaMM2.rounded())) mm² · \(Int(loop.estimatedInductanceNH.rounded())) nH")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(tone),
+                at: sp,
+                anchor: .center
+            )
+        }
+    }
+
+    private func drawEMIDomainBadges(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
+        let compsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
+        for pl in store.pcbLayout.placements {
+            guard let comp = compsByID[pl.componentID],
+                  let domain = report.componentDomains[pl.componentID] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let isRot = (abs(pl.rotationDeg) % 180) == 90
+            let bw = CGFloat(isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * geom.pxPerMM
+            let bh = CGFloat(isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * geom.pxPerMM
+            let center = geom.mmToScreen(PCBPointMM(x: pl.xMM, y: pl.yMM))
+            let zoneRect = CGRect(x: center.x - bw * 0.5 - 4, y: center.y - bh * 0.5 - 4, width: bw + 8, height: bh + 8)
+            context.fill(Path(roundedRect: zoneRect, cornerRadius: 5), with: .color(domain.color.opacity(0.18)))
+            context.stroke(Path(roundedRect: zoneRect, cornerRadius: 5), with: .color(domain.color.opacity(0.85)), lineWidth: 1.3)
+
+            let pill = CGRect(x: center.x - 20, y: zoneRect.maxY + 2, width: 40, height: 12)
+            context.fill(Path(roundedRect: pill, cornerRadius: 4), with: .color(Color.black.opacity(0.75)))
+            context.draw(
+                Text(domain.badgeShort)
+                    .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(domain.color),
+                at: CGPoint(x: center.x, y: pill.midY),
+                anchor: .center
+            )
+        }
+    }
+
+    // MARK: - Engineering Score Pill, Physics Advisor Popover & Legends
+
+    private func viewModeIcon(_ mode: PCBViewMode) -> String {
+        switch mode {
+        case .cad:       return "square.stack.3d.down.right"
+        case .thermal:   return "flame.fill"
+        case .emi:       return "waveform.path.ecg.rectangle"
+        case .realistic: return "sparkles"
+        }
+    }
+
+    private func scoreTone(_ score: Int) -> Color {
+        if score >= 85 { return palette.positive }
+        if score >= 65 { return palette.warning }
+        return palette.danger
+    }
+
+    private func engineeringScorePill(report: PCBPhysicsReport) -> some View {
+        let tone = scoreTone(report.overallScore)
+        return Button {
+            showPhysicsAdvisorPopover = true
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "shield.checkered")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(tone)
+                Text("Score \(report.overallScore)")
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(tone)
+                Text("· T \(report.thermalScore) · EMI \(report.emiScore) · GND \(report.groundIntegrityScore)")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(tone.opacity(0.5), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help("Open Thermal, EMI & Ground-Return Physics Advisor")
+        .popover(isPresented: $showPhysicsAdvisorPopover, arrowEdge: .bottom) {
+            physicsAdvisorPopover(report: report)
+        }
+    }
+
+    private func physicsAdvisorPopover(report: PCBPhysicsReport) -> some View {
+        let tone = scoreTone(report.overallScore)
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Board Engineering Audit")
+                        .font(.system(size: 14, weight: .bold))
+                    Text("IPC-2152 Thermal · Ott 3W/Loop EMI · Hartley Return Plane")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("\(report.overallScore)/100")
+                    .font(.system(size: 17, weight: .bold, design: .monospaced))
+                    .foregroundStyle(tone)
+            }
+
+            VStack(spacing: 6) {
+                scoreBarRow("Thermal Spreading", score: report.thermalScore)
+                scoreBarRow("EMI, 3W & Loop Area", score: report.emiScore)
+                scoreBarRow("Ground Return Plane", score: report.groundIntegrityScore)
+                scoreBarRow("Manufacturability (DRC)", score: report.manufacturabilityScore)
+            }
+
+            HStack(spacing: 12) {
+                metricChip("Peak Temp", value: "\(Int(report.maxBoardTempC.rounded())) °C")
+                metricChip("Power", value: EngineeringFormat.value(report.totalPowerW, unit: "W"))
+                metricChip("Thermal Vias", value: "\(report.thermalViaCount)")
+                metricChip("GND Fence", value: "\(report.gndStitchViaCount)")
+            }
+
+            Divider()
+
+            if report.findings.isEmpty {
+                HStack(spacing: 7) {
+                    Image(systemName: "checkmark.seal.fill").foregroundStyle(palette.positive)
+                    Text("Excellent layout — no thermal, EMI, decoupling, or ground-plane issues found.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(report.findings.prefix(10)) { f in
+                            Button {
+                                showPhysicsAdvisorPopover = false
+                                if let compID = f.componentID { store.selectObject(compID) }
+                                if let loc = f.locationMM {
+                                    focusedDRCLocation = loc
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        viewZoom = max(viewZoom, 2.2)
+                                        viewPanMM = PCBPointMM(
+                                            x: store.pcbLayout.widthMM * 0.5 - loc.x,
+                                            y: store.pcbLayout.heightMM * 0.5 - loc.y
+                                        )
+                                    }
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 5) {
+                                        Text(f.category.rawValue.uppercased())
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(palette.accentSoft, in: Capsule())
+                                            .foregroundStyle(palette.accent)
+                                        Text(f.title)
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                        Spacer()
+                                    }
+                                    Text(f.explanation)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text("Fix: \(f.action)")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(palette.accent)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 230)
+            }
+
+            HStack {
+                Button {
+                    showPhysicsAdvisorPopover = false
+                    store.autoOptimizePCB()
+                } label: {
+                    Label("Optimize Board Automatically", systemImage: "wand.and.stars")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+                .controlSize(.regular)
+            }
+        }
+        .padding(14)
+        .frame(width: 390)
+    }
+
+    private func scoreBarRow(_ title: String, score: Int) -> some View {
+        let tone = scoreTone(score)
+        return HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 11.5))
+                .frame(width: 148, alignment: .leading)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(palette.surfaceSubtle)
+                    Capsule().fill(tone).frame(width: g.size.width * CGFloat(max(0, min(100, score))) / 100.0)
+                }
+            }
+            .frame(height: 7)
+            Text("\(score)")
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(tone)
+                .frame(width: 28, alignment: .trailing)
+        }
+    }
+
+    private func metricChip(_ label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label).font(.system(size: 9.5)).foregroundStyle(.secondary)
+            Text(value).font(.system(size: 11.5, weight: .bold, design: .monospaced))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func thermalScaleLegend(report: PCBPhysicsReport) -> some View {
+        let maxScale = max(65.0, report.maxBoardTempC + 6.0)
+        return HStack(spacing: 8) {
+            Image(systemName: "flame.fill").foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.14))
+            Text("25 °C").font(.system(size: 10, weight: .semibold, design: .monospaced))
+            LinearGradient(
+                colors: [0.0, 0.25, 0.5, 0.75, 1.0].map { PCBPhysicsAnalyzer.ironbowColor(tempC: 25 + $0 * 60) },
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: 96, height: 8)
+            .clipShape(Capsule())
+            Text("\(Int(maxScale.rounded())) °C").font(.system(size: 10, weight: .semibold, design: .monospaced))
+            Text("· Peak \(Int(report.maxBoardTempC.rounded())) °C · \(report.thermalViaCount) thermal vias")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+    }
+
+    private func emiDomainLegend(report: PCBPhysicsReport) -> some View {
+        HStack(spacing: 10) {
+            ForEach([PCBDomain.powerThermal, .sensitiveAnalog, .switchingEMI, .decoupling, .edgeIO]) { d in
+                HStack(spacing: 4) {
+                    Circle().fill(d.color).frame(width: 7, height: 7)
+                    Text(d.badgeShort).font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                }
+            }
+            Text("· \(report.gndStitchViaCount) GND fence vias")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
     }
 
     private func drawFootprints(in context: inout GraphicsContext, geom: PCBGeometry, netInfo: PhysicalNetInfo) {

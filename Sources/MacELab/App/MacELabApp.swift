@@ -283,6 +283,11 @@ private struct MacELabCommands: Commands {
                 store?.canvasMode = .breadboard
                 store?.autoBuildBreadboard()
             }
+            Button("Auto-Optimize PCB (EMI & Thermal)") {
+                store?.canvasMode = .pcb
+                store?.autoOptimizePCB()
+            }
+            .keyboardShortcut("l", modifiers: [.command, .shift])
             Button("Auto-Place PCB Footprints") {
                 store?.canvasMode = .pcb
                 store?.autoPlacePCB()
@@ -290,6 +295,10 @@ private struct MacELabCommands: Commands {
             Button("Auto-Route PCB Traces") {
                 store?.canvasMode = .pcb
                 store?.autoRoutePCB()
+            }
+            Button("Stitch Thermal & GND Vias") {
+                store?.canvasMode = .pcb
+                store?.stitchPCBVias()
             }
             Divider()
             Button("Smart Bill of Materials…") { store?.activeModal = .smartBOM }

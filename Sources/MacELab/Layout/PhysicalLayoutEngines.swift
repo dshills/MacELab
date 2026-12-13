@@ -502,49 +502,28 @@ enum BreadboardWiringChecker {
 // MARK: - PCB Auto-Placer, Ratsnest, Starter Auto-Router & Simulation-Aware DRC
 
 enum PCBAutoLayoutEngine {
-    static func autoPlace(from snapshot: WorkbenchSnapshot?, existing: PCBLayout? = nil) -> PCBLayout {
-        guard let snap = snapshot else { return existing ?? PCBLayout() }
-        let physicalComps = snap.components
-            .filter { PhysicalFootprintLibrary.isPhysicalPart(kind: $0.kind) }
-            .sorted { a, b in
-                if abs(a.position.x - b.position.x) > 40 { return a.position.x < b.position.x }
-                return a.position.y < b.position.y
-            }
-
-        let existingStyles = Dictionary(uniqueKeysWithValues: (existing?.placements ?? []).map { ($0.componentID, $0.footprintStyle) })
-        let cols = max(2, min(6, Int(ceil(sqrt(Double(max(1, physicalComps.count)) * 1.35)))))
-        let rows = max(1, Int(ceil(Double(max(1, physicalComps.count)) / Double(cols))))
-
-        let cellW = 19.05 // 7.5 * 2.54 mm
-        let cellH = 17.78 // 7 * 2.54 mm
-        let marginX = 12.0
-        let marginY = 11.0
-        let boardW = max(70.0, (Double(cols) * cellW + marginX * 2).rounded())
-        let boardH = max(50.0, (Double(rows) * cellH + marginY * 2).rounded())
-
-        var placements: [PCBPlacement] = []
-        for (idx, comp) in physicalComps.enumerated() {
-            let col = idx % cols
-            let row = idx / cols
-            let x = snapToGrid(marginX + cellW * (Double(col) + 0.5), grid: 1.27)
-            let y = snapToGrid(marginY + cellH * (Double(row) + 0.5), grid: 1.27)
-            placements.append(PCBPlacement(
-                componentID: comp.id,
-                xMM: x,
-                yMM: y,
-                rotationDeg: 0,
-                footprintStyle: existingStyles[comp.id] ?? .tht
-            ))
-        }
-
-        var layout = existing ?? PCBLayout()
-        layout.widthMM = boardW
-        layout.heightMM = boardH
-        layout.placements = placements
+    /// Industry-standard physics-driven auto-placement (functional partitioning, simulated annealing, thermal & EMI rules).
+    static func autoPlace(
+        from snapshot: WorkbenchSnapshot?,
+        existing: PCBLayout? = nil,
+        strategy: PCBLayoutStrategy = .balanced
+    ) -> PCBLayout {
+        var layout = PCBPhysicsPlacer.autoPlace(from: snapshot, existing: existing, strategy: strategy)
         layout.traces = []
         layout.vias = []
-        layout.circuitSignature = PhysicalNetlistHelper.circuitSignature(for: snap)
         return layout
+    }
+
+    /// Full 1-click Pro Auto-Layout pipeline:
+    /// Physics Domain Auto-Placement → EMI/Ground-Plane-Aware 2-Layer A* Auto-Routing → Thermal & Perimeter GND Via Stitching.
+    static func autoOptimize(
+        from snapshot: WorkbenchSnapshot?,
+        existing: PCBLayout? = nil,
+        strategy: PCBLayoutStrategy = .balanced
+    ) -> PCBLayout {
+        let placed = autoPlace(from: snapshot, existing: existing, strategy: strategy)
+        let routed = PCBAStarRouter.routeAll(layout: placed, snapshot: snapshot)
+        return PCBStitchingEngine.addThermalAndGroundVias(layout: routed, snapshot: snapshot, strategy: strategy)
     }
 
     static func snapToGrid(_ v: Double, grid: Double) -> Double {
@@ -1204,6 +1183,7 @@ enum ManufacturingExporter {
         let bomRows = SmartBOMGenerator.rows(from: snapshot, pcb: layout)
         let bomCSV = SmartBOMGenerator.csv(rows: bomRows)
         let cplCSV = cplLines.joined(separator: "\n") + "\n"
+        let reviewMD = PCBPhysicsAnalyzer.designReviewMarkdown(title: title, layout: layout, snapshot: snapshot)
         let readme = """
         MacELab 2-Layer PCB Manufacturing Package
         Project: \(title)
@@ -1223,6 +1203,7 @@ enum ManufacturingExporter {
         - drill.drl         Excellon 2 Drill Holes
         - BOM.csv           Bill of Materials (simulation-rated)
         - PickAndPlace.csv  SMT Assembly Centroid File (CPL)
+        - DesignReview.md   IPC-2152 Thermal, EMI & DRC Engineering Sign-Off Report
         """
 
         return GerberBundle(files: [
@@ -1236,6 +1217,7 @@ enum ManufacturingExporter {
             ("drill.drl", Data(drl.utf8)),
             ("BOM.csv", Data(bomCSV.utf8)),
             ("PickAndPlace.csv", Data(cplCSV.utf8)),
+            ("DesignReview.md", Data(reviewMD.utf8)),
             ("README.txt", Data(readme.utf8))
         ])
     }

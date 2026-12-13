@@ -1026,9 +1026,9 @@ final class MacELabTests: XCTestCase {
         let md = SmartBOMGenerator.markdown(title: "LED Circuit", rows: bomRows)
         XCTAssertTrue(md.contains("# Bill of Materials"))
 
-        // 7. Gerber RS-274X + Excellon Drill + Pick-and-Place CPL + Pure-Swift ZIP + 1:1 True-Scale PDF
+        // 7. Gerber RS-274X + Excellon Drill + Pick-and-Place CPL + DesignReview + Pure-Swift ZIP + 1:1 True-Scale PDF
         let gerberBundle = ManufacturingExporter.generateGerbers(title: "LED", layout: routedPCB, snapshot: store.snapshot)
-        XCTAssertEqual(gerberBundle.files.count, 11)
+        XCTAssertEqual(gerberBundle.files.count, 12)
         let fCuText = String(decoding: try XCTUnwrap(gerberBundle.files.first(where: { $0.name == "F_Cu.gbr" })?.data), as: UTF8.self)
         XCTAssertTrue(fCuText.contains("%FSLAX46Y46*%"))
         XCTAssertTrue(fCuText.contains("M02*"))
@@ -1164,9 +1164,9 @@ final class MacELabTests: XCTestCase {
         let ruleDrc = PCBDrcEngine.runDRC(layout: store.pcbLayout, snapshot: store.snapshot)
         XCTAssertTrue(ruleDrc.contains(where: { $0.code == "min-trace-width" }), "Trace narrower than designRules.minTraceWidthMM must trigger min-trace-width DRC")
 
-        // Manufacturing package checks: B_Cu G36*/G37* copper pour, B_SilkS.gbr, and PickAndPlace.csv (with top & bottom rows)
+        // Manufacturing package checks: B_Cu G36*/G37* copper pour, B_SilkS.gbr, PickAndPlace.csv & DesignReview.md
         let bundle = ManufacturingExporter.generateGerbers(title: "ProPCB", layout: store.pcbLayout, snapshot: store.snapshot)
-        XCTAssertEqual(bundle.files.count, 11)
+        XCTAssertEqual(bundle.files.count, 12)
         let bCu = String(decoding: try XCTUnwrap(bundle.files.first(where: { $0.name == "B_Cu.gbr" })?.data), as: UTF8.self)
         XCTAssertTrue(bCu.contains("G36*") && bCu.contains("G37*"), "B_Cu.gbr must emit RS-274X copper pour region G36*..G37* when groundPourEnabled is true")
         let bSilk = String(decoding: try XCTUnwrap(bundle.files.first(where: { $0.name == "B_SilkS.gbr" })?.data), as: UTF8.self)
@@ -1175,5 +1175,104 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(cpl.contains("Designator,Val,Package,Mid X,Mid Y,Rotation,Layer"))
         XCTAssertTrue(cpl.contains(",top"), "PickAndPlace.csv should include top-side placements")
         XCTAssertTrue(cpl.contains(",bottom"), "PickAndPlace.csv should include bottom-side placements after flip")
+    }
+
+    /// World-Class Automated Physics-Driven PCB Layout Verification:
+    /// Domain classification, 2D thermal diffusion & thermal via cooling, EMI 3W/ground-plane/loop detectors,
+    /// simulated-annealing auto-placement, EMI/ground-plane-aware 2-layer A* routing with rip-up & reroute,
+    /// thermal & perimeter GND stitching vias across LED, RC, 555 Flasher, AC Op-Amp, H-Bridge, and 39-part Full Class-AB Amp!
+    @MainActor
+    func testAutomatedPhysicsPCBLayoutEMIThermalAndClassAB() async throws {
+        let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-physics-pcb-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        // 1. Run 1-click Auto-Optimize across diverse real-world circuits
+        let benchmarkCircuits = ["led", "rc", "555-flasher", "ac-opamp", "discrete-hbridge", "full-class-ab"]
+        for exID in benchmarkCircuits {
+            _ = await store.runCommand("example.load", params: ["id": .string(exID), "discard_changes": .bool(true)])
+            store.autoOptimizePCB()
+
+            let drc = PCBDrcEngine.runDRC(layout: store.pcbLayout, snapshot: store.snapshot)
+            let layoutErrors = drc.filter {
+                $0.code == "board-edge" || $0.code == "mounting-keepout" || $0.code == "courtyard-overlap"
+            }
+            XCTAssertTrue(layoutErrors.isEmpty, "\(exID) physics auto-placement must have 0 edge/mount/overlap DRC errors, got: \(layoutErrors.map(\.title))")
+
+            let unrouted = PCBAutoLayoutEngine.computeRatsnest(layout: store.pcbLayout, snapshot: store.snapshot)
+            XCTAssertTrue(unrouted.isEmpty, "\(exID) auto-optimized PCB must have 0 unrouted airwires, got \(unrouted.count)")
+
+            let copperErrs = drc.filter { $0.code == "copper-clearance" || $0.code == "pad-clearance" }
+            XCTAssertTrue(copperErrs.isEmpty, "\(exID) EMI A* router must have 0 copper/pad clearance errors, got: \(copperErrs.map(\.title))")
+
+            let report = PCBPhysicsAnalyzer.analyze(layout: store.pcbLayout, snapshot: store.snapshot)
+            XCTAssertGreaterThanOrEqual(report.overallScore, 75, "\(exID) auto-optimized board should score ≥ 75/100, got \(report.overallScore)")
+            XCTAssertGreaterThan(report.gndStitchViaCount, 0, "\(exID) should place perimeter EMI GND stitching vias")
+        }
+
+        // 2. Verify Full Hi-Fi Class-AB Power Amplifier thermal, matched pairs, islands, strategies & manufacturing checks
+        // (full-class-ab is already loaded from the last loop iteration)
+        let abReport = PCBPhysicsAnalyzer.analyze(layout: store.pcbLayout, snapshot: store.snapshot)
+        XCTAssertGreaterThanOrEqual(store.pcbLayout.placements.count, 30, "Full Class-AB amplifier should place ≥ 30 physical footprints")
+        XCTAssertGreaterThan(abReport.thermalViaCount, 0, "Full Class-AB power stage should receive automated thermal via arrays")
+        XCTAssertFalse(abReport.matchedPairs.isEmpty, "Full Class-AB amplifier should detect matched differential pair / current mirror")
+        XCTAssertFalse(abReport.thermalIslands.isEmpty, "Full Class-AB power stage should generate copper thermal heatsink islands")
+        XCTAssertGreaterThan(abReport.maxBoardTempC, 30.0, "Thermal diffusion solver should compute elevated temperature above 25 °C ambient on Class-AB amp")
+        XCTAssertGreaterThan(abReport.thermalGrid.maxTempC, abReport.thermalGrid.minTempC, "2D thermal grid should show spatial temperature gradient across board")
+
+        // Verify strategy presets differ meaningfully (Compact smaller than Max Thermal; Ultra-Low EMI denser GND fence)
+        let compactBoard = PCBAutoLayoutEngine.autoOptimize(from: store.snapshot, strategy: .compact)
+        let thermalBoard = PCBAutoLayoutEngine.autoOptimize(from: store.snapshot, strategy: .maxThermal)
+        let emiBoard = PCBAutoLayoutEngine.autoOptimize(from: store.snapshot, strategy: .ultraLowEMI)
+        XCTAssertLessThanOrEqual(compactBoard.widthMM * compactBoard.heightMM, thermalBoard.widthMM * thermalBoard.heightMM)
+        let emiFence = emiBoard.vias.filter { $0.purpose == .gndStitch }.count
+        let compactFence = compactBoard.vias.filter { $0.purpose == .gndStitch }.count
+        XCTAssertGreaterThanOrEqual(emiFence, compactFence)
+
+        // Verify thermal vias measurably cool hot components compared to removing them
+        var noThermalViaLayout = store.pcbLayout
+        noThermalViaLayout.vias.removeAll { $0.purpose == .thermal }
+        let hotterReport = PCBPhysicsAnalyzer.analyze(layout: noThermalViaLayout, snapshot: store.snapshot)
+        XCTAssertGreaterThanOrEqual(hotterReport.maxBoardTempC, abReport.maxBoardTempC, "Removing thermal vias should increase or maintain peak temperature")
+
+        // 3. Verify EMI & Ground-Return Detectors catch intentionally bad engineering practices
+        var badGndLayout = store.pcbLayout
+        badGndLayout.groundPourEnabled = false
+        let noPourReport = PCBPhysicsAnalyzer.analyze(layout: badGndLayout, snapshot: store.snapshot)
+        XCTAssertTrue(noPourReport.findings.contains(where: { $0.code == "gnd-plane-disabled" }))
+        XCTAssertLessThan(noPourReport.groundIntegrityScore, abReport.groundIntegrityScore)
+
+        // Long B.Cu trace slotting ground plane -> must trigger gnd-plane-slot
+        var slottedLayout = store.pcbLayout
+        slottedLayout.traces.append(PCBTrace(
+            id: "T_SLOT", netID: "SIG_TEST", layer: .backCopper, widthMM: 0.35,
+            points: [PCBPointMM(x: 10, y: 20), PCBPointMM(x: 60, y: 20)]
+        ))
+        let slotReport = PCBPhysicsAnalyzer.analyze(layout: slottedLayout, snapshot: store.snapshot)
+        XCTAssertTrue(slotReport.findings.contains(where: { $0.code == "gnd-plane-slot" }))
+
+        // 4. Verify 12-file Gerber + Drill + CPL + DesignReview.md ZIP builds cleanly for the 39-part Full Class-AB Amp!
+        let abBundle = ManufacturingExporter.generateGerbers(title: "FullClassAB", layout: store.pcbLayout, snapshot: store.snapshot)
+        XCTAssertEqual(abBundle.files.count, 12)
+        let reviewText = String(decoding: try XCTUnwrap(abBundle.files.first(where: { $0.name == "DesignReview.md" })?.data), as: UTF8.self)
+        XCTAssertTrue(reviewText.contains("# PCB Engineering Design Review"))
+        XCTAssertTrue(reviewText.contains("## Matched Analog Pairs"))
+        XCTAssertTrue(reviewText.contains("## Thermal Hotspots"))
+        let abZip = ManufacturingExporter.makeGerberZip(title: "FullClassAB", layout: store.pcbLayout, snapshot: store.snapshot)
+        XCTAssertEqual(Array(abZip.prefix(4)), [0x50, 0x4B, 0x03, 0x04])
+        XCTAssertGreaterThan(abZip.count, 4000)
     }
 }

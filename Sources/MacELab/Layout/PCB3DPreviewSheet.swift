@@ -19,6 +19,11 @@ struct PCB3DCanvasView: View {
     @State private var cameraPreset: CameraPreset = .isometric
     @State private var cameraRequestToken: Int = 0
     @State private var autoSpin = false
+    @State private var thermalMode = false
+
+    private var physicsReport: PCBPhysicsReport {
+        PCBPhysicsAnalyzer.analyze(layout: store.pcbLayout, snapshot: store.snapshot)
+    }
 
     private var ledBrightnessMap: [String: Double] {
         var map: [String: Double] = [:]
@@ -36,7 +41,8 @@ struct PCB3DCanvasView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let report = physicsReport
+        return VStack(spacing: 0) {
             toolbar3D
 
             ZStack {
@@ -44,6 +50,8 @@ struct PCB3DCanvasView: View {
                     layout: store.pcbLayout,
                     components: store.snapshot?.components ?? [],
                     ledBrightness: ledBrightnessMap,
+                    thermalGrid: report.thermalGrid,
+                    thermalMode: thermalMode,
                     cameraPreset: cameraPreset,
                     cameraRequestToken: cameraRequestToken,
                     autoSpin: autoSpin,
@@ -55,11 +63,13 @@ struct PCB3DCanvasView: View {
                 VStack {
                     HStack {
                         HStack(spacing: 8) {
-                            Image(systemName: "cube.transparent.fill")
-                                .foregroundStyle(palette.accent)
+                            Image(systemName: thermalMode ? "flame.fill" : "cube.transparent.fill")
+                                .foregroundStyle(thermalMode ? Color(red: 1.0, green: 0.45, blue: 0.14) : palette.accent)
                             Text("\(Int(store.pcbLayout.widthMM)) × \(Int(store.pcbLayout.heightMM)) mm")
                                 .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                            Text("· 1.6 mm FR-4 · \(store.pcbLayout.solderMask.rawValue)")
+                            Text(thermalMode
+                                 ? "· Thermal IR · Peak \(Int(report.maxBoardTempC.rounded())) °C · Score \(report.overallScore)/100"
+                                 : "· 1.6 mm FR-4 · \(store.pcbLayout.solderMask.rawValue) · Score \(report.overallScore)/100")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
@@ -150,6 +160,18 @@ struct PCB3DCanvasView: View {
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11.5, weight: .medium))
 
+            Button {
+                thermalMode.toggle()
+            } label: {
+                Label(thermalMode ? "Thermal IR: ON" : "Thermal IR", systemImage: "flame.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(thermalMode ? Color(red: 0.94, green: 0.38, blue: 0.12) : palette.surfaceSubtle)
+            .foregroundStyle(thermalMode ? .white : .primary)
+            .controlSize(.small)
+            .help("Toggle 3D Infrared Thermal Camera heatmap on the FR-4 board")
+
             Spacer()
 
             Button {
@@ -206,6 +228,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
     let layout: PCBLayout
     let components: [ComponentModel]
     let ledBrightness: [String: Double]
+    let thermalGrid: PCBThermalGrid
+    let thermalMode: Bool
     let cameraPreset: PCB3DCanvasView.CameraPreset
     let cameraRequestToken: Int
     let autoSpin: Bool
@@ -225,6 +249,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         // Diff tracking keys
         var lastGeometrySignature: String = ""
         var lastMask: SolderMaskFinish?
+        var lastThermalMode: Bool?
+        var lastThermalKey: String = ""
         var lastCameraToken: Int = -1
         var lastAutoSpin: Bool = false
         var lastBoardMaxDim: CGFloat = 8.0
@@ -277,16 +303,50 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             scene.rootNode.addChildNode(cameraNode)
         }
 
-        func applySolderMask(_ finish: SolderMaskFinish) {
-            guard lastMask != finish else { return }
+        func applySolderMask(_ finish: SolderMaskFinish, thermalMode: Bool, grid: PCBThermalGrid) {
+            let tKey = thermalMode ? "\(grid.cols)x\(grid.rows):\(Int(grid.maxTempC.rounded()))" : "off"
+            guard lastMask != finish || lastThermalMode != thermalMode || lastThermalKey != tKey else { return }
             lastMask = finish
+            lastThermalMode = thermalMode
+            lastThermalKey = tKey
             let c = finish.rgb
             SCNTransaction.begin()
-            SCNTransaction.animationDuration = 0.18
-            maskMat.diffuse.contents = NSColor(red: c.r, green: c.g, blue: c.b, alpha: 1.0)
-            copperTopMat.diffuse.contents = NSColor(red: min(1, c.r + 0.16), green: min(1, c.g + 0.20), blue: min(1, c.b + 0.16), alpha: 1.0)
-            copperBotMat.diffuse.contents = NSColor(red: min(1, c.r + 0.10), green: min(1, c.g + 0.15), blue: min(1, c.b + 0.22), alpha: 1.0)
+            SCNTransaction.animationDuration = 0.20
+            if thermalMode, let tex = makeThermalTexture(grid: grid) {
+                maskMat.diffuse.contents = tex
+                maskMat.emission.contents = tex
+                maskMat.emission.intensity = 0.42
+                copperTopMat.diffuse.contents = NSColor(red: 0.96, green: 0.86, blue: 0.65, alpha: 0.85)
+                copperBotMat.diffuse.contents = NSColor(red: 0.72, green: 0.84, blue: 0.96, alpha: 0.75)
+            } else {
+                maskMat.diffuse.contents = NSColor(red: c.r, green: c.g, blue: c.b, alpha: 1.0)
+                maskMat.emission.contents = NSColor.black
+                maskMat.emission.intensity = 0.0
+                copperTopMat.diffuse.contents = NSColor(red: min(1, c.r + 0.16), green: min(1, c.g + 0.20), blue: min(1, c.b + 0.16), alpha: 1.0)
+                copperBotMat.diffuse.contents = NSColor(red: min(1, c.r + 0.10), green: min(1, c.g + 0.15), blue: min(1, c.b + 0.22), alpha: 1.0)
+            }
             SCNTransaction.commit()
+        }
+
+        private func makeThermalTexture(grid: PCBThermalGrid) -> NSImage? {
+            guard grid.cols >= 2 && grid.rows >= 2 else { return nil }
+            let w = grid.cols * 4
+            let h = grid.rows * 4
+            let img = NSImage(size: NSSize(width: w, height: h))
+            img.lockFocus()
+            let maxScale = max(65.0, grid.maxTempC + 6.0)
+            for py in 0..<h {
+                let yMM = (Double(py) / Double(max(1, h - 1))) * grid.heightMM
+                for px in 0..<w {
+                    let xMM = (Double(px) / Double(max(1, w - 1))) * grid.widthMM
+                    let temp = grid.temperatureAt(xMM: xMM, yMM: yMM)
+                    let nsColor = NSColor(PCBPhysicsAnalyzer.ironbowColor(tempC: temp, minC: grid.ambientC, maxC: maxScale))
+                    nsColor.setFill()
+                    NSRect(x: px, y: h - 1 - py, width: 1, height: 1).fill()
+                }
+            }
+            img.unlockFocus()
+            return img
         }
 
         func applyCameraPreset(_ preset: PCB3DCanvasView.CameraPreset, animated: Bool, in view: SCNView) {
@@ -421,13 +481,24 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 }
             }
 
-            // Vias
+            // Vias (Signal gold, Thermal warm copper, EMI GND stitch fence)
+            let thermalViaMat = SCNMaterial()
+            thermalViaMat.diffuse.contents = NSColor(red: 0.95, green: 0.56, blue: 0.22, alpha: 1.0)
+            thermalViaMat.metalness.contents = 0.85
+            thermalViaMat.roughness.contents = 0.24
+
             for via in layout.vias {
                 let cyl = SCNCylinder(radius: CGFloat(via.outerMM) * 0.5 * s, height: thickness + 0.016)
-                cyl.materials = [goldMat]
+                cyl.materials = [via.purpose == .thermal ? thermalViaMat : goldMat]
                 let n = SCNNode(geometry: cyl)
                 n.position = pos(via.xMM, via.yMM, z: 0)
                 boardRoot.addChildNode(n)
+
+                let hole = SCNCylinder(radius: CGFloat(via.drillMM) * 0.5 * s, height: thickness + 0.020)
+                hole.materials = [darkHoleMat]
+                let hn = SCNNode(geometry: hole)
+                hn.position = pos(via.xMM, via.yMM, z: 0)
+                boardRoot.addChildNode(hn)
             }
 
             // Populated 3D Physical Components
@@ -624,7 +695,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             ? NSColor(red: 0.045, green: 0.068, blue: 0.085, alpha: 1.0)
             : NSColor(red: 0.92, green: 0.94, blue: 0.96, alpha: 1.0)
 
-        coord.applySolderMask(layout.solderMask)
+        coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, grid: thermalGrid)
         coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness)
         coord.applyCameraPreset(cameraPreset, animated: false, in: view)
         coord.lastCameraToken = cameraRequestToken
@@ -639,7 +710,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             : NSColor(red: 0.92, green: 0.94, blue: 0.96, alpha: 1.0)
 
         // Incremental updates ONLY — never replaces nsView.scene or resets user camera orbit!
-        coord.applySolderMask(layout.solderMask)
+        coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, grid: thermalGrid)
         coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness)
         coord.updateLEDs(ledBrightness)
         coord.applyAutoSpin(autoSpin)

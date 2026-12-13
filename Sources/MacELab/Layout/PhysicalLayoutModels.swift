@@ -640,6 +640,38 @@ struct PCBTrace: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+enum PCBViaPurpose: String, Codable, Equatable, Sendable {
+    case signal
+    case thermal
+    case gndStitch
+}
+
+enum PCBViewMode: String, CaseIterable, Identifiable, Sendable {
+    case cad = "CAD"
+    case thermal = "Thermal"
+    case emi = "EMI / Zones"
+    case realistic = "2D Preview"
+    var id: String { rawValue }
+}
+
+enum PCBLayoutStrategy: String, Codable, CaseIterable, Identifiable, Sendable {
+    case balanced = "Balanced Pro"
+    case ultraLowEMI = "Ultra-Low EMI"
+    case maxThermal = "Max Thermal Cooling"
+    case compact = "Compact Board"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .balanced:    return "Balances EMI isolation, thermal spreading, short loops & compact routing"
+        case .ultraLowEMI: return "Maximum analog/switching separation, strict 3W spacing & dense GND via fence"
+        case .maxThermal:  return "Spreads hot parts to board edges with dense 6-via thermal heatsink arrays"
+        case .compact:     return "Minimizes board area & fab cost while maintaining zero-error DRC"
+        }
+    }
+}
+
 struct PCBVia: Codable, Identifiable, Equatable, Sendable {
     let id: String
     var netID: String
@@ -647,6 +679,28 @@ struct PCBVia: Codable, Identifiable, Equatable, Sendable {
     var yMM: Double
     var drillMM: Double
     var outerMM: Double
+    var purpose: PCBViaPurpose
+
+    init(id: String, netID: String, xMM: Double, yMM: Double, drillMM: Double, outerMM: Double, purpose: PCBViaPurpose = .signal) {
+        self.id = id
+        self.netID = netID
+        self.xMM = xMM
+        self.yMM = yMM
+        self.drillMM = drillMM
+        self.outerMM = outerMM
+        self.purpose = purpose
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        netID = try c.decode(String.self, forKey: .netID)
+        xMM = try c.decode(Double.self, forKey: .xMM)
+        yMM = try c.decode(Double.self, forKey: .yMM)
+        drillMM = try c.decode(Double.self, forKey: .drillMM)
+        outerMM = try c.decode(Double.self, forKey: .outerMM)
+        purpose = try c.decodeIfPresent(PCBViaPurpose.self, forKey: .purpose) ?? .signal
+    }
 }
 
 struct PCBLayout: Codable, Equatable, Sendable {
