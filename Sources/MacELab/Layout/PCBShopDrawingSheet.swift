@@ -15,6 +15,8 @@ struct PCBShopDrawingSheet: View {
     @State private var showOptionsPopover = false
     @State private var showTitleBlockPopover = false
     @State private var exportNotice: String?
+    @State private var cachedResult: PCBShopDrawingResult?
+    @State private var cachedPreviewImage: NSImage?
 
     private var assignedPartsByComponentID: [String: RealPartSpec] {
         var map: [String: RealPartSpec] = [:]
@@ -26,8 +28,13 @@ struct PCBShopDrawingSheet: View {
         return map
     }
 
-    private var drawingResult: PCBShopDrawingResult {
-        PCBShopDrawingEngine.render(
+    /// Stable render fingerprint so 15 Hz live simulation ticks never cause flicker or redundant PDF redraws.
+    private var renderFingerprint: String {
+        "\(options.paper.rawValue)|\(options.scale.rawValue)|\(options.activeSheet.rawValue)|\(options.showCenterMarks)|\(options.showMountingDimensions)|\(options.showCopperGhost)|\(options.showPin1Markers)|\(options.showRefDes)|\(options.showTopMarkings)|\(options.showDetailView)|\(options.detailMagnification)|\(Int(options.detailCenterXFrac * 100))|\(Int(options.detailCenterYFrac * 100))|\(options.titleBlock.partNumber)|\(options.titleBlock.revision)|\(options.titleBlock.designer)|\(options.titleBlock.surfaceFinish)|\(options.titleBlock.ipcClass)|\(options.titleBlock.customNotes)|rev:\(store.pcbLayoutRevision)|title:\(store.documentTitle)|c:\(store.snapshot?.components.count ?? 0)|w:\(store.snapshot?.wires.count ?? 0)|rp:\(store.assignedRealParts.count)|sc:\(store.scene?.parts.count ?? 0)"
+    }
+
+    private func rebuildPreview() {
+        let rendered = PCBShopDrawingEngine.render(
             options: options,
             sheets: [options.activeSheet],
             documentTitle: store.documentTitle,
@@ -37,10 +44,25 @@ struct PCBShopDrawingSheet: View {
             physics: store.pcbAnalysis.physicsReport,
             assignedRealParts: assignedPartsByComponentID
         )
+        cachedResult = rendered
+        cachedPreviewImage = PCBShopDrawingEngine.renderPreviewImage(
+            pdfData: rendered.pdfData,
+            pageIndex: 0,
+            targetScale: 2.0
+        )
     }
 
     var body: some View {
-        let result = drawingResult
+        let result = cachedResult ?? PCBShopDrawingEngine.render(
+            options: options,
+            sheets: [options.activeSheet],
+            documentTitle: store.documentTitle,
+            layout: store.pcbLayout,
+            snapshot: store.snapshot,
+            scene: store.scene,
+            physics: store.pcbAnalysis.physicsReport,
+            assignedRealParts: assignedPartsByComponentID
+        )
         VStack(spacing: 0) {
             // 1. Calm Top Drafting Toolbar
             topToolbar(result: result)
@@ -130,12 +152,26 @@ struct PCBShopDrawingSheet: View {
                         Color.clear
                             .frame(minWidth: geo.size.width, minHeight: geo.size.height)
 
-                        PDFSheetPagePreview(pdfData: result.pdfData)
+                        if let img = cachedPreviewImage ?? PCBShopDrawingEngine.renderPreviewImage(pdfData: result.pdfData, pageIndex: 0, targetScale: 2.0) {
+                            Image(nsImage: img)
+                                .resizable()
+                                .interpolation(.high)
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: drawW, height: drawH)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 2))
+                                .shadow(color: Color.black.opacity(0.45), radius: 14, y: 6)
+                                .padding(20)
+                        } else {
+                            VStack(spacing: 8) {
+                                ProgressView()
+                                Text("Preparing engineering drawing…")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
                             .frame(width: drawW, height: drawH)
                             .background(Color.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 2))
-                            .shadow(color: Color.black.opacity(0.45), radius: 14, y: 6)
-                            .padding(20)
+                        }
                     }
                 }
             }
@@ -153,6 +189,10 @@ struct PCBShopDrawingSheet: View {
                     options.titleBlock.partNumber = "EL-\(clean)"
                 }
             }
+            rebuildPreview()
+        }
+        .onChange(of: renderFingerprint) { _, _ in
+            rebuildPreview()
         }
     }
 
@@ -458,26 +498,5 @@ struct PCBShopDrawingSheet: View {
                 withAnimation { exportNotice = nil }
             }
         }
-    }
-}
-
-// MARK: - Crisp Retina PDFKit Sheet Renderer
-
-private struct PDFSheetPagePreview: NSViewRepresentable {
-    let pdfData: Data
-
-    func makeNSView(context: Context) -> PDFView {
-        let view = PDFView()
-        view.autoScales = true
-        view.displayMode = .singlePage
-        view.displaysPageBreaks = false
-        view.backgroundColor = .white
-        view.document = PDFDocument(data: pdfData)
-        return view
-    }
-
-    func updateNSView(_ nsView: PDFView, context: Context) {
-        nsView.document = PDFDocument(data: pdfData)
-        nsView.autoScales = true
     }
 }

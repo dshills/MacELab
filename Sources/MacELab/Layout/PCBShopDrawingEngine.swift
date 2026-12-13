@@ -633,7 +633,10 @@ enum PCBShopDrawingEngine {
             let valText: String = {
                 if let v = rp?.valueDisplay { return v }
                 if let val = comp.value, let u = comp.unit { return EngineeringFormat.value(val, unit: u) }
-                return comp.model ?? "—"
+                if let model = comp.model, !model.isEmpty, !model.lowercased().hasPrefix("elab.") {
+                    return model
+                }
+                return rp == nil ? "—" : rp!.mpn
             }()
             let pkg = rp?.packageCode.rawValue ?? fp.name
             let lcsc = rp?.lcscCode ?? "—"
@@ -1205,7 +1208,7 @@ enum PCBShopDrawingEngine {
             var notes: [String] = [
                 "1. Fabricate per \(options.titleBlock.ipcClass); RoHS compliant.",
                 String(format: "2. Min trace/space %.2f/%.2f mm · Min drill Ø%.2f mm.", layout.designRules.minTraceWidthMM, layout.designRules.minClearanceMM, layout.designRules.minViaDrillMM),
-                "3. Silkscreen white epoxy ink; clip silkscreen from all solder pads."
+                "3. White epoxy silkscreen; clip ink from all solder pads."
             ]
             if !options.titleBlock.customNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 notes.append("4. \(options.titleBlock.customNotes.trimmingCharacters(in: .whitespacesAndNewlines))")
@@ -1485,17 +1488,39 @@ enum PCBShopDrawingEngine {
         }
 
         if let scene, !scene.parts.isEmpty {
-            let bounds = scene.bounds
-            let minX = bounds.count >= 4 ? bounds[0] : -200
-            let minY = bounds.count >= 4 ? bounds[1] : -150
-            let w = bounds.count >= 4 ? max(40, bounds[2]) : 400
-            let h = bounds.count >= 4 ? max(40, bounds[3]) : 300
+            // Compute exact schematic world bounds directly from all part bounds & wire vertices
+            var minX = Double.greatestFiniteMagnitude
+            var minY = Double.greatestFiniteMagnitude
+            var maxX = -Double.greatestFiniteMagnitude
+            var maxY = -Double.greatestFiniteMagnitude
+            for part in scene.parts {
+                if part.bounds.count >= 4 {
+                    minX = min(minX, part.bounds[0]); minY = min(minY, part.bounds[1])
+                    maxX = max(maxX, part.bounds[2]); maxY = max(maxY, part.bounds[3])
+                } else {
+                    minX = min(minX, part.position.x - 40); minY = min(minY, part.position.y - 40)
+                    maxX = max(maxX, part.position.x + 40); maxY = max(maxY, part.position.y + 40)
+                }
+                for pin in part.pins {
+                    minX = min(minX, pin.x); minY = min(minY, pin.y)
+                    maxX = max(maxX, pin.x); maxY = max(maxY, pin.y)
+                }
+            }
+            for wire in scene.wires {
+                for pt in wire.points {
+                    minX = min(minX, pt.x); minY = min(minY, pt.y)
+                    maxX = max(maxX, pt.x); maxY = max(maxY, pt.y)
+                }
+            }
+            if !minX.isFinite || maxX <= minX { minX = -200; maxX = 200; minY = -150; maxY = 150 }
+            let w = max(40, maxX - minX)
+            let h = max(40, maxY - minY)
 
             let pad: CGFloat = 28
             let area = CGRect(x: leftRect.minX + pad, y: leftRect.minY + pad, width: leftRect.width - pad * 2, height: leftRect.height - pad * 2 - 14)
             let s = min(area.width / CGFloat(w), area.height / CGFloat(h))
-            let ox = area.midX - CGFloat(minX + w * 0.5) * s
-            let oy = area.midY + CGFloat(minY + h * 0.5) * s
+            let ox = area.midX - CGFloat((minX + maxX) * 0.5) * s
+            let oy = area.midY + CGFloat((minY + maxY) * 0.5) * s
 
             func mapPt(_ p: ELabPoint) -> CGPoint {
                 CGPoint(x: ox + CGFloat(p.x) * s, y: oy - CGFloat(p.y) * s)
@@ -1951,5 +1976,47 @@ enum PCBShopDrawingEngine {
             "0", "EOF"
         ])
         return Data(dxf.joined(separator: "\n").utf8)
+    }
+
+    // MARK: - Synchronous Retina Rasterizer (For Flicker-Free Interactive Preview)
+
+    /// Renders page `pageIndex` of a generated Shop Drawing PDF synchronously into a crisp Retina `NSImage`.
+    static func renderPreviewImage(pdfData: Data, pageIndex: Int = 0, targetScale: CGFloat = 2.0) -> NSImage? {
+        guard let provider = CGDataProvider(data: pdfData as CFData),
+              let pdfDoc = CGPDFDocument(provider),
+              let page = pdfDoc.page(at: pageIndex + 1) else {
+            return nil
+        }
+        let mediaBox = page.getBoxRect(.mediaBox)
+        guard mediaBox.width > 1, mediaBox.height > 1 else { return nil }
+
+        let scale = max(1.0, min(3.0, targetScale))
+        let pixelW = Int((mediaBox.width * scale).rounded())
+        let pixelH = Int((mediaBox.height * scale).rounded())
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: pixelW,
+                height: pixelH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: pixelW, height: pixelH))
+        ctx.interpolationQuality = .high
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldSmoothFonts(true)
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -mediaBox.minX, y: -mediaBox.minY)
+        ctx.drawPDFPage(page)
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: cgImage, size: mediaBox.size)
     }
 }

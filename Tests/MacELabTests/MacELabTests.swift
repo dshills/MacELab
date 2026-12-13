@@ -3225,5 +3225,36 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(dxfText.contains("CIRCLE"))
         XCTAssertTrue(dxfText.contains("AMP-CLASSAB-01"))
         XCTAssertTrue(dxfText.hasSuffix("EOF"))
+
+        // 7. Verify synchronous Retina rasterizer produces visible, non-blank pixels on ALL 3 sheets!
+        let dumpDir = ProcessInfo.processInfo.environment["MACELAB_DUMP_DRAWINGS_DIR"]
+        for pageIdx in 0..<3 {
+            let img = try XCTUnwrap(PCBShopDrawingEngine.renderPreviewImage(pdfData: result.pdfData, pageIndex: pageIdx, targetScale: 1.5))
+            var rect = CGRect(origin: .zero, size: img.size)
+            let cgImg = try XCTUnwrap(img.cgImage(forProposedRect: &rect, context: nil, hints: nil))
+            XCTAssertGreaterThan(cgImg.width, 800)
+            XCTAssertGreaterThan(cgImg.height, 500)
+
+            // Verify sheet is NOT blank white: sample raw RGBA pixels and require significant ink coverage
+            let dataProvider = try XCTUnwrap(cgImg.dataProvider)
+            let rawData = try XCTUnwrap(dataProvider.data) as Data
+            var nonWhitePixels = 0
+            let strideBytes = max(4, (rawData.count / 40_000) * 4)
+            var offset = 0
+            while offset + 3 < rawData.count {
+                let r = rawData[offset], g = rawData[offset + 1], b = rawData[offset + 2]
+                if r < 245 || g < 245 || b < 245 { nonWhitePixels += 1 }
+                offset += strideBytes
+            }
+            XCTAssertGreaterThan(nonWhitePixels, 200, "Sheet \(pageIdx + 1) must contain visible drawn ink (not blank)")
+
+            if let dumpDir, !dumpDir.isEmpty {
+                let rep = NSBitmapImageRep(cgImage: cgImg)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    let outURL = URL(fileURLWithPath: dumpDir).appendingPathComponent("sheet-\(pageIdx + 1).png")
+                    try png.write(to: outURL)
+                }
+            }
+        }
     }
 }
