@@ -46,6 +46,7 @@ enum ActiveSheetModal: Identifiable, Equatable {
     case saveProject(isCopy: Bool)
     case helpAndShortcuts
     case smartBOM
+    case labReport
 
     var id: String {
         switch self {
@@ -63,6 +64,7 @@ enum ActiveSheetModal: Identifiable, Equatable {
         case .saveProject(let copy): return "save-\(copy)"
         case .helpAndShortcuts: return "help"
         case .smartBOM: return "smartbom"
+        case .labReport: return "labreport"
         }
     }
 }
@@ -191,6 +193,10 @@ final class WorkbenchStore: ObservableObject {
     // Cross-panel hover linking (Canvas <-> Scope)
     @Published var hoveredScopeProbeID: String?
     @Published var hoveredCanvasObjectID: String?
+
+    // Benchtop Oscilloscope Trigger & Differential Math (A − B)
+    @Published var scopeTrigger = ScopeTriggerConfig()
+    @Published var scopeMath = ScopeMathConfig()
 
     // Native audio playback & rendered waveform visualization
     @Published var isPlayingAudio = false

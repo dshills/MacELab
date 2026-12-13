@@ -54,6 +54,24 @@ struct InstrumentsDockView: View {
                     }
                 }
 
+                // Quick Lab Report PDF button
+                Button {
+                    store.activeModal = .labReport
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.richtext")
+                            .font(.system(size: 10.5))
+                        Text("Lab Report")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .foregroundStyle(palette.instrumentText)
+                }
+                .buttonStyle(.plain)
+                .help("Export a printable Lab Report PDF with schematic, plots, measurements & notes")
+
                 // Quick Record button
                 Button {
                     store.activeModal = .recordDialog
@@ -149,11 +167,22 @@ private struct ScopeBenchView: View {
     @State private var activeCursor: String = "a"
     @State private var showTracesPopover = false
     @State private var showAnalysisPopover = false
+    @State private var showTriggerPopover = false
+    @State private var showMathPopover = false
+    @State private var isDraggingTrigger = false
     @State private var hoverNormX: Double?
 
     private var completedCaptures: [OperationSummary] {
         (store.snapshot?.operations ?? []).filter { $0.status == "completed" }
     }
+
+    private var processedFrame: ScopeProcessedFrame {
+        let rawTraces = store.activeScope?.traces ?? []
+        return ScopeTriggerEngine.process(traces: rawTraces, trigger: store.scopeTrigger, math: store.scopeMath)
+    }
+
+    private let mathTraceColor = Color(red: 0.86, green: 0.42, blue: 1.0)
+    private let triggerAmberColor = Color(red: 1.0, green: 0.72, blue: 0.16)
 
     var body: some View {
         VStack(spacing: 0) {
@@ -199,10 +228,11 @@ private struct ScopeBenchView: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
 
-                // Trace Legend Chips
+                // Trace Legend Chips (including optional A − B differential math trace)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        let traces = store.activeScope?.traces ?? []
+                        let frame = processedFrame
+                        let traces = frame.traces
                         ForEach(Array(traces.enumerated()), id: \.element.id) { idx, trace in
                             let color = palette.traceColors[idx % palette.traceColors.count]
                             let isHighlighted = store.hoveredScopeProbeID == trace.probe.id || store.isTraceHighlightedByCanvasHover(trace.probe.id)
@@ -229,10 +259,113 @@ private struct ScopeBenchView: View {
                                 store.hoveredScopeProbeID = hovering ? trace.probe.id : (store.hoveredScopeProbeID == trace.probe.id ? nil : store.hoveredScopeProbeID)
                             }
                         }
+
+                        if let mathTrace = frame.mathTrace, let stats = frame.mathStats {
+                            HStack(spacing: 5) {
+                                Circle().fill(mathTraceColor).frame(width: 7, height: 7)
+                                Text(mathTrace.probe.label)
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(palette.instrumentText)
+                                Text("Vpp \(EngineeringFormat.value(stats.vpp, unit: mathTrace.probe.unit, digits: 2))")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(mathTraceColor)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(mathTraceColor.opacity(0.18), in: Capsule())
+                            .overlay(Capsule().stroke(mathTraceColor.opacity(0.55), lineWidth: 1))
+                        }
                     }
                 }
 
                 Spacer()
+
+                // Benchtop Edge Trigger Controls (Draggable Level + Rising/Falling + Auto-50%)
+                HStack(spacing: 3) {
+                    let frame = processedFrame
+                    let statusColor: Color = {
+                        switch frame.status {
+                        case .off: return palette.instrumentMuted
+                        case .triggered: return palette.positive
+                        case .autoFreeRun: return triggerAmberColor
+                        }
+                    }()
+                    Button {
+                        if !store.scopeTrigger.enabled {
+                            if !store.scopeTrigger.hasUserSetLevel,
+                               let mid = ScopeTriggerEngine.autoMidpointLevel(traces: store.activeScope?.traces ?? [], sourceProbeID: store.scopeTrigger.sourceProbeID) {
+                                store.scopeTrigger.level = mid
+                            }
+                            store.scopeTrigger.enabled = true
+                        } else {
+                            store.scopeTrigger.enabled = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle().fill(statusColor).frame(width: 6, height: 6)
+                            Text(store.scopeTrigger.enabled ? (frame.status == .autoFreeRun ? "AUTO \(store.scopeTrigger.slope.symbol)" : "TRIG \(store.scopeTrigger.slope.symbol)") : "TRIG")
+                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(store.scopeTrigger.enabled ? statusColor.opacity(0.20) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(store.scopeTrigger.enabled ? statusColor : palette.instrumentMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle benchtop oscilloscope edge trigger (drag amber line on scope to set threshold)")
+
+                    Button {
+                        showTriggerPopover = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.instrumentMuted)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Configure Trigger Source, Slope, Level & Pre-Trigger Position")
+                    .popover(isPresented: $showTriggerPopover) {
+                        scopeTriggerPopover
+                    }
+                }
+                .padding(2)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+
+                // Differential Math (A − B) Toggle & Channel Picker
+                HStack(spacing: 2) {
+                    let canMath = (store.activeScope?.traces?.count ?? 0) >= 2
+                    Button {
+                        store.scopeMath.enabled.toggle()
+                    } label: {
+                        Text("A−B")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3.5)
+                            .background(store.scopeMath.enabled ? mathTraceColor.opacity(0.26) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(store.scopeMath.enabled ? mathTraceColor : palette.instrumentMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canMath)
+                    .opacity(canMath ? 1 : 0.4)
+                    .help(canMath ? "Toggle Differential Math Trace (Channel A − Channel B)" : "Add at least 2 same-unit probes to plot A − B differential math")
+
+                    Button {
+                        showMathPopover = true
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(palette.instrumentMuted)
+                            .frame(width: 16, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canMath)
+                    .opacity(canMath ? 1 : 0.4)
+                    .popover(isPresented: $showMathPopover) {
+                        scopeMathPopover
+                    }
+                }
+                .padding(2)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
 
                 // Cursor Selector & Clear
                 HStack(spacing: 3) {
@@ -296,14 +429,14 @@ private struct ScopeBenchView: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.instrumentBorder, lineWidth: 1))
 
                     Canvas { context, size in
-                        drawScopePlot(in: &context, size: size)
+                        drawScopePlot(in: &context, size: size, frame: processedFrame)
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let loc):
-                            let leftPad: CGFloat = 56
-                            let rightPad: CGFloat = 56
+                            let leftPad: CGFloat = 58
+                            let rightPad: CGFloat = 58
                             let plotW = max(1, geo.size.width - leftPad - rightPad)
                             let norm = (loc.x - leftPad) / plotW
                             hoverNormX = (norm >= 0 && norm <= 1) ? norm : nil
@@ -313,8 +446,32 @@ private struct ScopeBenchView: View {
                     }
                     .gesture(
                         DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let frame = processedFrame
+                                guard let domain = computeDomain(frame: frame) else { return }
+                                let plotRect = makePlotRect(size: geo.size, domain: domain)
+
+                                // Check if grabbing the draggable amber trigger line or handle
+                                if store.scopeTrigger.enabled {
+                                    let isCurrent = frame.resolvedUnit == "A"
+                                    let yLo = isCurrent ? domain.iMin : domain.vMin
+                                    let yHi = isCurrent ? domain.iMax : domain.vMax
+                                    let trigY = plotRect.minY + plotRect.height * CGFloat((yHi - store.scopeTrigger.level) / max(1e-18, yHi - yLo))
+                                    if isDraggingTrigger || abs(value.startLocation.y - trigY) <= 14 {
+                                        isDraggingTrigger = true
+                                        let clampedY = max(plotRect.minY, min(plotRect.maxY, value.location.y))
+                                        let frac = Double((clampedY - plotRect.minY) / max(1, plotRect.height))
+                                        store.scopeTrigger.level = yHi - frac * (yHi - yLo)
+                                        store.scopeTrigger.hasUserSetLevel = true
+                                    }
+                                }
+                            }
                             .onEnded { value in
-                                placeCursor(atX: value.location.x, totalWidth: geo.size.width)
+                                if isDraggingTrigger {
+                                    isDraggingTrigger = false
+                                    return
+                                }
+                                placeCursor(atX: value.location.x, totalWidth: geo.size.width, frame: processedFrame)
                             }
                     )
 
@@ -346,11 +503,25 @@ private struct ScopeBenchView: View {
     }
 
     private var liveScopeFooter: some View {
-        HStack(spacing: 14) {
-            if let domain = computeDomain() {
-                Text("\(EngineeringFormat.time(domain.tMin)) — \(EngineeringFormat.time(domain.tMax))")
+        let frame = processedFrame
+        return HStack(spacing: 14) {
+            if let domain = computeDomain(frame: frame) {
+                Text("\(EngineeringFormat.time(domain.tMin)) — \(EngineeringFormat.time(domain.tMax))\(frame.isRelativeTime ? " (rel T)" : "")")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(palette.instrumentMuted)
+            }
+            if case .triggered(_, let trigHz) = frame.status {
+                HStack(spacing: 5) {
+                    Circle().fill(palette.positive).frame(width: 6, height: 6)
+                    Text("TRIG \(EngineeringFormat.value(store.scopeTrigger.level, unit: frame.resolvedUnit, digits: 2)) \(store.scopeTrigger.slope.symbol)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(triggerAmberColor)
+                    if let f = trigHz {
+                        Text("· \(EngineeringFormat.frequency(f))")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(palette.positive)
+                    }
+                }
             }
             if let a = store.activeScope?.a, a.valid, let ta = a.timeS {
                 Text("A: \(EngineeringFormat.time(ta))")
@@ -379,6 +550,128 @@ private struct ScopeBenchView: View {
                     .foregroundStyle(palette.instrumentMuted)
             }
         }
+    }
+
+    private var scopeTriggerPopover: some View {
+        let traces = store.activeScope?.traces ?? []
+        let frame = processedFrame
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text("Oscilloscope Edge Trigger")
+                    .font(.system(size: 13.5, weight: .bold))
+                Spacer()
+                Toggle("", isOn: $store.scopeTrigger.enabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+            }
+
+            if !traces.isEmpty {
+                Picker("Source", selection: Binding(
+                    get: { store.scopeTrigger.sourceProbeID ?? traces.first?.probe.id ?? "" },
+                    set: { id in
+                        store.scopeTrigger.sourceProbeID = id
+                        if let mid = ScopeTriggerEngine.autoMidpointLevel(traces: traces, sourceProbeID: id) {
+                            store.scopeTrigger.level = mid
+                        }
+                    }
+                )) {
+                    ForEach(traces, id: \.probe.id) { tr in
+                        Text(tr.probe.label).tag(tr.probe.id)
+                    }
+                }
+                .font(.system(size: 11.5))
+            }
+
+            Picker("Slope", selection: $store.scopeTrigger.slope) {
+                ForEach(ScopeTriggerSlope.allCases) { s in
+                    Text("\(s.symbol) \(s.rawValue)").tag(s)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            HStack {
+                Text("Level (\(frame.resolvedUnit))")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                TextField("Level", value: Binding(
+                    get: { store.scopeTrigger.level },
+                    set: { store.scopeTrigger.level = $0; store.scopeTrigger.hasUserSetLevel = true }
+                ), format: .number.precision(.fractionLength(3)))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5, design: .monospaced))
+                .frame(width: 82)
+
+                Button("50%") {
+                    if let mid = ScopeTriggerEngine.autoMidpointLevel(traces: traces, sourceProbeID: store.scopeTrigger.sourceProbeID) {
+                        store.scopeTrigger.level = mid
+                        store.scopeTrigger.hasUserSetLevel = true
+                        store.scopeTrigger.enabled = true
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Snap trigger level to the 50% midpoint of the waveform")
+            }
+
+            Picker("Trigger Position", selection: $store.scopeTrigger.preTriggerFraction) {
+                Text("10%").tag(0.10)
+                Text("25%").tag(0.25)
+                Text("50%").tag(0.50)
+            }
+            .pickerStyle(.segmented)
+
+            Text("Tip: Drag the amber dashed line directly on the scope plot to adjust trigger level live.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+
+    private var scopeMathPopover: some View {
+        let traces = store.activeScope?.traces ?? []
+        let resolvedPair = ScopeTriggerEngine.resolveMathPair(traces: traces, config: store.scopeMath)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Differential Math (A − B)")
+                    .font(.system(size: 13.5, weight: .bold))
+                Spacer()
+                Toggle("", isOn: $store.scopeMath.enabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+            }
+
+            Picker("Channel A (+)", selection: Binding(
+                get: { store.scopeMath.probeAID ?? resolvedPair?.0.probe.id ?? "" },
+                set: { store.scopeMath.probeAID = $0; store.scopeMath.enabled = true }
+            )) {
+                ForEach(traces, id: \.probe.id) { tr in
+                    Text(tr.probe.label).tag(tr.probe.id)
+                }
+            }
+            .font(.system(size: 11.5))
+
+            Picker("Channel B (−)", selection: Binding(
+                get: { store.scopeMath.probeBID ?? resolvedPair?.1.probe.id ?? "" },
+                set: { store.scopeMath.probeBID = $0; store.scopeMath.enabled = true }
+            )) {
+                ForEach(traces, id: \.probe.id) { tr in
+                    Text(tr.probe.label).tag(tr.probe.id)
+                }
+            }
+            .font(.system(size: 11.5))
+
+            Text("Plots the instantaneous difference between two same-unit probes — ideal for measuring voltage drop across a resistor, diode, or load.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(width: 270)
     }
 
     @ViewBuilder
@@ -467,18 +760,24 @@ private struct ScopeBenchView: View {
         let hasCurrent: Bool
     }
 
-    private func computeDomain() -> ScopeDomain? {
-        guard let traces = store.activeScope?.traces, !traces.isEmpty else { return nil }
-        var tMin = Double.infinity, tMax = -Double.infinity
+    private func makePlotRect(size: CGSize, domain: ScopeDomain) -> CGRect {
+        let leftPad: CGFloat = 58
+        let rightPad: CGFloat = domain.hasCurrent ? 58 : 16
+        let topPad: CGFloat = 12
+        let bottomPad: CGFloat = 22
+        return CGRect(x: leftPad, y: topPad, width: max(10, size.width - leftPad - rightPad), height: max(10, size.height - topPad - bottomPad))
+    }
+
+    private func computeDomain(frame: ScopeProcessedFrame) -> ScopeDomain? {
+        let allTraces = frame.traces + (frame.mathTrace.map { [$0] } ?? [])
+        guard !allTraces.isEmpty else { return nil }
         var vMin = Double.infinity, vMax = -Double.infinity
         var iMin = Double.infinity, iMax = -Double.infinity
         var hasV = false, hasI = false
 
-        for trace in traces {
+        for trace in allTraces {
             let isCurrent = trace.probe.unit == "A"
             for pt in trace.points {
-                tMin = min(tMin, pt.timeS)
-                tMax = max(tMax, pt.timeS)
                 if isCurrent {
                     hasI = true
                     iMin = min(iMin, pt.value)
@@ -490,8 +789,16 @@ private struct ScopeBenchView: View {
                 }
             }
         }
-        guard tMin.isFinite, tMax.isFinite else { return nil }
-        if tMax <= tMin { tMax = tMin + 1e-3 }
+        // Keep active trigger level visible on the axis
+        if store.scopeTrigger.enabled {
+            if frame.resolvedUnit == "A" && hasI {
+                iMin = min(iMin, store.scopeTrigger.level)
+                iMax = max(iMax, store.scopeTrigger.level)
+            } else if hasV {
+                vMin = min(vMin, store.scopeTrigger.level)
+                vMax = max(vMax, store.scopeTrigger.level)
+            }
+        }
         func pad(_ lo: Double, _ hi: Double) -> (Double, Double) {
             if !lo.isFinite || !hi.isFinite { return (-1, 1) }
             let span = hi - lo
@@ -500,29 +807,29 @@ private struct ScopeBenchView: View {
         }
         let (vpLo, vpHi) = pad(vMin, vMax)
         let (ipLo, ipHi) = pad(iMin, iMax)
-        return ScopeDomain(tMin: tMin, tMax: tMax, vMin: vpLo, vMax: vpHi, iMin: ipLo, iMax: ipHi, hasVoltage: hasV, hasCurrent: hasI)
+        return ScopeDomain(tMin: frame.tMin, tMax: frame.tMax, vMin: vpLo, vMax: vpHi, iMin: ipLo, iMax: ipHi, hasVoltage: hasV, hasCurrent: hasI)
     }
 
-    private func placeCursor(atX x: CGFloat, totalWidth: CGFloat) {
-        guard let domain = computeDomain() else { return }
-        let leftPad: CGFloat = 56
-        let rightPad: CGFloat = 56
+    private func placeCursor(atX x: CGFloat, totalWidth: CGFloat, frame: ScopeProcessedFrame) {
+        guard let domain = computeDomain(frame: frame) else { return }
+        let leftPad: CGFloat = 58
+        let rightPad: CGFloat = domain.hasCurrent ? 58 : 16
         let plotW = max(1, totalWidth - leftPad - rightPad)
         let frac = max(0, min(1, Double((x - leftPad) / plotW)))
-        let t = domain.tMin + frac * (domain.tMax - domain.tMin)
+        var t = domain.tMin + frac * (domain.tMax - domain.tMin)
+        if case .triggered(let tTrig, _) = frame.status, frame.isRelativeTime {
+            t += tTrig
+        }
         let cmd = store.isViewingRecording ? "recording.cursor.set" : "scope.cursor.set"
         Task {
             await store.runCommand(cmd, params: ["cursor": .string(activeCursor), "time_s": .number(t)], silentError: true)
         }
     }
 
-    private func drawScopePlot(in context: inout GraphicsContext, size: CGSize) {
-        guard let scope = store.activeScope, let traces = scope.traces, !traces.isEmpty, let domain = computeDomain() else { return }
-        let leftPad: CGFloat = 58
-        let rightPad: CGFloat = domain.hasCurrent ? 58 : 16
-        let topPad: CGFloat = 12
-        let bottomPad: CGFloat = 22
-        let plotRect = CGRect(x: leftPad, y: topPad, width: max(10, size.width - leftPad - rightPad), height: max(10, size.height - topPad - bottomPad))
+    private func drawScopePlot(in context: inout GraphicsContext, size: CGSize, frame: ScopeProcessedFrame) {
+        guard let scope = store.activeScope, !frame.traces.isEmpty, let domain = computeDomain(frame: frame) else { return }
+        let traces = frame.traces
+        let plotRect = makePlotRect(size: size, domain: domain)
 
         // Horizontal & Vertical calibrated grid
         let hDivs = 4
@@ -682,9 +989,97 @@ private struct ScopeBenchView: View {
             }
         }
 
+        // Draw Differential Math (A − B) Trace in vivid violet-magenta
+        if let mathTrace = frame.mathTrace, mathTrace.points.count >= 2 {
+            let isCurrent = mathTrace.probe.unit == "A"
+            let yLo = isCurrent ? domain.iMin : domain.vMin
+            let yHi = isCurrent ? domain.iMax : domain.vMax
+            var mp = Path()
+            for (pIdx, pt) in mathTrace.points.enumerated() {
+                let fx = (pt.timeS - domain.tMin) / (domain.tMax - domain.tMin)
+                let fy = (yHi - pt.value) / max(1e-18, yHi - yLo)
+                let sx = plotRect.minX + plotRect.width * CGFloat(fx)
+                let sy = plotRect.minY + plotRect.height * CGFloat(fy)
+                if pIdx == 0 { mp.move(to: CGPoint(x: sx, y: sy)) } else { mp.addLine(to: CGPoint(x: sx, y: sy)) }
+            }
+            context.stroke(mp, with: .color(mathTraceColor.opacity(0.28)), style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
+            context.stroke(mp, with: .color(mathTraceColor), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+        }
+
+        // Draw Draggable Benchtop Edge Trigger Line & T=0 Crossing Marker
+        if store.scopeTrigger.enabled {
+            let isCurrent = frame.resolvedUnit == "A"
+            let yLo = isCurrent ? domain.iMin : domain.vMin
+            let yHi = isCurrent ? domain.iMax : domain.vMax
+            let fy = (yHi - store.scopeTrigger.level) / max(1e-18, yHi - yLo)
+            let trigY = max(plotRect.minY, min(plotRect.maxY, plotRect.minY + plotRect.height * CGFloat(fy)))
+
+            // Horizontal amber dashed threshold line
+            var trigH = Path()
+            trigH.move(to: CGPoint(x: plotRect.minX, y: trigY))
+            trigH.addLine(to: CGPoint(x: plotRect.maxX, y: trigY))
+            context.stroke(
+                trigH,
+                with: .color(triggerAmberColor.opacity(isDraggingTrigger ? 1.0 : 0.80)),
+                style: StrokeStyle(lineWidth: isDraggingTrigger ? 1.8 : 1.25, dash: [6, 4])
+            )
+
+            // Left-edge draggable chevron handle
+            var handle = Path()
+            handle.move(to: CGPoint(x: plotRect.minX, y: trigY))
+            handle.addLine(to: CGPoint(x: plotRect.minX - 9, y: trigY - 5.5))
+            handle.addLine(to: CGPoint(x: plotRect.minX - 9, y: trigY + 5.5))
+            handle.closeSubpath()
+            context.fill(handle, with: .color(triggerAmberColor))
+
+            // Right-edge floating trigger level pill
+            let trigTag = "T \(EngineeringFormat.value(store.scopeTrigger.level, unit: frame.resolvedUnit, digits: 2)) \(store.scopeTrigger.slope.symbol)"
+            let pillRect = CGRect(x: plotRect.maxX - 88, y: trigY - 10, width: 84, height: 18)
+            context.fill(Path(roundedRect: pillRect, cornerRadius: 4), with: .color(Color.black.opacity(0.82)))
+            context.stroke(Path(roundedRect: pillRect, cornerRadius: 4), with: .color(triggerAmberColor.opacity(0.85)), lineWidth: 1)
+            context.draw(
+                Text(trigTag)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(triggerAmberColor),
+                at: CGPoint(x: pillRect.midX, y: pillRect.midY),
+                anchor: .center
+            )
+
+            // Vertical t = 0 trigger lock crosshair when locked
+            if frame.isRelativeTime {
+                let fx0 = (0.0 - domain.tMin) / max(1e-18, domain.tMax - domain.tMin)
+                if fx0 >= 0 && fx0 <= 1 {
+                    let tx = plotRect.minX + plotRect.width * CGFloat(fx0)
+                    var vline = Path()
+                    vline.move(to: CGPoint(x: tx, y: plotRect.minY))
+                    vline.addLine(to: CGPoint(x: tx, y: plotRect.maxY))
+                    context.stroke(vline, with: .color(triggerAmberColor.opacity(0.42)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+
+                    var tri = Path()
+                    tri.move(to: CGPoint(x: tx, y: plotRect.minY + 7))
+                    tri.addLine(to: CGPoint(x: tx - 5, y: plotRect.minY))
+                    tri.addLine(to: CGPoint(x: tx + 5, y: plotRect.minY))
+                    tri.closeSubpath()
+                    context.fill(tri, with: .color(triggerAmberColor))
+
+                    // Crossing highlight dot
+                    context.fill(
+                        Path(ellipseIn: CGRect(x: tx - 3.5, y: trigY - 3.5, width: 7, height: 7)),
+                        with: .color(triggerAmberColor)
+                    )
+                }
+            }
+        }
+
         // Draw A / B Cursors
         func drawCursor(_ cursor: ScopeCursor?, label: String, color: Color) {
-            guard let cursor, cursor.valid, let t = cursor.timeS else { return }
+            guard let cursor, cursor.valid, let rawT = cursor.timeS else { return }
+            let t: Double = {
+                if case .triggered(let tTrig, _) = frame.status, frame.isRelativeTime {
+                    return rawT - tTrig
+                }
+                return rawT
+            }()
             let fx = (t - domain.tMin) / (domain.tMax - domain.tMin)
             guard fx >= 0 && fx <= 1 else { return }
             let x = plotRect.minX + plotRect.width * CGFloat(fx)

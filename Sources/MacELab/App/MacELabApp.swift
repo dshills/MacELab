@@ -183,6 +183,11 @@ private struct MacELabCommands: Commands {
                 }
             }
             Menu("Export") {
+                Button("Lab Report PDF…") {
+                    store?.activeModal = .labReport
+                }
+                .keyboardShortcut("e", modifiers: [.command, .option])
+                Divider()
                 Button("Download .elab Copy…") {
                     guard let store else { return }
                     store.exportArtifact(kind: "project", defaultFilename: "\(store.documentTitle).elab", fileExtension: "elab")

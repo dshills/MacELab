@@ -1275,4 +1275,107 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(Array(abZip.prefix(4)), [0x50, 0x4B, 0x03, 0x04])
         XCTAssertGreaterThan(abZip.count, 4000)
     }
+
+    /// Upgrade #3 (Oscilloscope Triggering, A − B Differential Math & One-Click Lab Report PDF) verification.
+    @MainActor
+    func testScopeEdgeTriggerMathAndLabReportPDF() async throws {
+        // 1. Sub-sample rising/falling edge trigger & frequency measurement on a 1 kHz sine wave
+        let sampleCount = 400
+        let dt = 0.00001 // 10 us -> 4 ms total (4 full 1 kHz cycles)
+        let probeA = ProbeSpec(id: "v:OUT", label: "OUT", unit: "V", positive: "R1.1", reference: nil)
+        let probeB = ProbeSpec(id: "v:REF", label: "REF", unit: "V", positive: "R2.1", reference: nil)
+        var ptsA: [ScopePoint] = []
+        var ptsB: [ScopePoint] = []
+        for i in 0..<sampleCount {
+            let t = Double(i) * dt
+            ptsA.append(ScopePoint(timeS: t, value: 5.0 * sin(2.0 * .pi * 1000.0 * t)))
+            ptsB.append(ScopePoint(timeS: t, value: 2.0 * sin(2.0 * .pi * 1000.0 * t)))
+        }
+        let traceA = ScopeTrace(probe: probeA, points: ptsA)
+        let traceB = ScopeTrace(probe: probeB, points: ptsB)
+
+        // Rising trigger at +2.5 V
+        let trigCfg = ScopeTriggerConfig(enabled: true, sourceProbeID: "v:OUT", slope: .rising, level: 2.5, hasUserSetLevel: true, preTriggerFraction: 0.25)
+        let mathCfg = ScopeMathConfig(enabled: true, probeAID: "v:OUT", probeBID: "v:REF")
+        let frame = ScopeTriggerEngine.process(traces: [traceA, traceB], trigger: trigCfg, math: mathCfg)
+
+        XCTAssertTrue(frame.isRelativeTime)
+        if case .triggered(_, let hz) = frame.status {
+            XCTAssertNotNil(hz)
+            XCTAssertEqual(hz ?? 0, 1000.0, accuracy: 5.0, "Trigger frequency counter must lock onto 1 kHz sine wave")
+        } else {
+            XCTFail("Expected .triggered status on 1 kHz sine wave, got \(frame.status)")
+        }
+
+        // Verify crossing near t = 0 sits cleanly near level +2.5 V
+        let nearZero = frame.traces[0].points.min(by: { abs($0.timeS) < abs($1.timeS) })
+        XCTAssertEqual(nearZero?.value ?? 0, 2.5, accuracy: 0.35)
+
+        // Verify falling slope triggers cleanly too
+        var fallCfg = trigCfg; fallCfg.slope = .falling
+        let fallFrame = ScopeTriggerEngine.process(traces: [traceA, traceB], trigger: fallCfg, math: ScopeMathConfig())
+        if case .triggered(_, let hz) = fallFrame.status {
+            XCTAssertEqual(hz ?? 0, 1000.0, accuracy: 5.0)
+        } else {
+            XCTFail("Expected falling-edge trigger lock")
+        }
+
+        // Verify out-of-range trigger level falls back cleanly to .autoFreeRun without dropping traces
+        var highCfg = trigCfg; highCfg.level = 12.0
+        let freeFrame = ScopeTriggerEngine.process(traces: [traceA, traceB], trigger: highCfg, math: ScopeMathConfig())
+        XCTAssertEqual(freeFrame.status, .autoFreeRun)
+        XCTAssertFalse(freeFrame.isRelativeTime)
+
+        // 2. Verify Differential Math (A − B = 3 sin(ωt) -> Vpp = 6.0 V, RMS ≈ 2.12 V)
+        let mathTrace = try XCTUnwrap(frame.mathTrace)
+        XCTAssertFalse(mathTrace.points.isEmpty)
+        let stats = try XCTUnwrap(frame.mathStats)
+        XCTAssertEqual(stats.vpp, 6.0, accuracy: 0.15)
+        XCTAssertEqual(stats.rms, 3.0 / sqrt(2.0), accuracy: 0.15)
+
+        // 3. Verify One-Click Lab Report PDF generation against live ELab circuit
+        let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else { return }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-labreport-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        _ = await store.runCommand("example.load", params: ["id": .string("555-flasher"), "discard_changes": .bool(true)])
+        store.autoOptimizePCB()
+
+        let client = try XCTUnwrap(store.client)
+        let guards = try XCTUnwrap(store.currentGuards)
+        let schematicPNG = try await client.downloadArtifact(kind: "png", revision: guards.revision, generation: guards.generation)
+
+        let opts = LabReportOptions(
+            title: "555 Timer Oscillator Lab",
+            author: "Engineering Bench",
+            notes: "Verified stable oscillation with rising-edge trigger and clean 2-layer PCB layout.",
+            includeSchematic: true,
+            includeScopePlot: true,
+            includeSweepOrSpectrum: true,
+            includeMeasurementsTable: true,
+            includePCBSummary: true
+        )
+        let pdfData = LabReportExporter.makePDF(
+            options: opts,
+            snapshot: store.snapshot,
+            activeScope: store.activeScope,
+            trigger: trigCfg,
+            math: mathCfg,
+            pcbLayout: store.pcbLayout,
+            schematicPNGData: schematicPNG
+        )
+        XCTAssertTrue(pdfData.prefix(4) == Data("%PDF".utf8), "Lab Report export must be a valid PDF")
+        XCTAssertGreaterThan(pdfData.count, 5000, "Lab Report PDF with schematic, plots, table & PCB summary should have rich content")
+    }
 }

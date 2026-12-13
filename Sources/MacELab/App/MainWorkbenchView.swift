@@ -522,6 +522,8 @@ struct MainWorkbenchView: View {
             HelpAndShortcutsSheet(store: store)
         case .smartBOM:
             SmartBOMSheet(store: store)
+        case .labReport:
+            LabReportSheet(store: store)
         }
     }
 }
