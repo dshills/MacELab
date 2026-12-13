@@ -53,6 +53,7 @@ struct InspectorView: View {
 
 private struct InspectTabContent: View {
     @ObservedObject var store: WorkbenchStore
+    @ObservedObject private var binStore = PartsBinStore.shared
     let palette: StudioPalette
 
     @State private var valueText = ""
@@ -97,6 +98,106 @@ private struct InspectTabContent: View {
         } else {
             circuitOverviewInspector
         }
+    }
+
+    @ViewBuilder
+    private func realPartAssignmentCard(_ comp: ComponentModel) -> some View {
+        let assigned = store.assignedRealPart(for: comp.id, binStore: binStore)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("REAL PHYSICAL PART")
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(0.6)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let rp = assigned {
+                    let qty = binStore.quantityInBin(partID: rp.id)
+                    Text(qty > 0 ? "In Bin: \(qty)" : "Not in Bin")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((qty > 0 ? palette.positive : palette.warning).opacity(0.18), in: Capsule())
+                        .foregroundStyle(qty > 0 ? palette.positive : palette.warning)
+                }
+            }
+
+            if let rp = assigned {
+                HStack(spacing: 6) {
+                    Text(rp.mpn)
+                        .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                        .lineLimit(1)
+                    Text(rp.packageCode.rawValue)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(palette.accent)
+                    if rp.simulation.hasSolverParameters {
+                        Text("Live Solver")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(palette.positive.opacity(0.16), in: Capsule())
+                            .foregroundStyle(palette.positive)
+                    }
+                    Spacer()
+                }
+                Text("\(rp.manufacturer)\(rp.lcscCode.map { " · LCSC \($0)" } ?? "")")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+
+                if let entry = binStore.entry(for: rp.id), !entry.locationLabel.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "shippingbox.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.positive)
+                        Text("Bin: \(entry.locationLabel)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Button {
+                        store.activeModal = .partsBin(assigningToComponentID: comp.id)
+                    } label: {
+                        Label("Swap Part…", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        store.clearRealPart(forComponentID: comp.id)
+                    } label: {
+                        Text("Generic")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            } else {
+                HStack {
+                    Text("Generic \(comp.name) · no SMD MPN assigned")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                Button {
+                    store.activeModal = .partsBin(assigningToComponentID: comp.id)
+                } label: {
+                    Label("Choose Real SMD Part…", systemImage: "shippingbox.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(assigned != nil ? palette.accent.opacity(0.35) : palette.borderSubtle, lineWidth: 1))
     }
 
     @ViewBuilder
@@ -354,12 +455,15 @@ private struct InspectTabContent: View {
             }
         }
 
-        // Advanced device model configuration shortcut
+        // Real SMD / Physical Part Assignment Card + Package Pinout & Live Safety Ratings
         if PhysicalFootprintLibrary.isPhysicalPart(kind: comp.kind) {
+            realPartAssignmentCard(comp)
+
             ComponentPinoutAndSafetyCard(
                 component: comp,
                 snapshot: store.snapshot,
                 netInfo: store.pcbAnalysis.netInfo,
+                realPart: store.assignedRealPart(for: comp.id, binStore: binStore),
                 palette: palette
             )
         }

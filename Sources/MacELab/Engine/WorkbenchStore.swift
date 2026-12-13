@@ -1940,31 +1940,32 @@ final class WorkbenchStore: ObservableObject {
                 }
             }
 
-            // 2. Bipolar Ebers-Moll + Early + Miller capacitance profile
+            // 2. Bipolar Ebers-Moll + Early + Miller capacitance profile (clamped to ELab solver bounds)
             if let b = part.simulation.bipolar, (comp.kind == "npn" || comp.kind == "pnp") {
+                let va = b.earlyVoltageV <= 0 ? 0 : min(max(b.earlyVoltageV, 1.0), 1000.0)
                 _ = await runCommand("transistor.profile.set", params: [
                     "id": .string(cid),
                     "enabled": .bool(true),
                     "parameters": .object([
                         "version": .string("elab.bipolar-profile.v1"),
-                        "forward_beta": .number(b.forwardBeta),
-                        "reverse_beta": .number(b.reverseBeta),
-                        "saturation_current_a": .number(b.saturationCurrentA),
-                        "early_voltage_v": .number(b.earlyVoltageV),
-                        "base_emitter_capacitance_f": .number(b.cbeF),
-                        "base_collector_capacitance_f": .number(b.cbcF)
+                        "forward_beta": .number(min(max(b.forwardBeta, 1.0), 1000.0)),
+                        "reverse_beta": .number(min(max(b.reverseBeta, 0.1), 100.0)),
+                        "saturation_current_a": .number(min(max(b.saturationCurrentA, 1e-18), 1e-10)),
+                        "early_voltage_v": .number(va),
+                        "base_emitter_capacitance_f": .number(min(max(b.cbeF, 0.0), 1e-6)),
+                        "base_collector_capacitance_f": .number(min(max(b.cbcF, 0.0), 1e-6))
                     ])
                 ])
             }
 
-            // 3. Op-amp dominant-pole GBW & slew rate
+            // 3. Op-amp dominant-pole GBW & slew rate (clamped to ELab solver bounds: 100 Hz..1 MHz, 100..10 MV/s)
             if let op = part.simulation.opamp, comp.kind == "opamp" {
                 _ = await runCommand("opamp.dynamics.set", params: [
                     "id": .string(cid),
                     "enabled": .bool(true),
                     "parameters": .object([
-                        "gain_bandwidth_hz": .number(op.gbwHz),
-                        "slew_v_per_s": .number(op.slewVPerS)
+                        "gain_bandwidth_hz": .number(min(max(op.gbwHz, 100.0), 1_000_000.0)),
+                        "slew_v_per_s": .number(min(max(op.slewVPerS, 100.0), 10_000_000.0))
                     ])
                 ])
             }

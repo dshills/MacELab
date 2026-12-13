@@ -32,7 +32,8 @@ enum ComponentSafetyAdvisor {
     static func evaluate(
         component comp: ComponentModel,
         snapshot: WorkbenchSnapshot?,
-        netInfo: PhysicalNetInfo
+        netInfo: PhysicalNetInfo,
+        realPart: RealPartSpec? = nil
     ) -> ComponentSafetyReport {
         // Extract live voltage, current, and power for this component
         let readings = snapshot?.measurementInspection?.readings ?? []
@@ -66,8 +67,78 @@ enum ComponentSafetyAdvisor {
 
         var metrics: [SafetyGaugeMetric] = []
         var advice = "Operating comfortably within standard hobbyist component limits."
-        let fp = PhysicalFootprintLibrary.footprint(for: comp, style: .tht)
-        let pinoutRows = fp.pads.map { ComponentPinoutRow(pin: "Pin \($0.pinNumber)", role: $0.terminalName) }
+        let fp = realPart.map { PhysicalFootprintLibrary.footprint(for: comp, realPart: $0) }
+            ?? PhysicalFootprintLibrary.footprint(for: comp, style: .tht)
+        let pinoutRows: [ComponentPinoutRow] = {
+            if let rp = realPart, !rp.pinout.isEmpty {
+                return rp.pinout.map { ComponentPinoutRow(pin: "Pin \($0.pinNumber)", role: "\($0.label) (\($0.terminalName))") }
+            }
+            return fp.pads.map { ComponentPinoutRow(pin: "Pin \($0.pinNumber)", role: $0.terminalName) }
+        }()
+
+        // If a real datasheet part is assigned, evaluate directly against its exact datasheet limits!
+        if let rp = realPart {
+            let p = watts ?? 0
+            let i = absI ?? 0
+            let v = absV ?? 0
+            if let pMax = rp.ratings.maxPowerW, pMax > 0 {
+                metrics.append(SafetyGaugeMetric(
+                    id: "power",
+                    label: "Power (\(rp.packageCode.rawValue))",
+                    actualText: EngineeringFormat.value(p, unit: "W"),
+                    limitText: EngineeringFormat.value(pMax, unit: "W"),
+                    ratio: p / pMax
+                ))
+            }
+            if let iMax = rp.ratings.maxCurrentA, iMax > 0 {
+                metrics.append(SafetyGaugeMetric(
+                    id: "current",
+                    label: "Max Current",
+                    actualText: EngineeringFormat.value(i, unit: "A"),
+                    limitText: EngineeringFormat.value(iMax, unit: "A"),
+                    ratio: i / iMax
+                ))
+            }
+            if let vMax = rp.ratings.maxVoltageV, vMax > 0 {
+                metrics.append(SafetyGaugeMetric(
+                    id: "voltage",
+                    label: "Max Voltage",
+                    actualText: EngineeringFormat.value(v, unit: "V"),
+                    limitText: EngineeringFormat.value(vMax, unit: "V"),
+                    ratio: v / vMax
+                ))
+            }
+
+            let tempRiseC: Double? = (rp.ratings.rthJA != nil && p > 1e-4) ? p * rp.ratings.rthJA! : nil
+            if metrics.contains(where: { $0.severity == "overload" }) {
+                advice = "\(rp.mpn) (\(rp.packageCode.rawValue)) exceeds its datasheet absolute max rating! Swap to a higher-rated SMD package (e.g. 1206/2512 or DPAK)."
+            } else if metrics.contains(where: { $0.severity == "caution" }) {
+                if let dt = tempRiseC {
+                    advice = "\(rp.mpn) is running warm (est. +\(Int(dt.rounded())) °C above ambient via RθJA \(Int(rp.ratings.rthJA ?? 0)) °C/W). Consider stepping up package size."
+                } else {
+                    advice = "\(rp.mpn) is near its datasheet ceiling — verify derating margin."
+                }
+            } else {
+                var note = "\(rp.mpn) (\(rp.packageCode.rawValue)) is well within datasheet ratings."
+                if let mat = rp.ratings.materialNote { note += " \(mat)." }
+                if let dt = tempRiseC, dt >= 1.0 { note += " Est. ΔT ≈ +\(Int(dt.rounded())) °C." }
+                advice = note
+            }
+
+            let worst: String = {
+                if metrics.contains(where: { $0.severity == "overload" }) { return "overload" }
+                if metrics.contains(where: { $0.severity == "caution" }) { return "caution" }
+                return "safe"
+            }()
+
+            return ComponentSafetyReport(
+                packageTitle: "\(rp.mpn) · \(rp.packageCode.rawValue)",
+                pinoutRows: pinoutRows,
+                metrics: metrics,
+                advice: advice,
+                worstSeverity: worst
+            )
+        }
 
         switch comp.kind {
         case "resistor":
@@ -167,10 +238,11 @@ struct ComponentPinoutAndSafetyCard: View {
     let component: ComponentModel
     let snapshot: WorkbenchSnapshot?
     let netInfo: PhysicalNetInfo
+    var realPart: RealPartSpec? = nil
     let palette: StudioPalette
 
     var body: some View {
-        let report = ComponentSafetyAdvisor.evaluate(component: component, snapshot: snapshot, netInfo: netInfo)
+        let report = ComponentSafetyAdvisor.evaluate(component: component, snapshot: snapshot, netInfo: netInfo, realPart: realPart)
         let statusColor: Color = {
             switch report.worstSeverity {
             case "overload": return palette.danger

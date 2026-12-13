@@ -2679,4 +2679,63 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(RealPartFitEvaluator.evaluate(part: r0805_10, for: hotR, snapshot: nil, netInfo: hotNet).severity, .overload)
         XCTAssertEqual(RealPartFitEvaluator.evaluate(part: r2512_10, for: hotR, snapshot: nil, netInfo: hotNet).severity, .excellent)
     }
+
+    @MainActor
+    func testRealPartAssignmentLiveSolverSyncAndDatasheetSafety() async throws {
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-rpsync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        // 1. Load NPN switch example and assign real SMD MMBT3904 -> pushes real bipolar Ebers-Moll & thermal params to Go engine!
+        _ = await store.runCommand("example.load", params: ["id": .string("npn"), "discard_changes": .bool(true)])
+        let qComp = try XCTUnwrap(store.snapshot?.components.first(where: { $0.kind == "npn" }))
+        let mmbt3904 = try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-bjt-mmbt3904"])
+        await store.assignRealPart(mmbt3904, toComponentID: qComp.id)
+
+        XCTAssertEqual(store.assignedRealParts[qComp.id], mmbt3904.id)
+        let updatedQ = try XCTUnwrap(store.snapshot?.components.first(where: { $0.id == qComp.id }))
+        XCTAssertEqual(updatedQ.device?["bipolar"]?["forward_beta"]?.doubleValue, 200.0, "ELab Go engine should receive MMBT3904 forward_beta = 200")
+        XCTAssertEqual(updatedQ.device?["bipolar"]?["early_voltage_v"]?.doubleValue, 74.0, "ELab Go engine should receive MMBT3904 early_voltage_v = 74")
+
+        // Verify Safety Advisor switches to MMBT3904 SOT-23 datasheet limits & B-E-C pinout
+        let safetyReport = ComponentSafetyAdvisor.evaluate(
+            component: updatedQ,
+            snapshot: store.snapshot,
+            netInfo: store.pcbAnalysis.netInfo,
+            realPart: mmbt3904
+        )
+        XCTAssertEqual(safetyReport.packageTitle, "MMBT3904 · SOT-23")
+        XCTAssertEqual(safetyReport.pinoutRows.first?.role, "B (base)")
+        XCTAssertTrue(safetyReport.metrics.contains(where: { $0.limitText == "350 mW" }))
+
+        // 2. Load AC Op-Amp example and assign real SMD LM358DR -> pushes 1 MHz GBW & 0.3 V/us slew rate, then TL072IDR (clamped to solver max 1 MHz / 10 V/us)!
+        _ = await store.runCommand("example.load", params: ["id": .string("ac-opamp"), "discard_changes": .bool(true)])
+        let opComp = try XCTUnwrap(store.snapshot?.components.first(where: { $0.kind == "opamp" }))
+        let lm358 = try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-ic-lm358dr"])
+        await store.assignRealPart(lm358, toComponentID: opComp.id)
+
+        let updatedLM = try XCTUnwrap(store.snapshot?.components.first(where: { $0.id == opComp.id }))
+        XCTAssertEqual(updatedLM.device?["opamp_dynamics"]?["gain_bandwidth_hz"]?.doubleValue, 1_000_000.0)
+        XCTAssertEqual(updatedLM.device?["opamp_dynamics"]?["slew_v_per_s"]?.doubleValue, 300_000.0)
+
+        let tl072 = try XCTUnwrap(CuratedRealPartLibrary.partByID["smd-ic-tl072idr"])
+        await store.assignRealPart(tl072, toComponentID: opComp.id)
+        let updatedTL = try XCTUnwrap(store.snapshot?.components.first(where: { $0.id == opComp.id }))
+        XCTAssertEqual(updatedTL.device?["opamp_dynamics"]?["gain_bandwidth_hz"]?.doubleValue, 1_000_000.0)
+        XCTAssertEqual(updatedTL.device?["opamp_dynamics"]?["slew_v_per_s"]?.doubleValue, 10_000_000.0)
+    }
 }
