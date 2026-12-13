@@ -2338,4 +2338,82 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(store.breadboardActiveStepIndex, min(1, store.breadboardBuildPlan.steps.count - 1))
         XCTAssertNotNil(store.breadboardFocusTargetCol)
     }
+
+    @MainActor
+    func testDualProbeBenchMultimeterAcrossSchematicBreadboardAndPCB() async throws {
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-dmm-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        _ = await store.runCommand("example.load", params: ["id": .string("led"), "discard_changes": .bool(true)])
+        store.syncPhysicalLayoutsIfNeeded()
+
+        let netInfo = store.pcbAnalysis.netInfo
+        let supplyNet = try XCTUnwrap(netInfo.supplyNetID)
+        let gndNet = try XCTUnwrap(netInfo.groundNetID)
+
+        // 1. V DC measurement between supply rail & ground reference
+        let redSupply = DMMProbeTarget(
+            source: .schematicPin(ref: "V1.positive", worldX: 0, worldY: 0),
+            label: "V1.positive",
+            netID: supplyNet,
+            terminalRef: "V1.positive",
+            breadboardStripID: nil
+        )
+        let vdc = BenchMultimeterEngine.measure(
+            mode: .voltsDC, red: redSupply, black: .ground,
+            snapshot: store.snapshot, breadboard: store.breadboardLayout, netInfo: netInfo
+        )
+        XCTAssertNotNil(vdc.deltaVoltageV)
+        XCTAssertGreaterThan(vdc.deltaVoltageV ?? 0, 1.0, "Supply to GND should read positive DC supply voltage")
+        XCTAssertFalse(vdc.isContinuous)
+
+        // 2. Breadboard continuity check on two holes in the same 5-hole strip
+        let holeA = BreadboardHole(zone: .upperStrip, col: 6, row: 0)
+        let holeB = BreadboardHole(zone: .upperStrip, col: 6, row: 4)
+        let holeOther = BreadboardHole(zone: .lowerStrip, col: 6, row: 0)
+        let pA = DMMProbeTarget(source: .breadboardHole(hole: holeA, terminalRef: nil), label: holeA.label, netID: nil, terminalRef: nil, breadboardStripID: holeA.stripID)
+        let pB = DMMProbeTarget(source: .breadboardHole(hole: holeB, terminalRef: nil), label: holeB.label, netID: nil, terminalRef: nil, breadboardStripID: holeB.stripID)
+        let pOther = DMMProbeTarget(source: .breadboardHole(hole: holeOther, terminalRef: nil), label: holeOther.label, netID: nil, terminalRef: nil, breadboardStripID: holeOther.stripID)
+
+        let contSame = BenchMultimeterEngine.measure(
+            mode: .continuity, red: pA, black: pB,
+            snapshot: store.snapshot, breadboard: store.breadboardLayout, netInfo: netInfo
+        )
+        XCTAssertTrue(contSame.isContinuous, "Same 5-hole breadboard strip must register continuity")
+        XCTAssertTrue(contSame.primaryDisplay.contains("SHORT"))
+
+        let contAcrossTrench = BenchMultimeterEngine.measure(
+            mode: .continuity, red: pA, black: pOther,
+            snapshot: store.snapshot, breadboard: store.breadboardLayout, netInfo: netInfo
+        )
+        XCTAssertFalse(contAcrossTrench.isContinuous, "Opposite sides of DIP trench must be OPEN")
+        XCTAssertTrue(contAcrossTrench.primaryDisplay.contains("OPEN"))
+
+        // 3. Probe arming alternation & clear on WorkbenchStore
+        store.clearDMMProbes()
+        XCTAssertEqual(store.dmmArmedProbe, .red)
+        store.placeDMMProbe(redSupply)
+        XCTAssertEqual(store.dmmRedProbe, redSupply)
+        XCTAssertEqual(store.dmmBlackProbe, .ground)
+        XCTAssertEqual(store.dmmArmedProbe, .black)
+        let blkGnd = DMMProbeTarget(source: .pcbPad(componentID: "D1", terminal: "D1.cathode", ptMM: PCBPointMM(x: 10, y: 10)), label: "D1.cathode", netID: gndNet, terminalRef: "D1.cathode", breadboardStripID: nil)
+        store.placeDMMProbe(blkGnd)
+        XCTAssertEqual(store.dmmBlackProbe, blkGnd)
+        XCTAssertEqual(store.dmmArmedProbe, .red)
+    }
 }

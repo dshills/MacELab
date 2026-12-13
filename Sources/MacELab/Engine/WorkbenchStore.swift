@@ -195,6 +195,11 @@ final class WorkbenchStore: ObservableObject {
     @Published var breadboardHighlightedNetID: String? = nil
     @Published var breadboardFocusTargetCol: Int? = nil
     @Published var breadboardFocusToken: Int = 0
+    @Published var dmmEnabled = false
+    @Published var dmmMode: DMMMode = .voltsDC
+    @Published var dmmArmedProbe: DMMProbeColor = .red
+    @Published var dmmRedProbe: DMMProbeTarget? = nil
+    @Published var dmmBlackProbe: DMMProbeTarget? = nil
     private var breadboardLayoutRevision: UInt64 = 0
     private var cachedBreadboardIssues: (key: String, value: [BreadboardIssue])?
     private var cachedBreadboardBuildPlan: (key: String, value: BreadboardBuildPlan)?
@@ -1938,6 +1943,25 @@ final class WorkbenchStore: ObservableObject {
     func resetBreadboardBuildProgress() {
         breadboardActiveStepIndex = 0
         breadboardCompletedStepIDs.removeAll()
+    }
+
+    func placeDMMProbe(_ target: DMMProbeTarget) {
+        if dmmArmedProbe == .red {
+            dmmRedProbe = target
+            if dmmBlackProbe == nil {
+                dmmBlackProbe = .ground
+            }
+            dmmArmedProbe = .black
+        } else {
+            dmmBlackProbe = target
+            dmmArmedProbe = .red
+        }
+    }
+
+    func clearDMMProbes() {
+        dmmRedProbe = nil
+        dmmBlackProbe = nil
+        dmmArmedProbe = .red
     }
 
     func moveBreadboardPart(componentID: String, toCol: Int, isLowerHalf: Bool) {

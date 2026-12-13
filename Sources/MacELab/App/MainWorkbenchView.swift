@@ -49,6 +49,19 @@ struct MainWorkbenchView: View {
                 .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.toasts)
             }
             .allowsHitTesting(false)
+
+            // Floating Benchtop Dual-Probe Digital Multimeter (draggable across Schematic, Breadboard & PCB)
+            if store.dmmEnabled {
+                VStack {
+                    HStack {
+                        Spacer()
+                        BenchMultimeterHUD(store: store, palette: palette)
+                            .padding(.top, 96)
+                            .padding(.trailing, store.showInspector ? (inspectorWidth + 16) : 16)
+                    }
+                    Spacer()
+                }
+            }
         }
         .preferredColorScheme(store.appearance.preferredColorScheme)
         .background(palette.windowBackground)
@@ -461,6 +474,28 @@ struct MainWorkbenchView: View {
 
             // Right: Workspace actions (auto-compact to icon pills on narrow windows)
             HStack(spacing: 6) {
+                Button {
+                    store.dmmEnabled.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "gauge.with.dots.needle.33percent")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        if !compact {
+                            Text("DMM")
+                                .font(.system(size: 12, weight: store.dmmEnabled ? .bold : .medium))
+                                .lineLimit(1)
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, compact ? 7 : 9)
+                    .padding(.vertical, 5)
+                    .background(store.dmmEnabled ? palette.warning.opacity(0.22) : palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(store.dmmEnabled ? palette.warning : palette.borderSubtle, lineWidth: 1))
+                    .foregroundStyle(store.dmmEnabled ? palette.warning : .primary)
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Dual-Probe Digital Multimeter (click pins, breadboard holes, or PCB pads to measure ΔV, AC RMS, Current & Continuity)")
+
                 headerButton("Projects", icon: "folder", iconOnly: compact) {
                     store.activeModal = .projects
                 }

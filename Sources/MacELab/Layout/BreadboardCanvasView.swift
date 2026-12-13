@@ -96,6 +96,7 @@ struct BreadboardCanvasView: View {
                         drawBuildStepTargetHoles(in: &context, geom: geom)
                         drawJumpersAndParts(in: &context, geom: geom, continuity: continuity)
                         drawWirePreview(in: &context, geom: geom)
+                        drawDMMProbes(in: &context, geom: geom)
                     }
                     .drawingGroup(opaque: false)
                     .contentShape(Rectangle())
@@ -956,6 +957,24 @@ struct BreadboardCanvasView: View {
                 }
 
                 if moved <= 5 {
+                    if store.dmmEnabled, let hole = geom.hitTestHole(at: value.location) {
+                        var termRef: String?
+                        for pl in store.breadboardLayout.placements {
+                            if let match = pl.pinHoles.first(where: { $0.value.stripID == hole.stripID }) {
+                                termRef = "\(pl.componentID).\(match.key)"
+                                break
+                            }
+                        }
+                        let net = termRef.flatMap { store.pcbAnalysis.netInfo.terminalToNet[$0] }
+                        store.placeDMMProbe(DMMProbeTarget(
+                            source: .breadboardHole(hole: hole, terminalRef: termRef),
+                            label: hole.label,
+                            netID: net,
+                            terminalRef: termRef,
+                            breadboardStripID: hole.stripID
+                        ))
+                        return
+                    }
                     if let hitPart = hitTestPart(at: value.location, geom: geom) {
                         selectedJumperID = nil
                         if let comp = store.pcbAnalysis.componentsByID[hitPart.componentID] {
@@ -1689,6 +1708,14 @@ struct BreadboardCanvasView: View {
         case (_, "out"): return "OUT"
         case (_, "gnd"): return "G"
         default: return nil
+        }
+    }
+
+    private func drawDMMProbes(in context: inout GraphicsContext, geom: BreadboardCameraGeometry) {
+        guard store.dmmEnabled else { return }
+        for (probe, isRed) in [(store.dmmRedProbe, true), (store.dmmBlackProbe, false)] {
+            guard let probe, case .breadboardHole(let hole, _) = probe.source else { continue }
+            DMMProbeCanvasRenderer.drawProbe(in: &context, at: geom.projectHole(hole, z: 0.15), isRed: isRed)
         }
     }
 

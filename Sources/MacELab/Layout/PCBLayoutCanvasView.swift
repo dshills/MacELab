@@ -173,6 +173,7 @@ struct PCBLayoutCanvasView: View {
                         drawActiveRoutePreview(in: &context, geom: geom, snapPad: snapPad, hasClash: hasClash)
                         drawDRCMarkers(in: &context, geom: geom, violations: currentViolations)
                         drawMeasureCaliper(in: &context, geom: geom)
+                        drawDMMProbes(in: &context, geom: geom)
                         drawMillimeterRulers(in: &context, geom: geom)
                     }
                     .drawingGroup(opaque: false)
@@ -1284,6 +1285,31 @@ struct PCBLayoutCanvasView: View {
                 }
 
                 guard moved <= 5 else { return }
+
+                if store.dmmEnabled {
+                    if let pad = hitTestPad(at: endMM) {
+                        let compID = hitTestFootprint(at: endMM)?.componentID ?? "PAD"
+                        let term = pad.netID.flatMap { netInfo.netToTerminals[$0]?.first(where: { $0.hasPrefix("\(compID).") }) }
+                        store.placeDMMProbe(DMMProbeTarget(
+                            source: .pcbPad(componentID: compID, terminal: term ?? "", ptMM: pad.point),
+                            label: term ?? pad.netID ?? compID,
+                            netID: pad.netID,
+                            terminalRef: term,
+                            breadboardStripID: nil
+                        ))
+                        return
+                    } else if let tr = hitTestTrace(at: endMM) {
+                        let term = netInfo.netToTerminals[tr.netID]?.first
+                        store.placeDMMProbe(DMMProbeTarget(
+                            source: .pcbPad(componentID: tr.id, terminal: tr.netID, ptMM: endMM),
+                            label: tr.netID,
+                            netID: tr.netID,
+                            terminalRef: term,
+                            breadboardStripID: nil
+                        ))
+                        return
+                    }
+                }
 
                 switch activeTool {
                 case .via:
@@ -2629,6 +2655,14 @@ struct PCBLayoutCanvasView: View {
             cross.move(to: CGPoint(x: sp.x + d, y: sp.y - d))
             cross.addLine(to: CGPoint(x: sp.x - d, y: sp.y + d))
             context.stroke(cross, with: .color(color), lineWidth: 1.5)
+        }
+    }
+
+    private func drawDMMProbes(in context: inout GraphicsContext, geom: PCBGeometry) {
+        guard store.dmmEnabled else { return }
+        for (probe, isRed) in [(store.dmmRedProbe, true), (store.dmmBlackProbe, false)] {
+            guard let probe, case .pcbPad(_, _, let ptMM) = probe.source else { continue }
+            DMMProbeCanvasRenderer.drawProbe(in: &context, at: geom.mmToScreen(ptMM), isRed: isRed)
         }
     }
 

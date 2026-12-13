@@ -107,6 +107,7 @@ struct SchematicCanvasView: View {
                         drawPlacementGhost(in: &context, size: size)
                         drawDropGhost(in: &context, size: size)
                         drawMarquee(in: &context)
+                        drawDMMProbes(in: &context, size: size)
                     }
                     .drawingGroup(opaque: false)
                     .overlay {
@@ -1559,6 +1560,29 @@ struct SchematicCanvasView: View {
 
                 // Single click selection / direct control interaction
                 if movedPx <= 4 {
+                    if store.dmmEnabled {
+                        if let pin = hitTestPin(world: endWorld) {
+                            let net = store.pcbAnalysis.netInfo.terminalToNet[pin.ref]
+                            store.placeDMMProbe(DMMProbeTarget(
+                                source: .schematicPin(ref: pin.ref, worldX: pin.x, worldY: pin.y),
+                                label: pin.ref,
+                                netID: net,
+                                terminalRef: pin.ref,
+                                breadboardStripID: nil
+                            ))
+                            return
+                        } else if let wire = hitTestWire(world: endWorld) {
+                            let net = store.pcbAnalysis.netInfo.terminalToNet[wire.from] ?? store.pcbAnalysis.netInfo.terminalToNet[wire.to]
+                            store.placeDMMProbe(DMMProbeTarget(
+                                source: .schematicPin(ref: wire.from, worldX: endWorld.x, worldY: endWorld.y),
+                                label: net ?? wire.id,
+                                netID: net,
+                                terminalRef: wire.from,
+                                breadboardStripID: nil
+                            ))
+                            return
+                        }
+                    }
                     if store.activeTool == .wire {
                         if let pin = hitTestPin(world: endWorld) {
                             store.wireStartPin = pin.ref
@@ -1828,6 +1852,23 @@ struct SchematicCanvasView: View {
 
         if !haloPath.isEmpty { context.fill(haloPath, with: .color(palette.currentCue.opacity(0.22))) }
         if !arrowPath.isEmpty { context.fill(arrowPath, with: .color(palette.currentCue)) }
+    }
+
+    private func drawDMMProbes(in context: inout GraphicsContext, size: CGSize) {
+        guard store.dmmEnabled else { return }
+        for (probe, isRed) in [(store.dmmRedProbe, true), (store.dmmBlackProbe, false)] {
+            guard let probe, case .schematicPin(let ref, let wx, let wy) = probe.source else { continue }
+            var worldPt = CGPoint(x: wx, y: wy)
+            if let parts = store.scene?.parts {
+                outer: for part in parts {
+                    for pin in part.pins where pin.ref == ref {
+                        worldPt = CGPoint(x: pin.x, y: pin.y)
+                        break outer
+                    }
+                }
+            }
+            DMMProbeCanvasRenderer.drawProbe(in: &context, at: worldToScreen(worldPt, size: size), isRed: isRed)
+        }
     }
 
     private func samplePolyline(points: [ELabPoint], segLengths: [Double], atDistance d: Double) -> (point: CGPoint, angle: Double)? {
