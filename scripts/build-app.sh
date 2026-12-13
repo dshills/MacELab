@@ -170,9 +170,11 @@ SWIFT
 rm -rf "$BUILD_DIR/AppIcon.iconset"
 
 echo "==> Assembling $APP_DIR"
-# Preserve the .app directory inode in place so macOS Dock bookmarks stay valid across rebuilds
+# Preserve the .app directory inode in place so macOS Dock bookmarks stay valid across rebuilds,
+# while unlinking executable binaries first so Apple Silicon AMFI never hits a stale vnode code-signature cache.
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 rm -rf "$APP_DIR/Contents/_CodeSignature"
+rm -f "$APP_DIR/Contents/MacOS/MacELab" "$APP_DIR/Contents/Resources/elab-engine"
 
 cp "$SWIFT_BIN" "$APP_DIR/Contents/MacOS/MacELab"
 cp "$BUILD_DIR/elab-engine" "$APP_DIR/Contents/Resources/elab-engine"
@@ -230,7 +232,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+# Sign nested helper binary explicitly first (codesign --deep skips Contents/Resources executables)
+codesign --force --sign - "$APP_DIR/Contents/Resources/elab-engine"
+codesign --force --deep --sign - "$APP_DIR"
 touch "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 
@@ -241,7 +245,8 @@ if [ "$INSTALL_APP" -eq 1 ]; then
   echo "==> Installing to $DEST_APP"
   mkdir -p "$DEST_APP"
   rsync -a --delete "$APP_DIR/" "$DEST_APP/"
-  codesign --force --deep --sign - "$DEST_APP" >/dev/null 2>&1 || true
+  codesign --force --sign - "$DEST_APP/Contents/Resources/elab-engine"
+  codesign --force --deep --sign - "$DEST_APP"
   touch "$DEST_APP"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST_APP" >/dev/null 2>&1 || true
   echo "==> Installed $DEST_APP successfully!"

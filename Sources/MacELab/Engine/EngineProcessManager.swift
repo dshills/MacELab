@@ -102,9 +102,13 @@ final class EngineProcessManager: ObservableObject {
         let deadline = Date().addingTimeInterval(12)
         while Date() < deadline {
             if !process.isRunning {
-                let reason = (try? String(contentsOf: logURL, encoding: .utf8))?.suffix(400) ?? ""
+                let reason = (try? String(contentsOf: logURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400) ?? ""
+                let exitDetail = process.terminationReason == .uncaughtSignal
+                    ? "killed by signal \(process.terminationStatus)"
+                    : "exit status \(process.terminationStatus)"
+                let suffix = reason.isEmpty ? "(\(exitDetail))" : "(\(exitDetail)): \(reason)"
                 throw NSError(domain: "MacELab.Engine", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "Simulation engine exited during startup. \(reason)"
+                    NSLocalizedDescriptionKey: "Simulation engine exited during startup \(suffix)"
                 ])
             }
             if let data = try? Data(contentsOf: startupFile),
