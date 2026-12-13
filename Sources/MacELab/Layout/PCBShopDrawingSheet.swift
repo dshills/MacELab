@@ -270,6 +270,27 @@ struct PCBShopDrawingSheet: View {
                 titleBlockPopover
             }
 
+            // Direct Native macOS Print Menu (100% Vector Landscape Printing)
+            Menu {
+                Button {
+                    printSheets([options.activeSheet])
+                } label: {
+                    Label("Print Current Sheet (\(options.activeSheet.rawValue))…", systemImage: "printer")
+                }
+                Button {
+                    printSheets(PCBDrawingSheetKind.allCases)
+                } label: {
+                    Label("Print Full 3-Sheet Set…", systemImage: "printer.fill")
+                }
+            } label: {
+                Label("Print", systemImage: "printer")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
+            .fixedSize()
+            .help("Print vector shop drawings directly in landscape (⌘P)")
+
             // Primary Export Menu (PDF Set, Single PDF, Vector SVG, CAD DXF)
             Menu {
                 Button {
@@ -428,7 +449,41 @@ struct PCBShopDrawingSheet: View {
         .frame(width: 300)
     }
 
-    // MARK: - File Export Actions
+    // MARK: - Native Vector Printing & File Export Actions
+
+    private func printSheets(_ sheets: [PCBDrawingSheetKind]) {
+        let rendered = PCBShopDrawingEngine.render(
+            options: options,
+            sheets: sheets,
+            documentTitle: store.documentTitle,
+            layout: store.pcbLayout,
+            snapshot: store.snapshot,
+            scene: store.scene,
+            physics: store.pcbAnalysis.physicsReport,
+            assignedRealParts: assignedPartsByComponentID
+        )
+        guard let pdfDoc = PDFDocument(data: rendered.pdfData) else {
+            store.notify("Unable to prepare print document.", isError: true)
+            return
+        }
+        let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo()
+        printInfo.orientation = .landscape
+        printInfo.paperSize = options.paper.sizePoints
+        printInfo.topMargin = 0
+        printInfo.bottomMargin = 0
+        printInfo.leftMargin = 0
+        printInfo.rightMargin = 0
+        printInfo.isHorizontallyCentered = true
+        printInfo.isVerticallyCentered = true
+
+        let scaleMode: PDFPrintScalingMode = options.scale == .oneToOne ? .pageScaleNone : .pageScaleDownToFit
+        if let op = pdfDoc.printOperation(for: printInfo, scalingMode: scaleMode, autoRotate: true) {
+            op.showsPrintPanel = true
+            op.showsProgressPanel = true
+            op.jobTitle = "\(store.documentTitle) Shop Drawing"
+            op.run()
+        }
+    }
 
     private func exportPDF(sheets: [PCBDrawingSheetKind], suffix: String) {
         let panel = NSSavePanel()
