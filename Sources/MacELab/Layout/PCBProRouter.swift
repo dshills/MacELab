@@ -168,19 +168,30 @@ enum PCBAStarRouter {
         let baseAirwires = PCBAutoLayoutEngine.computeRatsnest(layout: clean, snapshot: snap)
         guard !baseAirwires.isEmpty else { return clean }
 
+        // Build parallel-bus ordering map so bus ribbons (e.g. q0..q3, a..g) route coherently in pin order!
+        var busNetRank: [String: (busIdx: Int, laneIdx: Int)] = [:]
+        for (bIdx, bus) in topo.busGroups.enumerated() {
+            for (lIdx, nID) in bus.netIDs.enumerated() where busNetRank[nID] == nil {
+                busNetRank[nID] = (bIdx, lIdx)
+            }
+        }
+        let diffPairNets: Set<String> = Set(topo.diffNetPairs.flatMap { [$0.posNetID, $0.negNetID] })
+
         func priorityRank(_ netID: String) -> Int {
             if topo.switchNodeNetID == netID || topo.highZCriticalNets.contains(netID) { return 0 } // Microscopic SMPS SW node & High-Z nodes first!
+            if diffPairNets.contains(netID) { return 1 } // Matched differential pairs
+            if busNetRank[netID] != nil { return 2 }     // Coherent parallel bus ribbons
             switch cls.netClasses[netID] ?? .signal {
-            case .switchingAggressor: return 1 // Shortest switching loops next (lowest EMI)
-            case .highCurrent:        return 2
-            case .powerRail:          return 3
-            case .sensitiveAnalog:    return 4
-            case .signal:             return 5
-            case .ground:             return 6
+            case .switchingAggressor: return 2
+            case .highCurrent:        return 3
+            case .powerRail:          return 4
+            case .sensitiveAnalog:    return 5
+            case .signal:             return 6
+            case .ground:             return 7
             }
         }
 
-        // Order by physics priority, grouping each multi-pin net in strict Prim MST edge order so Steiner T-junctions are 100% tree-valid!
+        // Order by physics priority, keeping parallel bus lanes in exact pin order & multi-pin nets in Prim MST order!
         func edgeOrder(_ wire: PCBRatsnestLine) -> Int {
             Int(wire.id.split(separator: "-").last ?? "0") ?? 0
         }
@@ -192,6 +203,10 @@ enum PCBAStarRouter {
         let ordered = baseAirwires.sorted { a, b in
             let ra = priorityRank(a.netID), rb = priorityRank(b.netID)
             if ra != rb { return ra < rb }
+            if let ba = busNetRank[a.netID], let bb = busNetRank[b.netID] {
+                if ba.busIdx != bb.busIdx { return ba.busIdx < bb.busIdx }
+                if ba.laneIdx != bb.laneIdx { return ba.laneIdx < bb.laneIdx }
+            }
             if a.netID != b.netID {
                 let la = netFirstLen[a.netID] ?? 0, lb = netFirstLen[b.netID] ?? 0
                 if abs(la - lb) > 0.1 { return la < lb }
@@ -200,21 +215,29 @@ enum PCBAStarRouter {
             return edgeOrder(a) < edgeOrder(b)
         }
 
-        // Pass 1: Physics-priority Steiner T-junction routing (2-layer or 4-layer stackup!)
-        var best = runSinglePass(layout: clean, airwires: ordered, snap: snap, netInfo: netInfo, cls: cls, topo: topo, maxExpansions: 65_000, groundPenalty: 1.15, passViaCost: viaCost)
-        if best.fallbackIDs.isEmpty {
+        // Persistent PathFinder Negotiated Congestion History Table + Adaptive DRC Pad-Halo Inflation across passes!
+        let gwEst = max(16, min(460, Int(ceil(clean.widthMM / cellMM)) + 1))
+        let ghEst = max(16, min(340, Int(ceil(clean.heightMM / cellMM)) + 1))
+        let numLayersEst = clean.stackup == .sixLayer ? 5 : (clean.stackup == .fourLayer ? 3 : 2)
+        var histCost = [Float](repeating: 0, count: gwEst * ghEst * numLayersEst)
+        var padExtraMarginMM: [String: Double] = [:]
+
+        // Pass 1: Physics-priority Steiner T-junction routing (2L / 4L / 6L stackup!)
+        var best = runSinglePass(layout: clean, airwires: ordered, snap: snap, netInfo: netInfo, cls: cls, topo: topo, maxExpansions: 65_000, groundPenalty: 1.15, passViaCost: viaCost, histCost: &histCost, padExtraMarginMM: &padExtraMarginMM)
+        if best.fallbackIDs.isEmpty && best.clearanceViolationCount == 0 {
             return smoothTraces(best.layout, snapshot: snap, topo: topo)
         }
 
-        // Pass 2..4: Multi-Pass Rip-Up & Reroute — promote entire congested nets (preserving MST order!) & progressively relax layer/via cost
+        // Pass 2..6: True PathFinder Negotiated Congestion Rip-Up & Reroute + Adaptive DRC Pad-Halo Inflation!
+        // Failed or clearance-grazing corridors accumulate permanent `histCost` & inflated pad halos so competing nets yield cleanly!
         var currentOrder = ordered
-        for passIdx in 2...4 {
+        for passIdx in 2...6 {
             let failedNets = Set(currentOrder.filter { best.fallbackIDs.contains($0.id) }.map(\.netID))
             let promoted = currentOrder.filter { failedNets.contains($0.netID) }
                 + currentOrder.filter { !failedNets.contains($0.netID) }
-            let expBudget = passIdx == 2 ? 95_000 : (passIdx == 3 ? 130_000 : 185_000)
+            let expBudget = passIdx <= 2 ? 95_000 : (passIdx <= 4 ? 145_000 : 210_000)
             let gndPen: Float = passIdx == 2 ? 0.55 : (passIdx == 3 ? 0.15 : 0.0)
-            let vCost: Float = passIdx == 4 ? 4.5 : viaCost
+            let vCost: Float = passIdx >= 4 ? 4.2 : viaCost
             let cand = runSinglePass(
                 layout: clean,
                 airwires: promoted,
@@ -224,14 +247,18 @@ enum PCBAStarRouter {
                 topo: topo,
                 maxExpansions: expBudget,
                 groundPenalty: gndPen,
-                passViaCost: vCost
+                passViaCost: vCost,
+                histCost: &histCost,
+                padExtraMarginMM: &padExtraMarginMM
             )
-            if cand.fallbackIDs.count < best.fallbackIDs.count
-                || (cand.fallbackIDs.count == best.fallbackIDs.count && cand.layout.vias.count < best.layout.vias.count) {
+            let candBad = cand.fallbackIDs.count + cand.clearanceViolationCount * 3
+            let bestBad = best.fallbackIDs.count + best.clearanceViolationCount * 3
+            if candBad < bestBad
+                || (candBad == bestBad && cand.layout.vias.count < best.layout.vias.count) {
                 best = cand
             }
             currentOrder = promoted
-            if best.fallbackIDs.isEmpty { break }
+            if best.fallbackIDs.isEmpty && best.clearanceViolationCount == 0 { break }
         }
         return smoothTraces(best.layout, snapshot: snap, topo: topo)
     }
@@ -245,30 +272,41 @@ enum PCBAStarRouter {
         topo: PCBTopologyPlan,
         maxExpansions: Int,
         groundPenalty: Float,
-        passViaCost: Float
-    ) -> (layout: PCBLayout, fallbackIDs: Set<String>) {
+        passViaCost: Float,
+        histCost: inout [Float],
+        padExtraMarginMM: inout [String: Double]
+    ) -> (layout: PCBLayout, fallbackIDs: Set<String>, clearanceViolationCount: Int) {
         var next = layout
         next.traces = []
         next.vias = []
         var fallbackIDs: Set<String> = []
 
-        // 2-Layer: [0: F.Cu, 1: B.Cu]
-        // 4-Layer: [0: F.Cu, 1: B.Cu, 2: In2.Cu Power] + dedicated unbroken In1.Cu Solid GND Plane!
-        let isFourLayer = (next.stackup == .fourLayer)
-        let numLayers = isFourLayer ? 3 : 2
+        // 2-Layer: [0: F.Cu (H), 1: B.Cu (V + GND)]
+        // 4-Layer: [0: F.Cu (H), 1: B.Cu (V), 2: In2.Cu (PWR)] + unbroken In1.Cu Solid GND!
+        // 6-Layer: [0: F.Cu (H), 1: B.Cu (V), 2: In2.Cu (Sig H), 3: In3.Cu (Sig V), 4: In4.Cu (PWR)] + unbroken In1.Cu Solid GND!
+        let stackup = next.stackup
+        let isSixLayer = (stackup == .sixLayer)
+        let hasDedicatedGndPlane = stackup.hasDedicatedGroundPlane
+        let numLayers = isSixLayer ? 5 : (stackup == .fourLayer ? 3 : 2)
+        let powerLayerIdx: Int? = isSixLayer ? 4 : (stackup == .fourLayer ? 2 : nil)
         let allLayerIndices = Array(0..<numLayers)
         func pcbLayerForIndex(_ idx: Int) -> PCBLayer {
             switch idx {
             case 0: return .frontCopper
             case 1: return .backCopper
-            default: return .innerPower
+            case 2: return .innerPower
+            case 3: return .innerSignal3
+            default: return .innerPower4
             }
         }
 
-        let gw = max(16, min(420, Int(ceil(next.widthMM / cellMM)) + 1))
-        let gh = max(16, min(320, Int(ceil(next.heightMM / cellMM)) + 1))
+        let gw = max(16, min(460, Int(ceil(next.widthMM / cellMM)) + 1))
+        let gh = max(16, min(340, Int(ceil(next.heightMM / cellMM)) + 1))
         let layerSize = gw * gh
         let totalStates = layerSize * numLayers
+        if histCost.count != totalStates {
+            histCost = [Float](repeating: 0, count: totalStates)
+        }
 
         func toCell(_ pt: PCBPointMM) -> (Int, Int) {
             let gx = max(1, min(gw - 2, Int((pt.x / cellMM).rounded())))
@@ -308,6 +346,8 @@ enum PCBAStarRouter {
         var treeBBox: [Int32: (minX: Int, maxX: Int, minY: Int, maxY: Int)] = [:]
         var emiCost = [Float](repeating: 0, count: totalStates)
         var padCenterOwner: [Int: Int32] = [:]
+        // Exact per-cell accessible copper layer bitmask (ensures Back-Side SMD pads enter/exit strictly on B.Cu!)
+        var padLayerMask = [UInt8](repeating: 0xFF, count: layerSize)
 
         func expandTreeBBox(nid: Int32, gx: Int, gy: Int) {
             if let b = treeBBox[nid] {
@@ -391,27 +431,44 @@ enum PCBAStarRouter {
             }
         }
 
-        // 2. Mark all component pads with DUAL clearance halos:
+        // 2. Mark all component pads with DUAL clearance halos (+ any adaptive extra clearance from prior pass grazes!)
         //    - `owner`: exact signal-trace clearance (leaves 2.54 mm DIP pin escape alleys OPEN!)
         //    - `wideOwner`: worst-case power-trace clearance (guarantees 0 DRC errors on wide power/SW traces!)
         let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
         let signalPadClearance = next.designRules.minClearanceMM + next.defaultTraceWidthMM * 0.5 + cellMM * 0.30
         let widePadClearance = next.designRules.minClearanceMM + maxRoutedWidthMM * 0.5 + cellMM * 0.52
+        struct RouterPadInfo {
+            let key: String
+            let netID: String
+            let pt: PCBPointMM
+            let rad: Double
+            let isSMD: Bool
+            let isFront: Bool
+        }
+        var allPadInfos: [RouterPadInfo] = []
         for pl in next.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
             for pad in fp.pads {
                 let pt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
-                let netStr = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"] ?? "UNCONNECTED:\(pl.componentID).\(pad.terminalName)"
+                let padKey = "\(pl.componentID).\(pad.terminalName)"
+                let netStr = netInfo.terminalToNet[padKey] ?? "UNCONNECTED:\(padKey)"
                 let nid = netIdx(netStr)
                 let baseR = max(pad.padWidthMM, pad.padHeightMM) * 0.5
+                let extraM = padExtraMarginMM[padKey] ?? 0.0
                 let targetLayer: Int? = pad.isSMD ? (pl.side == .front ? 0 : 1) : nil
-                markDisc(cxMM: pt.x, cyMM: pt.y, radiusMM: baseR + signalPadClearance, layer: targetLayer, value: nid, into: &owner)
-                markDisc(cxMM: pt.x, cyMM: pt.y, radiusMM: baseR + widePadClearance, layer: targetLayer, value: nid, into: &wideOwner)
+                markDisc(cxMM: pt.x, cyMM: pt.y, radiusMM: baseR + signalPadClearance + extraM, layer: targetLayer, value: nid, into: &owner)
+                markDisc(cxMM: pt.x, cyMM: pt.y, radiusMM: baseR + widePadClearance + extraM, layer: targetLayer, value: nid, into: &wideOwner)
+                allPadInfos.append(RouterPadInfo(key: padKey, netID: netStr, pt: pt, rad: baseR, isSMD: pad.isSMD, isFront: pl.side == .front))
 
                 let (pgx, pgy) = toCell(pt)
+                let cell2D = pgy * gw + pgx
+                if let smdLayer = targetLayer {
+                    let bit = UInt8(1 << smdLayer)
+                    padLayerMask[cell2D] = (padLayerMask[cell2D] == 0xFF) ? bit : (padLayerMask[cell2D] | bit)
+                }
                 for ly in (targetLayer.map { [$0] } ?? allLayerIndices) {
-                    padCenterOwner[ly * layerSize + pgy * gw + pgx] = nid
+                    padCenterOwner[ly * layerSize + cell2D] = nid
                 }
             }
         }
@@ -463,8 +520,8 @@ enum PCBAStarRouter {
             let netClass = cls.netClasses[wire.netID] ?? .signal
             let isSensitive = (netClass == .sensitiveAnalog)
             let isAggressor = (netClass == .switchingAggressor)
-            // On 4-layer boards, In1.Cu is a dedicated unbroken solid GND plane so B.Cu can carry long vertical signals freely!
-            let preserveGroundPlane = !isFourLayer && next.groundPourEnabled && (netClass != .ground)
+            // On 4-layer & 6-layer boards, In1.Cu is a dedicated unbroken solid GND plane so B.Cu can carry vertical signals freely!
+            let preserveGroundPlane = !hasDedicatedGndPlane && next.groundPourEnabled && (netClass != .ground)
             let peakI = netInfo.netPeakCurrentA[wire.netID] ?? 0
             let isSwitchNode = (topo.switchNodeNetID == wire.netID)
             let isPower = wire.netID == netInfo.supplyNetID || wire.netID == netInfo.groundNetID
@@ -489,8 +546,10 @@ enum PCBAStarRouter {
             let (sx, sy) = toCell(wire.to)
             if sx == fx && sy == fy { continue }
 
-            // Ensure `wire.from` is stamped into `treeCopper` on its accessible layers
+            // Ensure `wire.from` is stamped into `treeCopper` ONLY on its physically accessible pad layers (respects Front/Back SMD!)
+            let fromMask = padLayerMask[fy * gw + fx]
             for ly in 0..<numLayers {
+                guard (fromMask & UInt8(1 << ly)) != 0 else { continue }
                 let fIdx = ly * layerSize + fy * gw + fx
                 if padCenterOwner[fIdx] == nid || padCenterOwner[fIdx] == nil {
                     treeCopper[fIdx] = nid
@@ -509,8 +568,10 @@ enum PCBAStarRouter {
             epoch += 1
             var heap = MinHeap()
 
-            // Start from `wire.to` on all layers accessible at that pad (THT pads exist on all layers)
+            // Start from `wire.to` ONLY on layers physically accessible at that pad (Front SMD -> F.Cu, Back SMD -> B.Cu, THT -> all)
+            let startMask = padLayerMask[sy * gw + sx]
             for startLayer in 0..<numLayers {
+                guard (startMask & UInt8(1 << startLayer)) != 0 else { continue }
                 let st = startLayer * layerSize + sy * gw + sx
                 if let pOwn = padCenterOwner[st], pOwn != nid { continue }
                 visitEpoch[st] = epoch
@@ -532,7 +593,7 @@ enum PCBAStarRouter {
                 let cy = rem / gw
                 let cx = rem - cy * gw
 
-                if (cx == fx && cy == fy) || treeCopper[st] == nid {
+                if (cx == fx && cy == fy && (fromMask & UInt8(1 << layer)) != 0) || treeCopper[st] == nid {
                     goalState = st
                     break
                 }
@@ -586,30 +647,31 @@ enum PCBAStarRouter {
                         }
                     }
 
-                    // Direction bias + Bend penalty + Split-rail bus corridor + 4-Layer Power Plane Bias + Ground-Plane Preservation + EMI 3W repulsion
+                    // Orthogonal Layer Direction Bias (F.Cu/In2.Cu Horizontal, B.Cu/In3.Cu Vertical) + Bend + Bus + Stackup Policy + PathFinder Congestion History
                     var dirPenalty: Float = 0
-                    if layer == 0 && isV { dirPenalty = 0.18 }
-                    if layer == 1 && isH { dirPenalty = 0.18 }
+                    if (layer == 0 || (isSixLayer && layer == 2)) && isV { dirPenalty = 0.18 }
+                    if (layer == 1 || (isSixLayer && layer == 3)) && isH { dirPenalty = 0.18 }
                     let bendPenalty: Float = ((prevDx != 0 || prevDy != 0) && (dx != prevDx || dy != prevDy)) ? 0.42 : 0
                     var busPenalty: Float = 0
                     if isPosRail && isH && ny > topBusMaxY { busPenalty = 0.28 }
                     if isNegRail && isH && ny < botBusMinY { busPenalty = 0.28 }
                     var layerPolicyPenalty: Float = 0
-                    if isFourLayer {
-                        if layer == 2 {
-                            // In2.Cu is the dedicated Power Plane: zero penalty for power/high-current rails, discourage ordinary signals!
-                            layerPolicyPenalty = isPower ? 0.0 : 2.4
+                    if let pwrLayer = powerLayerIdx {
+                        if layer == pwrLayer {
+                            // Dedicated Power Plane (In2.Cu on 4L, In4.Cu on 6L): zero penalty for power rails, strongly discourage ordinary signals!
+                            layerPolicyPenalty = isPower ? 0.0 : 2.6
                         } else if isPower && !isSwitchNode {
-                            // Nudge power distribution rails onto In2.Cu so F.Cu & B.Cu stay clean for signals!
-                            layerPolicyPenalty = 0.42
+                            // Nudge power distribution onto the dedicated power layer so signal layers stay wide open!
+                            layerPolicyPenalty = 0.45
                         }
                     } else if preserveGroundPlane && layer == 1 {
                         // On 2-layer boards, strongly prefer F.Cu so B.Cu ground reference plane stays unbroken
                         layerPolicyPenalty = groundPenalty
                     }
-                    let emiPenalty: Float = isSensitive ? emiCost[nst] : (isAggressor ? emiCost[nst] * 0.45 : 0)
+                    let emiPenalty: Float = isSensitive ? emiCost[nst] : (isAggressor ? emiCost[nst] * 0.85 : 0)
+                    let congestionPenalty: Float = histCost[nst]
 
-                    let candG = curG + stepCost + dirPenalty + bendPenalty + busPenalty + layerPolicyPenalty + emiPenalty
+                    let candG = curG + stepCost + dirPenalty + bendPenalty + busPenalty + layerPolicyPenalty + emiPenalty + congestionPenalty
                     if visitEpoch[nst] != epoch || candG < gScore[nst] {
                         visitEpoch[nst] = epoch
                         gScore[nst] = candG
@@ -695,8 +757,8 @@ enum PCBAStarRouter {
                                 let t = Double(s) / Double(steps)
                                 let px = a.x + (b.x - a.x) * t
                                 let py = a.y + (b.y - a.y) * t
-                                depositEMICost(cxMM: px, cyMM: py, radiusMM: r3W, layer: runLayer, amount: 3.4)
-                                if !isFourLayer {
+                                depositEMICost(cxMM: px, cyMM: py, radiusMM: r3W, layer: runLayer, amount: 5.2)
+                                if !hasDedicatedGndPlane {
                                     depositEMICost(cxMM: px, cyMM: py, radiusMM: widthMM * 1.8, layer: 1 - runLayer, amount: 1.8)
                                 }
                             }
@@ -743,8 +805,9 @@ enum PCBAStarRouter {
                 }
                 flushRun()
 
-                // Add newly connected leaf pad `wire.to` into `treeCopper` for subsequent Steiner T-junction taps
+                // Add newly connected leaf pad `wire.to` into `treeCopper` on its accessible layers for subsequent Steiner T-junction taps
                 for ly in 0..<numLayers {
+                    guard (startMask & UInt8(1 << ly)) != 0 else { continue }
                     let sIdx = ly * layerSize + sy * gw + sx
                     if padCenterOwner[sIdx] == nid || padCenterOwner[sIdx] == nil {
                         treeCopper[sIdx] = nid
@@ -752,15 +815,78 @@ enum PCBAStarRouter {
                 }
                 expandTreeBBox(nid: nid, gx: sx, gy: sy)
             } else {
-                // Record fallback so Pass 2..4 rip-up & reroute can promote this net to first priority
+                // PathFinder Negotiated Congestion History: stamp congestion memory along the blocked corridor so Pass 2..6 yields cleanly!
                 fallbackIDs.insert(wire.id)
                 let segs = PCB45Miter.segments(from: wire.from, to: wire.to, horizontalFirst: true)
-                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .frontCopper, widthMM: widthMM, points: segs))
+                for sIdx in 0..<(segs.count - 1) {
+                    let a = segs[sIdx], b = segs[sIdx + 1]
+                    let steps = max(1, Int(ceil(hypot(b.x - a.x, b.y - a.y) / cellMM)))
+                    for k in 0...steps {
+                        let t = Double(k) / Double(steps)
+                        let (gx, gy) = toCell(PCBPointMM(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+                        for ly in 0..<numLayers {
+                            for dy in -1...1 {
+                                let ny = gy + dy
+                                guard ny >= 0 && ny < gh else { continue }
+                                for dx in -1...1 {
+                                    let nx = gx + dx
+                                    guard nx >= 0 && nx < gw else { continue }
+                                    histCost[ly * layerSize + ny * gw + nx] += 1.6
+                                }
+                            }
+                        }
+                    }
+                }
+                let fallbackLayer: PCBLayer = (startMask & UInt8(1 << 0)) != 0 ? .frontCopper : .backCopper
+                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: fallbackLayer, widthMM: widthMM, points: segs))
                 traceSeq += 1
             }
         }
 
-        return (next, fallbackIDs)
+        // Post-pass exact DRC pad-clearance audit: if any routed trace grazes a foreign pad (e.g. off-grid endpoint or diagonal),
+        // inflate that specific pad's clearance halo & record congestion so Pass 2..6 cleanly routes around it with 0 DRC errors!
+        var clearanceViolationCount = 0
+        let minClearance = next.designRules.minClearanceMM
+        var violatingNets: Set<String> = []
+        for tr in next.traces where tr.points.count >= 2 {
+            let halfW = tr.widthMM * 0.5
+            for pad in allPadInfos where pad.netID != tr.netID {
+                let onSameLayer = !pad.isSMD || (pad.isFront ? tr.layer == .frontCopper : tr.layer == .backCopper)
+                guard onSameLayer else { continue }
+                let reqDist = halfW + pad.rad + minClearance
+                var grazed = false
+                for k in 0..<(tr.points.count - 1) {
+                    if PCBAutoLayoutEngine.distToSegment(p: pad.pt, a: tr.points[k], b: tr.points[k + 1]) < reqDist {
+                        grazed = true
+                        break
+                    }
+                }
+                if grazed {
+                    clearanceViolationCount += 1
+                    violatingNets.insert(tr.netID)
+                    padExtraMarginMM[pad.key] = min(1.2, (padExtraMarginMM[pad.key] ?? 0.0) + 0.35)
+                    let (pgx, pgy) = toCell(pad.pt)
+                    for ly in 0..<numLayers {
+                        for dy in -2...2 {
+                            let ny = pgy + dy
+                            guard ny >= 0 && ny < gh else { continue }
+                            for dx in -2...2 {
+                                let nx = pgx + dx
+                                guard nx >= 0 && nx < gw else { continue }
+                                histCost[ly * layerSize + ny * gw + nx] += 2.2
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !violatingNets.isEmpty {
+            for w in airwires where violatingNets.contains(w.netID) {
+                fallbackIDs.insert(w.id)
+            }
+        }
+
+        return (next, fallbackIDs, clearanceViolationCount)
     }
 
     /// Post-route clearance-verified 45° rubber-band smoother:

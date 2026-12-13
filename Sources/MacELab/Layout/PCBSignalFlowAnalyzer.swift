@@ -59,6 +59,23 @@ struct PCBTightBinding: Identifiable, Equatable, Sendable {
     let reason: String
 }
 
+/// Automatically detected parallel bus (e.g., 4-bit counter→decoder `q0..q3`, 7-segment `a..g`, 8-bit shift bus).
+struct PCBBusGroup: Identifiable, Equatable, Sendable {
+    let id: String
+    let sourceID: String
+    let targetID: String
+    let netIDs: [String]          // Ordered parallel nets matching driver pin order
+    let seriesPartIDs: [String]   // Ordered series resistor array (empty for direct IC-to-IC buses)
+}
+
+/// Automatically detected complementary/differential net pair (diff-amp inputs/collectors, H-bridge phases).
+struct PCBDiffNetPair: Identifiable, Equatable, Sendable {
+    var id: String { "\(posNetID)-\(negNetID)" }
+    let posNetID: String
+    let negNetID: String
+    let role: String
+}
+
 struct PCBTopologyPlan: Sendable {
     let archetype: PCBDesignArchetype
     let positiveRailNets: Set<String>
@@ -108,6 +125,10 @@ struct PCBTopologyPlan: Sendable {
     let alignedControlRowIDs: [String]
     /// Flyback / snubber diode bindings to inductive loads.
     let flybackPairs: [(diodeID: String, coilID: String)]
+    /// Parallel multi-bit buses (direct IC-to-IC and series-resistor bus arrays) for ribbon co-routing & pin ordering.
+    let busGroups: [PCBBusGroup]
+    /// Complementary differential signal net pairs for coupled routing & length-match tracking.
+    let diffNetPairs: [PCBDiffNetPair]
 
     static let empty = PCBTopologyPlan(
         archetype: .generalCircuit,
@@ -119,7 +140,8 @@ struct PCBTopologyPlan: Sendable {
         highZCriticalNets: [], outputSummingNetID: nil,
         hasIsolationBarrier: false, barrierDeviceIDs: [], primarySideIDs: [], secondarySideIDs: [],
         switchNodeNetID: nil, magneticInductorIDs: [],
-        alignedLEDBankIDs: [], alignedControlRowIDs: [], flybackPairs: []
+        alignedLEDBankIDs: [], alignedControlRowIDs: [], flybackPairs: [],
+        busGroups: [], diffNetPairs: []
     )
 }
 
@@ -1023,6 +1045,86 @@ enum PCBSignalFlowAnalyzer {
             }
         }
 
+        // 16. Automatic Parallel Bus Bundle & Series Resistor Array Detection + Differential Pair Detection
+        var busGroups: [PCBBusGroup] = []
+        var directPairNets: [String: [(pinIdx: Int, netID: String)]] = [:]
+        var seriesPairLinks: [String: [(pinIdx: Int, partID: String, netA: String, netB: String)]] = [:]
+
+        for comp in physical where comp.terminals.count >= 4 {
+            for (tIdx, tName) in comp.terminals.enumerated() {
+                guard let net = netOf(comp.id, tName), !globalPowerNets.contains(net) else { continue }
+                for peer in peerComponents(on: net, excluding: comp.id) {
+                    if peer.terminals.count >= 4 && comp.id < peer.id {
+                        let key = "\(comp.id)->\(peer.id)"
+                        if !(directPairNets[key]?.contains(where: { $0.netID == net }) ?? false) {
+                            directPairNets[key, default: []].append((tIdx, net))
+                        }
+                    } else if peer.kind == "resistor" {
+                        // Check if this resistor bridges `comp` directly to another multi-pin IC/display (e.g., U3 -> RS1..RS7 -> DS1!)
+                        if let farNet = allNetsOf(peer).first(where: { $0 != net && !globalPowerNets.contains($0) }) {
+                            for farPeer in peerComponents(on: farNet, excluding: peer.id) where farPeer.id != comp.id && farPeer.terminals.count >= 4 && comp.id < farPeer.id {
+                                let key = "\(comp.id)=>R=>\(farPeer.id)"
+                                if !(seriesPairLinks[key]?.contains(where: { $0.partID == peer.id }) ?? false) {
+                                    seriesPairLinks[key, default: []].append((tIdx, peer.id, net, farNet))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (key, items) in directPairNets.sorted(by: { $0.key < $1.key }) where items.count >= 3 {
+            let partsPair = key.components(separatedBy: "->")
+            guard partsPair.count == 2 else { continue }
+            let ordered = items.sorted { $0.pinIdx < $1.pinIdx }
+            busGroups.append(PCBBusGroup(
+                id: "BUS-\(partsPair[0])-\(partsPair[1])",
+                sourceID: partsPair[0],
+                targetID: partsPair[1],
+                netIDs: ordered.map(\.netID),
+                seriesPartIDs: []
+            ))
+        }
+        for (key, items) in seriesPairLinks.sorted(by: { $0.key < $1.key }) where items.count >= 3 {
+            let partsPair = key.components(separatedBy: "=>R=>")
+            guard partsPair.count == 2 else { continue }
+            let ordered = items.sorted { $0.pinIdx < $1.pinIdx }
+            busGroups.append(PCBBusGroup(
+                id: "SBUS-\(partsPair[0])-\(partsPair[1])",
+                sourceID: partsPair[0],
+                targetID: partsPair[1],
+                netIDs: ordered.flatMap { [$0.netA, $0.netB] },
+                seriesPartIDs: ordered.map(\.partID)
+            ))
+        }
+
+        // Differential Signal Net Pair Detection (matched differential pair bases/collectors & H-bridge complementary phases)
+        var diffNetPairs: [PCBDiffNetPair] = []
+        var seenDiffNets: Set<String> = []
+        for mp in horizontalMatchedPairs where mp.reason == "Differential Pair" {
+            if let b1 = netOf(mp.firstID, "base") ?? netOf(mp.firstID, "gate"),
+               let b2 = netOf(mp.secondID, "base") ?? netOf(mp.secondID, "gate"),
+               b1 != b2, !globalPowerNets.contains(b1), !globalPowerNets.contains(b2),
+               !seenDiffNets.contains("\(b1)-\(b2)") {
+                diffNetPairs.append(PCBDiffNetPair(posNetID: b1, negNetID: b2, role: "Differential Input (\(mp.firstID)/\(mp.secondID))"))
+                seenDiffNets.insert("\(b1)-\(b2)")
+            }
+            if let c1 = netOf(mp.firstID, "collector") ?? netOf(mp.firstID, "drain"),
+               let c2 = netOf(mp.secondID, "collector") ?? netOf(mp.secondID, "drain"),
+               c1 != c2, !globalPowerNets.contains(c1), !globalPowerNets.contains(c2),
+               !seenDiffNets.contains("\(c1)-\(c2)") {
+                diffNetPairs.append(PCBDiffNetPair(posNetID: c1, negNetID: c2, role: "Differential Gain (\(mp.firstID)/\(mp.secondID))"))
+                seenDiffNets.insert("\(c1)-\(c2)")
+            }
+        }
+        if hBridgeLegs.count >= 2 {
+            let pA = hBridgeLegs[0].phaseNet, pB = hBridgeLegs[1].phaseNet
+            if pA != pB && !seenDiffNets.contains("\(pA)-\(pB)") {
+                diffNetPairs.append(PCBDiffNetPair(posNetID: pA, negNetID: pB, role: "H-Bridge Motor Phase Pair"))
+                seenDiffNets.insert("\(pA)-\(pB)")
+            }
+        }
+
         return PCBTopologyPlan(
             archetype: archetype,
             positiveRailNets: posRails,
@@ -1050,7 +1152,9 @@ enum PCBSignalFlowAnalyzer {
             magneticInductorIDs: magneticInductorIDs,
             alignedLEDBankIDs: alignedLEDBankIDs,
             alignedControlRowIDs: alignedControlRowIDs,
-            flybackPairs: flybackPairs
+            flybackPairs: flybackPairs,
+            busGroups: busGroups,
+            diffNetPairs: diffNetPairs
         )
     }
 }

@@ -179,13 +179,19 @@ enum PCBPhysicsPlacer {
             }
         }
 
-        // 1. Pro Board Sizing (Rent's-Rule Pin-Density + Archetype Aspect + Auto 4-Layer Stackup for Complex Electronics)
+        // 1. Pro Board Sizing (Rent's-Rule Pin-Density + Archetype Aspect + Auto 2L / 4L / 6L Stackup for Complex Electronics)
         let totalPads = parts.reduce(0) { $0 + $1.fp.pads.count }
         let multiPinDIPCount = parts.filter { $0.fp.pads.count >= 8 }.count
         if existing == nil || !(existing?.isUserCustomized ?? false) {
-            // Engage 4-Layer Pro Stackup (F.Cu / In1.Cu GND / In2.Cu PWR / B.Cu) automatically for complex boards!
-            let isComplexBoard = parts.count >= 26 || totalPads >= 88 || (multiPinDIPCount >= 3 && parts.count >= 18)
-            layout.stackup = isComplexBoard ? .fourLayer : .twoLayer
+            if parts.count >= 48 || totalPads >= 150 {
+                // 6-Layer Industrial Stackup (F.Cu / In1.Cu GND / In2.Cu Sig / In3.Cu Sig / In4.Cu PWR / B.Cu)
+                layout.stackup = .sixLayer
+            } else if parts.count >= 26 || totalPads >= 88 || (multiPinDIPCount >= 3 && parts.count >= 18) {
+                // 4-Layer Pro Stackup (F.Cu / In1.Cu GND / In2.Cu PWR / B.Cu)
+                layout.stackup = .fourLayer
+            } else {
+                layout.stackup = .twoLayer
+            }
         }
 
         let channelMM: Double = {
@@ -210,16 +216,17 @@ enum PCBPhysicsPlacer {
             let extra = thermalExtra + dipBusExtra
             return acc + (p.fp.bodyWidthMM + channelMM + extra) * (p.fp.bodyHeightMM + channelMM + extra)
         }
-        // Rent's-Rule wire-congestion floor for high-pin-count (40..100+ part) complex boards
-        let rentsFloorArea = Double(totalPads) * (layout.stackup == .fourLayer ? 56.0 : 68.0)
+        // Rent's-Rule wire-congestion floor for high-pin-count (40..120+ part) complex boards
+        let padFactor: Double = layout.stackup == .sixLayer ? 48.0 : (layout.stackup == .fourLayer ? 56.0 : 68.0)
+        let rentsFloorArea = Double(totalPads) * padFactor
         let targetArea = max(strategy == .compact ? 2600.0 : 3400.0, max(totalPaddedArea * areaMultiplier, rentsFloorArea))
         let needsWideAspect = topo.isAudioPowerAmp || topo.hasIsolationBarrier || topo.archetype == .motorHBridge || parts.count >= 16
         let aspect: Double = needsWideAspect ? 1.62 : 1.42
         let idealW = ceil((sqrt(targetArea * aspect)) / 5.0) * 5.0
         let idealH = ceil((sqrt(targetArea / aspect)) / 5.0) * 5.0
         let minBoardW = topo.hasIsolationBarrier ? 85.0 : (strategy == .compact ? 55.0 : 65.0)
-        let boardW = max(minBoardW, min(240.0, idealW))
-        let boardH = max(strategy == .compact ? 42.0 : 50.0, min(175.0, idealH))
+        let boardW = max(minBoardW, min(280.0, idealW))
+        let boardH = max(strategy == .compact ? 42.0 : 50.0, min(200.0, idealH))
         layout.widthMM = boardW
         layout.heightMM = boardH
         layout.groundPourEnabled = true
@@ -400,6 +407,109 @@ enum PCBPhysicsPlacer {
             }
         }
 
+        // Map parallel bus groups & ordered series resistor banks into index form
+        let busIndexGroups: [(src: Int, dst: Int, series: [Int])] = topo.busGroups.compactMap { b in
+            guard let s = idToIdx[b.sourceID], let d = idToIdx[b.targetID] else { return nil }
+            let ser = b.seriesPartIDs.compactMap { idToIdx[$0] }
+            return (s, d, ser)
+        }
+
+        // Seed ordered series resistor arrays (e.g., RS1..RS7) cleanly between their bus driver & receiver in exact pin order!
+        for bus in busIndexGroups where bus.series.count >= 3 {
+            let midBusX = (xs[bus.src] + xs[bus.dst]) * 0.5
+            let centerY = (ys[bus.src] + ys[bus.dst]) * 0.5
+            let pitchY = 4.6
+            let startY = centerY - Double(bus.series.count - 1) * pitchY * 0.5
+            for (k, rIdx) in bus.series.enumerated() {
+                rots[rIdx] = 0 // Horizontal axial resistor bridging left->right parallel bus!
+                let c = clampPosition(midBusX, startY + Double(k) * pitchY, idx: rIdx, rot: 0)
+                xs[rIdx] = c.0; ys[rIdx] = c.1
+            }
+        }
+
+        // Stage 1.5 — Quadratic Force-Directed Analytical Global Placement (globally untangles complex 20..120+ part boards!)
+        if parts.count >= 12 {
+            let lockedForForce: Set<Int> = Set(ledBankIndices + controlRowIndices)
+            for iter in 0..<32 {
+                let stepScale = 0.22 * (1.0 - Double(iter) / 36.0)
+                var fx = [Double](repeating: 0, count: parts.count)
+                var fy = [Double](repeating: 0, count: parts.count)
+
+                // Hooke's-law attraction toward each net's centroid (skips global GND/wide bus rails)
+                for net in nets where net.partIndices.count >= 2 && net.partIndices.count <= 10 && net.netClass != .ground {
+                    var cx = 0.0, cy = 0.0
+                    for m in net.partIndices { cx += xs[m]; cy += ys[m] }
+                    let invN = 1.0 / Double(net.partIndices.count)
+                    cx *= invN; cy *= invN
+                    let kNet = min(2.2, net.weight * 0.35) * invN
+                    for m in net.partIndices {
+                        fx[m] += (cx - xs[m]) * kNet
+                        fy[m] += (cy - ys[m]) * kNet
+                    }
+                }
+
+                // Stage-X signal-flow anchor & domain repulsion (Switching vs Analog, Hot vs TempSensitive)
+                for i in 0..<parts.count {
+                    let p = parts[i]
+                    let targetX = marginX + usableW * p.targetStageX
+                    fx[i] += (targetX - xs[i]) * (topo.isAudioPowerAmp ? 0.55 : 0.32)
+                    if topo.isSplitRail && abs(p.targetRailY) > 0.25 {
+                        let targetY = midY - p.targetRailY * (usableH * 0.36)
+                        fy[i] += (targetY - ys[i]) * 0.45
+                    }
+                    if let parentIdx = p.decouplingParentIdx {
+                        fx[i] += (xs[parentIdx] - xs[i]) * 1.45
+                        fy[i] += (ys[parentIdx] - ys[i]) * 1.45
+                    }
+                }
+
+                // Tight electrical/thermal/High-Z bindings (pulls op-amp RF/CF/RIN, regulator caps, SMPS hot loops right next to anchors!)
+                for b in bindings where b.weight >= 7.0 {
+                    let kBind = min(1.8, b.weight * 0.16)
+                    fx[b.part] += (xs[b.anchor] - xs[b.part]) * kBind
+                    fy[b.part] += (ys[b.anchor] - ys[b.part]) * kBind
+                }
+
+                // Short-range overlap & mixed-signal EMI repulsion
+                for i in 0..<parts.count {
+                    let pi = parts[i]
+                    let (hwi, hhi) = halfSize(i, rot: rots[i])
+                    for j in (i + 1)..<parts.count {
+                        let pj = parts[j]
+                        let dx = xs[j] - xs[i], dy = ys[j] - ys[i]
+                        let dist = max(0.5, hypot(dx, dy))
+                        let (hwj, hhj) = halfSize(j, rot: rots[j])
+                        let minSep = max(hwi + hwj, hhi + hhj) + 3.2
+                        var rep = 0.0
+                        if dist < minSep {
+                            rep += (minSep - dist) * 0.85
+                        }
+                        if (pi.domain == .switchingEMI && pj.domain == .sensitiveAnalog)
+                            || (pj.domain == .switchingEMI && pi.domain == .sensitiveAnalog) {
+                            if dist < 24.0 { rep += (24.0 - dist) * 0.65 }
+                        }
+                        if !((pi.isThermalTracker && pj.isHot) || (pj.isThermalTracker && pi.isHot)) {
+                            if ((pi.isHot && pj.isTempSensitive) || (pj.isHot && pi.isTempSensitive)) && dist < 17.0 {
+                                rep += (17.0 - dist) * 0.50
+                            }
+                        }
+                        if rep > 0 {
+                            let ux = dx / dist, uy = dy / dist
+                            fx[i] -= ux * rep; fy[i] -= uy * rep
+                            fx[j] += ux * rep; fy[j] += uy * rep
+                        }
+                    }
+                }
+
+                for i in 0..<parts.count where !lockedForForce.contains(i) {
+                    let moveX = max(-8.0, min(8.0, fx[i] * stepScale))
+                    let moveY = max(-8.0, min(8.0, fy[i] * stepScale))
+                    let c = clampPosition(xs[i] + moveX, ys[i] + moveY, idx: i, rot: rots[i])
+                    xs[i] = c.0; ys[i] = c.1
+                }
+            }
+        }
+
         // Initial legalization to start annealing cleanly overlap-free
         let clearanceGap: Double = strategy == .compact ? 2.2 : 2.9
         legalizePositions(
@@ -442,10 +552,11 @@ enum PCBPhysicsPlacer {
                     let wrongSide = (p.targetRailY > 0 && ys[i] > midY) || (p.targetRailY < 0 && ys[i] < midY)
                     cost += abs(ys[i] - desiredY) * (wrongSide ? 2.8 : 0.75)
                 }
-                // Decoupling capacitor proximity
+                // Decoupling capacitor proximity (strong knee before 14 mm audit limit!)
                 if let parentIdx = p.decouplingParentIdx {
                     let d = hypot(xs[i] - xs[parentIdx], ys[i] - ys[parentIdx])
-                    if d > 7.5 { cost += (d - 7.5) * 14.0 * emiWeight }
+                    if d > 7.5 { cost += (d - 7.5) * 22.0 * emiWeight }
+                    if d > 12.5 { cost += (d - 12.5) * 45.0 * emiWeight }
                 }
             }
 
@@ -468,11 +579,12 @@ enum PCBPhysicsPlacer {
                 if ys[pair.lower] <= midY + 3.0 { cost += 60.0 }
             }
 
-            // 3e. Tight Analog/Thermal/SMPS/Flyback Bindings
+            // 3e. Tight Analog/Thermal/SMPS/Flyback Bindings (stronger knee for dense complex boards!)
             for b in bindings {
                 let d = hypot(xs[b.part] - xs[b.anchor], ys[b.part] - ys[b.anchor])
                 if d > b.maxDist {
-                    cost += (d - b.maxDist) * b.weight
+                    let scale = parts.count >= 45 ? 1.85 : 1.0
+                    cost += (d - b.maxDist) * b.weight * scale
                 }
             }
 
@@ -530,6 +642,24 @@ enum PCBPhysicsPlacer {
                 }
             }
 
+            // (d) Parallel Bus Alignment & Pin-Ordered Series Resistor Arrays (e.g., U3 -> RS1..RS7 -> DS1!)
+            for bus in busIndexGroups {
+                cost += abs(ys[bus.src] - ys[bus.dst]) * 4.5
+                if bus.series.count >= 3 {
+                    let midBusX = (xs[bus.src] + xs[bus.dst]) * 0.5
+                    for k in 0..<bus.series.count {
+                        let rIdx = bus.series[k]
+                        cost += abs(xs[rIdx] - midBusX) * 5.0
+                        if k + 1 < bus.series.count {
+                            let nextR = bus.series[k + 1]
+                            if ys[nextR] < ys[rIdx] + 3.2 {
+                                cost += (ys[rIdx] + 3.2 - ys[nextR]) * 7.0
+                            }
+                        }
+                    }
+                }
+            }
+
             // 3f. Pairwise Overlaps, Mounting Holes, Thermal Spreading & EMI Isolation
             for i in 0..<parts.count {
                 let pi = parts[i]
@@ -582,18 +712,21 @@ enum PCBPhysicsPlacer {
                             cost += (hotSpread - dist) * 7.5 * thermalWeight
                         }
                         if (pi.isHot && pj.isTempSensitive) || (pj.isHot && pi.isTempSensitive) {
-                            if dist < 16.0 {
-                                cost += (16.0 - dist) * 6.0 * thermalWeight
+                            if dist < 16.5 {
+                                cost += (16.5 - dist) * 11.5 * thermalWeight
                             }
                         }
                     }
 
-                    // EMI Spatial Partitioning (Switching vs Sensitive Analog)
-                    let emiSep = strategy == .ultraLowEMI ? 24.0 : 18.0
+                    // EMI Spatial Partitioning (Switching vs Sensitive Analog — hard knee below 13.5 mm!)
+                    let emiSep = strategy == .ultraLowEMI ? 24.0 : 19.0
                     if (pi.domain == .switchingEMI && pj.domain == .sensitiveAnalog)
                         || (pj.domain == .switchingEMI && pi.domain == .sensitiveAnalog) {
                         if dist < emiSep {
-                            cost += (emiSep - dist) * 6.5 * emiWeight
+                            cost += (emiSep - dist) * 8.5 * emiWeight
+                        }
+                        if dist < 13.5 {
+                            cost += (13.5 - dist) * 28.0 * emiWeight
                         }
                     }
 
@@ -647,7 +780,7 @@ enum PCBPhysicsPlacer {
         var bestXS = xs, bestYS = ys, bestRots = rots
         var bestCost = currentCost
 
-        let iterations = min(3600, max(500, parts.count * 80))
+        let iterations = min(6800, max(500, parts.count * 85))
         var temp = 38.0
         let cooling = pow(0.25 / temp, 1.0 / Double(iterations))
 
@@ -811,8 +944,115 @@ enum PCBPhysicsPlacer {
             mountCorners: mountCorners
         )
 
+        // 7. Stage 5 — Automatic Double-Sided Back-Side SMD Decoupling (for complex ≥ 28-part or compact boards!)
+        //    Moves congested bypass caps (> 10.5 mm from parent IC on Front) to Back-side 0805 SMD right beneath their IC!
+        if parts.count >= 28 || strategy == .compact {
+            placeBackSideSMDDecoupling(
+                placements: &placements,
+                parts: parts,
+                topo: topo,
+                boardW: boardW,
+                boardH: boardH,
+                marginX: marginX,
+                marginY: marginY,
+                mountCorners: mountCorners
+            )
+        }
+
         layout.placements = placements
         return layout
+    }
+
+    private static func placeBackSideSMDDecoupling(
+        placements: inout [PCBPlacement],
+        parts: [PartSpec],
+        topo: PCBTopologyPlan,
+        boardW: Double,
+        boardH: Double,
+        marginX: Double,
+        marginY: Double,
+        mountCorners: [PCBPointMM]
+    ) {
+        // Collect all THT drill holes from front-side parts so back-side SMD pads never collide with THT leads
+        var thtDrills: [(pt: PCBPointMM, rad: Double)] = []
+        for i in 0..<placements.count {
+            let fp = PhysicalFootprintLibrary.footprint(for: parts[i].comp, style: placements[i].footprintStyle)
+            for pad in fp.pads where !pad.isSMD {
+                thtDrills.append((
+                    PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: placements[i]),
+                    max(pad.padWidthMM, pad.padHeightMM) * 0.5
+                ))
+            }
+        }
+
+        var backRects: [CGRect] = []
+        let midX = boardW * 0.5
+
+        for i in 0..<placements.count {
+            let p = parts[i]
+            guard p.comp.kind == "capacitor",
+                  p.domain == .decoupling,
+                  (p.comp.value ?? 0) <= 10.5e-6,
+                  let parentIdx = p.decouplingParentIdx else { continue }
+
+            let parentPl = placements[parentIdx]
+            let curDist = hypot(placements[i].xMM - parentPl.xMM, placements[i].yMM - parentPl.yMM)
+            // Flip MLCC bypass caps (≤ 1 µF) > 10.5 mm away OR bulk ceramic decoupling (≤ 10 µF) > 12.0 mm away onto Back-side 0805 SMD!
+            let triggerDist = (p.comp.value ?? 0) <= 1.05e-6 ? 10.5 : 12.0
+            guard curDist > triggerDist else { continue }
+
+            let smdFP = PhysicalFootprintLibrary.footprint(for: p.comp, style: .smd)
+            let candidateOffsets: [(Double, Double, Int)] = [
+                (0, 0, 0), (0, 0, 90),
+                (1.27, 0, 0), (-1.27, 0, 0), (0, -2.54, 0), (0, 2.54, 0),
+                (-2.54, 0, 90), (2.54, 0, 90),
+                (-2.54, -2.54, 0), (2.54, -2.54, 0), (-2.54, 2.54, 0), (2.54, 2.54, 0),
+                (0, -3.81, 0), (0, 3.81, 0), (-3.81, 0, 90), (3.81, 0, 90),
+                (-3.81, -2.54, 0), (3.81, -2.54, 0), (-3.81, 2.54, 0), (3.81, 2.54, 0),
+                (0, -5.08, 0), (0, 5.08, 0), (-5.08, 0, 90), (5.08, 0, 90),
+                (-5.08, -2.54, 0), (5.08, -2.54, 0), (-5.08, 2.54, 0), (5.08, 2.54, 0),
+                (-6.35, 0, 90), (6.35, 0, 90), (0, -6.35, 0), (0, 6.35, 0),
+                (-6.35, -3.81, 0), (6.35, -3.81, 0), (-6.35, 3.81, 0), (6.35, 3.81, 0),
+                (-7.62, 0, 90), (7.62, 0, 90), (0, -7.62, 0), (0, 7.62, 0),
+                (-8.89, 0, 90), (8.89, 0, 90), (0, -8.89, 0), (0, 8.89, 0)
+            ]
+
+            for (ox, oy, rot) in candidateOffsets {
+                let cx = PCBAutoLayoutEngine.snapToGrid(parentPl.xMM + ox, grid: 1.27)
+                let cy = PCBAutoLayoutEngine.snapToGrid(parentPl.yMM + oy, grid: 1.27)
+                let isRot = (rot % 180) == 90
+                let hw = (isRot ? smdFP.bodyHeightMM : smdFP.bodyWidthMM) * 0.5
+                let hh = (isRot ? smdFP.bodyWidthMM : smdFP.bodyHeightMM) * 0.5
+
+                if cx - hw < marginX || cx + hw > boardW - marginX || cy - hh < marginY || cy + hh > boardH - marginY {
+                    continue
+                }
+                if topo.hasIsolationBarrier && abs(cx - midX) < 4.8 + hw { continue }
+                if mountCorners.contains(where: { abs(cx - $0.x) < hw + 3.0 && abs(cy - $0.y) < hh + 3.0 }) { continue }
+
+                let candRect = CGRect(x: cx - hw, y: cy - hh, width: hw * 2, height: hh * 2)
+                if backRects.contains(where: { $0.insetBy(dx: -1.2, dy: -1.2).intersects(candRect) }) { continue }
+
+                let candPl = PCBPlacement(componentID: p.id, xMM: cx, yMM: cy, rotationDeg: rot, footprintStyle: .smd, side: .back)
+                // Verify both SMD pads clear every THT pad on the back side!
+                var padClash = false
+                for smdPad in smdFP.pads {
+                    let sPt = PhysicalNetlistHelper.padWorldPosition(pad: smdPad, placement: candPl)
+                    let sR = max(smdPad.padWidthMM, smdPad.padHeightMM) * 0.5
+                    for drill in thtDrills {
+                        if hypot(sPt.x - drill.pt.x, sPt.y - drill.pt.y) < sR + drill.rad + 0.45 {
+                            padClash = true; break
+                        }
+                    }
+                    if padClash { break }
+                }
+                if !padClash {
+                    placements[i] = candPl
+                    backRects.append(candRect)
+                    break
+                }
+            }
+        }
     }
 
     private static func applyArchitecturalSymmetryPolish(

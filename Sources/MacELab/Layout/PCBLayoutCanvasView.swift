@@ -152,7 +152,11 @@ struct PCBLayoutCanvasView: View {
                         if visibility.backCopper {
                             drawCopperLayer(.backCopper, in: &context, geom: geom, netInfo: currentNetInfo)
                         }
-                        if store.pcbLayout.stackup == .fourLayer && visibility.innerPower {
+                        if store.pcbLayout.stackup.hasDedicatedGroundPlane && visibility.innerPower {
+                            if store.pcbLayout.stackup == .sixLayer {
+                                drawCopperLayer(.innerPower4, in: &context, geom: geom, netInfo: currentNetInfo)
+                                drawCopperLayer(.innerSignal3, in: &context, geom: geom, netInfo: currentNetInfo)
+                            }
                             drawCopperLayer(.innerPower, in: &context, geom: geom, netInfo: currentNetInfo)
                         }
                         if visibility.frontCopper {
@@ -390,11 +394,15 @@ struct PCBLayoutCanvasView: View {
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
-                // Active Copper Layer toggle (F.Cu red / In2.Cu amber on 4L / B.Cu blue)
+                // Active Copper Layer toggle (F.Cu red / Inner layers on 4L & 6L / B.Cu blue)
                 HStack(spacing: 2) {
                     layerChip(.frontCopper, dot: Color(red: 0.92, green: 0.30, blue: 0.28))
-                    if store.pcbLayout.stackup == .fourLayer {
+                    if store.pcbLayout.stackup.hasDedicatedGroundPlane {
                         layerChip(.innerPower, dot: Color(red: 0.96, green: 0.68, blue: 0.20))
+                    }
+                    if store.pcbLayout.stackup == .sixLayer {
+                        layerChip(.innerSignal3, dot: Color(red: 0.72, green: 0.44, blue: 0.98))
+                        layerChip(.innerPower4, dot: Color(red: 0.98, green: 0.50, blue: 0.22))
                     }
                     layerChip(.backCopper, dot: Color(red: 0.28, green: 0.62, blue: 0.98))
                 }
@@ -660,11 +668,11 @@ struct PCBLayoutCanvasView: View {
             layerToggleRow("B.Cu — Back Copper", swatch: Color(red: 0.26, green: 0.64, blue: 0.98), isOn: $visibility.backCopper)
             layerToggleRow("F.SilkS — Front Silkscreen", swatch: Color.white.opacity(0.92), isOn: $visibility.frontSilk)
             layerToggleRow("B.SilkS — Back Silkscreen", swatch: Color(red: 0.42, green: 0.90, blue: 0.88), isOn: $visibility.backSilk)
-            if store.pcbLayout.stackup == .fourLayer {
-                layerToggleRow("In2.Cu — Inner Power Layer", swatch: Color(red: 0.96, green: 0.68, blue: 0.20), isOn: $visibility.innerPower)
+            if store.pcbLayout.stackup.hasDedicatedGroundPlane {
+                layerToggleRow(store.pcbLayout.stackup == .sixLayer ? "In2–In4.Cu — Inner Signal/PWR" : "In2.Cu — Inner Power Layer", swatch: Color(red: 0.96, green: 0.68, blue: 0.20), isOn: $visibility.innerPower)
             }
             layerToggleRow("Courtyards & Outlines", swatch: Color.gray.opacity(0.75), isOn: $visibility.courtyards)
-            layerToggleRow(store.pcbLayout.stackup == .fourLayer ? "In1.Cu Solid GND Plane" : "GND Copper Pour + Thermals", swatch: Color(red: 0.22, green: 0.56, blue: 0.92), isOn: $visibility.groundPour)
+            layerToggleRow(store.pcbLayout.stackup.hasDedicatedGroundPlane ? "In1.Cu Solid GND Plane" : "GND Copper Pour + Thermals", swatch: Color(red: 0.22, green: 0.56, blue: 0.92), isOn: $visibility.groundPour)
             layerToggleRow("Ratsnest Airwires", swatch: Color(red: 0.98, green: 0.86, blue: 0.34), isOn: $visibility.ratsnest)
             layerToggleRow("Pad Pin Labels (Zoomed)", swatch: Color(red: 0.88, green: 0.72, blue: 0.30), isOn: $visibility.padLabels)
 
@@ -706,14 +714,17 @@ struct PCBLayoutCanvasView: View {
                     get: { store.pcbLayout.stackup },
                     set: { nextStack in
                         store.mutatePCBLayout { $0.stackup = nextStack }
-                        if nextStack == .twoLayer && activeLayer == .innerPower {
+                        if nextStack == .twoLayer && !activeLayer.isOuter {
+                            activeLayer = .frontCopper
+                        } else if nextStack == .fourLayer && (activeLayer == .innerSignal3 || activeLayer == .innerPower4) {
                             activeLayer = .frontCopper
                         }
                         store.autoRoutePCB()
                     }
                 )) {
-                    Text("2-Layer (F/B)").tag(PCBStackup.twoLayer)
-                    Text("4-Layer (F/GND/PWR/B)").tag(PCBStackup.fourLayer)
+                    Text("2-Layer").tag(PCBStackup.twoLayer)
+                    Text("4-Layer").tag(PCBStackup.fourLayer)
+                    Text("6-Layer").tag(PCBStackup.sixLayer)
                 }
                 .pickerStyle(.segmented)
                 .controlSize(.small)
@@ -1598,10 +1609,12 @@ struct PCBLayoutCanvasView: View {
                     : Color(red: min(1, c.r + 0.08), green: min(1, c.g + 0.10), blue: min(1, c.b + 0.08)).opacity(0.55)
             }
             switch layer {
-            case .frontCopper: return Color(red: 0.94, green: 0.32, blue: 0.28)
-            case .innerPower:  return Color(red: 0.96, green: 0.68, blue: 0.20)
-            case .innerGround: return Color(red: 0.24, green: 0.84, blue: 0.62)
-            case .backCopper:  return Color(red: 0.26, green: 0.64, blue: 0.98)
+            case .frontCopper:  return Color(red: 0.94, green: 0.32, blue: 0.28)
+            case .innerPower:   return Color(red: 0.96, green: 0.68, blue: 0.20)
+            case .innerSignal3: return Color(red: 0.72, green: 0.44, blue: 0.98)
+            case .innerPower4:  return Color(red: 0.98, green: 0.50, blue: 0.22)
+            case .innerGround:  return Color(red: 0.24, green: 0.84, blue: 0.62)
+            case .backCopper:   return Color(red: 0.26, green: 0.64, blue: 0.98)
             }
         }()
 
@@ -2021,15 +2034,21 @@ struct PCBLayoutCanvasView: View {
                     .padding(.vertical, 1.5)
                     .background(palette.accentSoft, in: Capsule())
                     .foregroundStyle(palette.accent)
-                Text(store.pcbLayout.stackup == .fourLayer ? "4L" : "2L")
+                Text(store.pcbLayout.stackup.badgeLabel)
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
                     .background(
-                        (store.pcbLayout.stackup == .fourLayer ? Color(red: 0.96, green: 0.68, blue: 0.20) : Color.secondary).opacity(0.18),
+                        (store.pcbLayout.stackup == .sixLayer
+                            ? Color(red: 0.72, green: 0.44, blue: 0.98)
+                            : (store.pcbLayout.stackup == .fourLayer ? Color(red: 0.96, green: 0.68, blue: 0.20) : Color.secondary)).opacity(0.18),
                         in: Capsule()
                     )
-                    .foregroundStyle(store.pcbLayout.stackup == .fourLayer ? Color(red: 0.96, green: 0.68, blue: 0.20) : .secondary)
+                    .foregroundStyle(
+                        store.pcbLayout.stackup == .sixLayer
+                            ? Color(red: 0.72, green: 0.44, blue: 0.98)
+                            : (store.pcbLayout.stackup == .fourLayer ? Color(red: 0.96, green: 0.68, blue: 0.20) : .secondary)
+                    )
                 Text("· T \(report.thermalScore) · EMI \(report.emiScore) · GND \(report.groundIntegrityScore)")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)

@@ -524,34 +524,55 @@ struct BreadboardIssue: Identifiable, Equatable, Sendable {
     let highlightComponentID: String?
 }
 
-// MARK: - 2-Layer & 4-Layer Pro PCB Models
+// MARK: - 2-Layer, 4-Layer & 6-Layer Pro PCB Models
 
 enum PCBStackup: Int, Codable, CaseIterable, Identifiable, Sendable {
     case twoLayer = 2
     case fourLayer = 4
+    case sixLayer = 6
 
     var id: Int { rawValue }
-    var shortLabel: String { self == .fourLayer ? "4-Layer" : "2-Layer" }
-    var description: String {
-        self == .fourLayer
-            ? "4-Layer FR-4 (F.Cu / In1.Cu GND / In2.Cu PWR / B.Cu)"
-            : "2-Layer FR-4 (F.Cu / B.Cu + GND Pour)"
+    var shortLabel: String {
+        switch self {
+        case .twoLayer:  return "2-Layer"
+        case .fourLayer: return "4-Layer"
+        case .sixLayer:  return "6-Layer"
+        }
     }
+    var badgeLabel: String {
+        switch self {
+        case .twoLayer:  return "2L"
+        case .fourLayer: return "4L"
+        case .sixLayer:  return "6L"
+        }
+    }
+    var description: String {
+        switch self {
+        case .twoLayer:  return "2-Layer FR-4 (F.Cu / B.Cu + GND Pour)"
+        case .fourLayer: return "4-Layer FR-4 (F.Cu / In1.Cu GND / In2.Cu PWR / B.Cu)"
+        case .sixLayer:  return "6-Layer FR-4 (F.Cu / In1.Cu GND / In2.Cu Sig / In3.Cu Sig / In4.Cu PWR / B.Cu)"
+        }
+    }
+    var hasDedicatedGroundPlane: Bool { self != .twoLayer }
 }
 
 enum PCBLayer: String, Codable, CaseIterable, Identifiable, Sendable {
     case frontCopper = "F.Cu"
     case innerGround = "In1.Cu"
     case innerPower = "In2.Cu"
+    case innerSignal3 = "In3.Cu"
+    case innerPower4 = "In4.Cu"
     case backCopper = "B.Cu"
 
     var id: String { rawValue }
     var displayName: String {
         switch self {
-        case .frontCopper: return "Front Copper (F.Cu)"
-        case .innerGround: return "Inner Ground Plane (In1.Cu)"
-        case .innerPower:  return "Inner Power Plane (In2.Cu)"
-        case .backCopper:  return "Back Copper (B.Cu)"
+        case .frontCopper:  return "Front Copper (F.Cu)"
+        case .innerGround:  return "Inner Ground Plane (In1.Cu)"
+        case .innerPower:   return "Inner Layer 2 (In2.Cu)"
+        case .innerSignal3: return "Inner Signal 3 (In3.Cu)"
+        case .innerPower4:  return "Inner Power Plane (In4.Cu)"
+        case .backCopper:   return "Back Copper (B.Cu)"
         }
     }
     var isOuter: Bool { self == .frontCopper || self == .backCopper }
@@ -730,7 +751,7 @@ struct PCBVia: Codable, Identifiable, Equatable, Sendable {
 struct PCBLayout: Codable, Equatable, Sendable {
     /// Incremented whenever the automated PCB placement/routing engine advances so stale auto-generated
     /// layouts saved by older builds upgrade automatically while preserving user-customized boards.
-    static let currentEngineVersion: Int = 4
+    static let currentEngineVersion: Int = 5
 
     var widthMM: Double = 80.0
     var heightMM: Double = 55.0

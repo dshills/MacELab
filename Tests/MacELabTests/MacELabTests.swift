@@ -1906,17 +1906,117 @@ final class MacELabTests: XCTestCase {
         let sigVias52 = pcb52.vias.filter { $0.purpose == .signal }.count
         let cu52 = pcb52.traces.reduce(0.0) { $0 + $1.lengthMM }
         print(String(
-            format: "[SCALE-52 BENCHMARK] %@ | %d parts | %.0fx%.0f mm | Score %d/100 (T:%d EMI:%d GND:%d Flow:%d DRC:%d) | %d traces (%.0f mm Cu) | %d sig vias | In2.Cu traces: %d | Findings: %@",
-            pcb52.stackup.shortLabel, pcb52.placements.count, pcb52.widthMM, pcb52.heightMM,
+            format: "[SCALE-52 BENCHMARK] %@ | %d parts (%d back SMD) | %.0fx%.0f mm | Score %d/100 (T:%d EMI:%d GND:%d Flow:%d DRC:%d) | %d traces (%.0f mm Cu) | %d sig vias | Inner traces: %d | Findings: %@",
+            pcb52.stackup.shortLabel, pcb52.placements.count, pcb52.placements.filter { $0.side == .back }.count,
+            pcb52.widthMM, pcb52.heightMM,
             rep52.overallScore, rep52.thermalScore, rep52.emiScore, rep52.groundIntegrityScore, rep52.signalFlowScore, rep52.manufacturabilityScore,
-            pcb52.traces.count, cu52, sigVias52, pcb52.traces.filter { $0.layer == .innerPower }.count,
+            pcb52.traces.count, cu52, sigVias52, pcb52.traces.filter { !$0.layer.isOuter }.count,
             rep52.findings.map(\.code).joined(separator: ",")
         ))
 
         XCTAssertGreaterThanOrEqual(pcb52.placements.count, 50, "Synthetic stress circuit must have ≥ 50 physical parts")
-        XCTAssertEqual(pcb52.stackup, .fourLayer, "50+ part complex system must automatically use 4-Layer stackup")
+        XCTAssertEqual(pcb52.stackup, .sixLayer, "52-part complex system must automatically engage 6-Layer Industrial stackup")
+        let bundle6L = ManufacturingExporter.generateGerbers(title: "Scale52_6L", layout: pcb52, snapshot: syntheticSnap)
+        let names6L = Set(bundle6L.files.map(\.name))
+        XCTAssertEqual(bundle6L.files.count, 16, "6-Layer Gerber package must contain 16 files")
+        XCTAssertTrue(names6L.contains("In3_Cu.gbr") && names6L.contains("In4_Cu.gbr"), "6-Layer Gerbers must include In3_Cu.gbr and In4_Cu.gbr")
+        let netInfo52 = PhysicalNetlistHelper.buildNetInfo(from: syntheticSnap)
+        let topo52 = PCBSignalFlowAnalyzer.analyze(snapshot: syntheticSnap, netInfo: netInfo52)
+        XCTAssertGreaterThanOrEqual(topo52.busGroups.count, 2, "Must automatically detect both 4-bit BCD bus (U6->U7) and 7-segment resistor bus (U7->RS1..7->DS1)")
         XCTAssertTrue(hardErr52.isEmpty, "52-part mixed-signal PCB must have 0 hard DRC errors, got: \(hardErr52.map(\.title))")
         XCTAssertTrue(unrouted52.isEmpty, "52-part mixed-signal PCB must have 0 unrouted airwires")
-        XCTAssertGreaterThanOrEqual(rep52.overallScore, 85, "52-part mixed-signal PCB should score ≥ 85/100, got \(rep52.overallScore)")
+        XCTAssertGreaterThanOrEqual(rep52.overallScore, 88, "52-part 6-Layer PCB should score ≥ 88/100, got \(rep52.overallScore)")
+
+        // 4. Ultimate Industrial Scale Proof: 85-Part Multi-Subsystem Mixed-Signal Controller (Dual Channels + Dual Displays + Motor H-Bridge + Analog + Cascaded Power!)
+        //    Adds a second counter/decoder/7-seg channel + 4-MOSFET motor stage + 8 more bypass/snubber passives onto the 52-part core!
+        addPart("U8", "decade-counter", ["clk", "reset", "enable", "q0", "q1", "q2", "q3", "vcc", "gnd"], x: 560, y: 500)
+        wire("U8.vcc", "U1.out"); wire("U8.gnd", "GND.reference"); wire("U6.q3", "U8.clk")
+        wire("SW1.2", "U8.enable"); wire("SW2.2", "U8.reset")
+        addPart("CB8", "capacitor", ["1", "2"], 100e-9, x: 560, y: 640)
+        wire("CB8.1", "U1.out"); wire("CB8.2", "GND.reference")
+
+        addPart("U9", "bcd-decoder", ["b0", "b1", "b2", "b3", "a", "b", "c", "d", "e", "f", "g", "vcc", "gnd"], x: 780, y: 500)
+        wire("U9.vcc", "U1.out"); wire("U9.gnd", "GND.reference")
+        for bit in 0..<4 { wire("U8.q\(bit)", "U9.b\(bit)") }
+        addPart("CB9", "capacitor", ["1", "2"], 100e-9, x: 780, y: 640)
+        wire("CB9.1", "U1.out"); wire("CB9.2", "GND.reference")
+
+        addPart("DS2", "seven-segment", ["a", "b", "c", "d", "e", "f", "g", "common"], x: 1080, y: 500)
+        wire("DS2.common", "GND.reference")
+        for (idx, seg) in ["a", "b", "c", "d", "e", "f", "g"].enumerated() {
+            addPart("RSB\(idx+1)", "resistor", ["1", "2"], 1000, x: 940, y: 500 + Double(idx) * 40 - 120)
+            wire("U9.\(seg)", "RSB\(idx+1).1"); wire("RSB\(idx+1).2", "DS2.\(seg)")
+        }
+
+        // Second Motor / Power Driver Subsystem (13 parts) + Additional Analog Channel (8 parts) -> 85 physical parts!
+        addPart("MPA", "pmos", ["source", "drain", "gate"], x: 120, y: -320)
+        addPart("MNA", "nmos", ["drain", "source", "gate"], x: 120, y: -180)
+        addPart("MPB", "pmos", ["source", "drain", "gate"], x: 340, y: -320)
+        addPart("MNB", "nmos", ["drain", "source", "gate"], x: 340, y: -180)
+        wire("VIN.positive", "MPA.source"); wire("VIN.positive", "MPB.source")
+        wire("MNA.source", "GND.reference"); wire("MNB.source", "GND.reference")
+        wire("MPA.drain", "MNA.drain"); wire("MPB.drain", "MNB.drain")
+        addPart("MTR1", "dc-motor", ["positive", "negative"], x: 230, y: -250)
+        wire("MPA.drain", "MTR1.positive"); wire("MPB.drain", "MTR1.negative")
+        addPart("RGM1", "resistor", ["1", "2"], 100, x: 40, y: -320)
+        addPart("RGM2", "resistor", ["1", "2"], 100, x: 40, y: -180)
+        addPart("RGM3", "resistor", ["1", "2"], 100, x: 420, y: -320)
+        addPart("RGM4", "resistor", ["1", "2"], 100, x: 420, y: -180)
+        wire("U5.out", "RGM1.1"); wire("RGM1.2", "MPA.gate")
+        wire("U5.out", "RGM2.1"); wire("RGM2.2", "MNA.gate")
+        wire("U6.q0", "RGM3.1"); wire("RGM3.2", "MPB.gate")
+        wire("U6.q0", "RGM4.1"); wire("RGM4.2", "MNB.gate")
+        addPart("DFB1", "schottky", ["anode", "cathode"], x: 180, y: -340)
+        addPart("DFB2", "schottky", ["anode", "cathode"], x: 280, y: -340)
+        wire("MPA.drain", "DFB1.anode"); wire("DFB1.cathode", "VIN.positive")
+        wire("MPB.drain", "DFB2.anode"); wire("DFB2.cathode", "VIN.positive")
+
+        // Second Precision Analog Filter + Comparator Channel (9 parts -> 85+ physical parts total!)
+        addPart("U10", "opamp", ["noninverting", "inverting", "out", "vplus", "vminus"], x: -200, y: 560)
+        wire("U10.vplus", "U1.out"); wire("U10.vminus", "GND.reference"); wire("U10.noninverting", "GND.reference")
+        addPart("R20", "resistor", ["1", "2"], 10_000, x: -320, y: 560)
+        addPart("RF3", "resistor", ["1", "2"], 47_000, x: -200, y: 480)
+        addPart("CF3", "capacitor", ["1", "2"], 1e-9, x: -200, y: 420)
+        addPart("CB10", "capacitor", ["1", "2"], 100e-9, x: -200, y: 660)
+        wire("U4.out", "R20.1"); wire("R20.2", "U10.inverting")
+        wire("RF3.1", "U10.inverting"); wire("RF3.2", "U10.out")
+        wire("CF3.1", "U10.inverting"); wire("CF3.2", "U10.out")
+        wire("CB10.1", "U1.out"); wire("CB10.2", "GND.reference")
+        addPart("U11", "comparator", ["noninverting", "inverting", "out", "vcc", "gnd"], x: 40, y: 560)
+        wire("U11.vcc", "U1.out"); wire("U11.gnd", "GND.reference")
+        wire("U10.out", "U11.noninverting"); wire("U2.out", "U11.inverting")
+        addPart("R21", "resistor", ["1", "2"], 1000, x: 180, y: 560)
+        addPart("DL8", "led", ["anode", "cathode"], x: 280, y: 560)
+        wire("U11.out", "R21.1"); wire("R21.2", "DL8.anode"); wire("DL8.cathode", "GND.reference")
+        addPart("CB11", "capacitor", ["1", "2"], 100e-9, x: 40, y: 660)
+        wire("CB11.1", "U1.out"); wire("CB11.2", "GND.reference")
+
+        var snap85 = syntheticSnap
+        snap85.components = comps
+        snap85.wires = wires
+        snap85.nets = nil
+
+        let pcb85 = PCBAutoLayoutEngine.autoOptimize(from: snap85, existing: nil, strategy: .balanced)
+        let drc85 = PCBDrcEngine.runDRC(layout: pcb85, snapshot: snap85)
+        let hardErr85 = drc85.filter { $0.severity == "error" }
+        let unrouted85 = PCBAutoLayoutEngine.computeRatsnest(layout: pcb85, snapshot: snap85)
+        let rep85 = PCBPhysicsAnalyzer.analyze(layout: pcb85, snapshot: snap85)
+        let sigVias85 = pcb85.vias.filter { $0.purpose == .signal }.count
+        let cu85 = pcb85.traces.reduce(0.0) { $0 + $1.lengthMM }
+        let back85 = pcb85.placements.filter { $0.side == .back }.count
+        print(String(
+            format: "[SCALE-85 INDUSTRIAL] %@ | %d parts (%d back SMD) | %.0fx%.0f mm | Score %d/100 (T:%d EMI:%d GND:%d Flow:%d DRC:%d) | %d traces (%.0f mm Cu) | %d sig vias | Inner traces: %d | Findings: %@",
+            pcb85.stackup.shortLabel, pcb85.placements.count, back85,
+            pcb85.widthMM, pcb85.heightMM,
+            rep85.overallScore, rep85.thermalScore, rep85.emiScore, rep85.groundIntegrityScore, rep85.signalFlowScore, rep85.manufacturabilityScore,
+            pcb85.traces.count, cu85, sigVias85, pcb85.traces.filter { !$0.layer.isOuter }.count,
+            rep85.findings.map(\.code).joined(separator: ",")
+        ))
+
+        XCTAssertGreaterThanOrEqual(pcb85.placements.count, 80, "Industrial scale circuit must have ≥ 80 physical parts")
+        XCTAssertEqual(pcb85.stackup, .sixLayer, "80+ part industrial system must auto-engage 6-Layer stackup")
+        XCTAssertTrue(hardErr85.isEmpty, "85-part 6-Layer PCB must have 0 hard DRC errors, got: \(hardErr85.map(\.title))")
+        XCTAssertTrue(unrouted85.isEmpty, "85-part 6-Layer PCB must have 0 unrouted airwires")
+        XCTAssertGreaterThanOrEqual(rep85.overallScore, 85, "85-part 6-Layer industrial PCB should score ≥ 85/100, got \(rep85.overallScore)")
     }
 }
