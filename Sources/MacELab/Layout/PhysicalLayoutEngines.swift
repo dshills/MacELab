@@ -141,10 +141,11 @@ enum PhysicalNetlistHelper {
     }
 
     static func padWorldPosition(pad: FootprintPad, placement: PCBPlacement) -> PCBPointMM {
+        let localX = placement.side == .back ? -pad.xMM : pad.xMM
         let rad = Double(placement.rotationDeg) * .pi / 180.0
         let c = cos(rad), s = sin(rad)
-        let rx = pad.xMM * c - pad.yMM * s
-        let ry = pad.xMM * s + pad.yMM * c
+        let rx = localX * c - pad.yMM * s
+        let ry = localX * s + pad.yMM * c
         return PCBPointMM(x: placement.xMM + rx, y: placement.yMM + ry)
     }
 }
@@ -685,65 +686,9 @@ enum PCBAutoLayoutEngine {
         return false
     }
 
-    /// 1-Click 2-Layer Starter Auto-Router: horizontal on F.Cu, vertical on B.Cu, via at elbows, current-aware trace widths!
+    /// 1-Click 2-Layer Obstacle-Aware A* Auto-Router (45°/90° grid routing, pad/trace clearance avoidance, current-aware widths).
     static func autoRoute(layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> PCBLayout {
-        var next = layout
-        next.traces = []
-        next.vias = []
-
-        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snapshot)
-        let airwires = computeRatsnest(layout: next, snapshot: snapshot)
-
-        var traceSeq = 1
-        var viaSeq = 1
-        var channelOffsets: [Int: Double] = [:]
-
-        for wire in airwires {
-            let peakI = netInfo.netPeakCurrentA[wire.netID] ?? 0
-            let isPower = wire.netID == netInfo.supplyNetID || wire.netID == netInfo.groundNetID || peakI >= 0.25
-            let widthMM = max(next.defaultTraceWidthMM, isPower ? max(0.65, ipc2221RecommendedWidthMM(currentA: peakI)) : 0.30)
-
-            let a = wire.from
-            let b = wire.to
-            let dx = abs(b.x - a.x)
-            let dy = abs(b.y - a.y)
-
-            if dx < 0.2 {
-                // Pure vertical on B.Cu
-                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .backCopper, widthMM: widthMM, points: [a, b]))
-                traceSeq += 1
-            } else if dy < 0.2 {
-                // Pure horizontal on F.Cu
-                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .frontCopper, widthMM: widthMM, points: [a, b]))
-                traceSeq += 1
-            } else {
-                // Clean L-route with slight staggered channel offset to avoid overlapping parallel tracks
-                let bucket = Int((a.y / 4.0).rounded())
-                let stagger = (channelOffsets[bucket] ?? 0)
-                channelOffsets[bucket] = stagger + 0.9
-                let cornerX = max(4.0, min(next.widthMM - 4.0, b.x))
-                let midY = max(4.0, min(next.heightMM - 4.0, a.y + (stagger.truncatingRemainder(dividingBy: 3.6))))
-                let bend = PCBPointMM(x: cornerX, y: midY)
-
-                // Front copper horizontal run (with 45-degree entry if staggered)
-                var fPts: [PCBPointMM] = [a]
-                if abs(midY - a.y) > 0.1 {
-                    let jogX = a.x + (cornerX >= a.x ? min(1.5, dx * 0.25) : -min(1.5, dx * 0.25))
-                    fPts.append(PCBPointMM(x: jogX, y: midY))
-                }
-                fPts.append(bend)
-                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .frontCopper, widthMM: widthMM, points: fPts))
-                traceSeq += 1
-
-                // Via at bend to hop cleanly to Back Copper for vertical run
-                next.vias.append(PCBVia(id: "V\(viaSeq)", netID: wire.netID, xMM: bend.x, yMM: bend.y, drillMM: 0.4, outerMM: 0.85))
-                viaSeq += 1
-
-                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .backCopper, widthMM: widthMM, points: [bend, b]))
-                traceSeq += 1
-            }
-        }
-        return next
+        PCBAStarRouter.routeAll(layout: layout, snapshot: snapshot)
     }
 
     /// IPC-2221 external layer (1 oz / 35 µm copper, 10 °C temp rise) recommended trace width in mm.
@@ -788,8 +733,16 @@ enum PCBDrcEngine {
             ))
         }
 
-        // 2. Parts outside board outline & overlapping courtyards
-        var rects: [(id: String, rect: CGRect, center: PCBPointMM)] = []
+        // 2. Parts outside board outline, mounting-hole keepout & per-side overlapping courtyards
+        let rules = layout.designRules
+        var rects: [(id: String, side: PCBBoardSide, rect: CGRect, center: PCBPointMM)] = []
+        let mountCorners: [PCBPointMM] = layout.mountingHoles ? [
+            PCBPointMM(x: 4.0, y: 4.0),
+            PCBPointMM(x: layout.widthMM - 4.0, y: 4.0),
+            PCBPointMM(x: layout.widthMM - 4.0, y: layout.heightMM - 4.0),
+            PCBPointMM(x: 4.0, y: layout.heightMM - 4.0)
+        ] : []
+
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
@@ -797,33 +750,55 @@ enum PCBDrcEngine {
             let w = isRotated90 ? fp.bodyHeightMM : fp.bodyWidthMM
             let h = isRotated90 ? fp.bodyWidthMM : fp.bodyHeightMM
             let r = CGRect(x: pl.xMM - w * 0.5, y: pl.yMM - h * 0.5, width: w, height: h)
-            let edgeMargin = 1.5
+            let edgeMargin = rules.edgeClearanceMM
             if r.minX < edgeMargin || r.minY < edgeMargin || r.maxX > layout.widthMM - edgeMargin || r.maxY > layout.heightMM - edgeMargin {
                 violations.append(PCBDrcViolation(
                     code: "board-edge",
                     severity: "error",
-                    title: "\(pl.componentID) is too close to the board edge",
-                    action: "Move \(pl.componentID) inside the board outline with at least 1.5 mm edge clearance.",
+                    title: "\(pl.componentID) violates \(String(format: "%.1f", edgeMargin)) mm board-edge clearance",
+                    action: "Move \(pl.componentID) inside the board outline with at least \(String(format: "%.1f", edgeMargin)) mm clearance.",
                     locationMM: PCBPointMM(x: pl.xMM, y: pl.yMM),
                     componentID: pl.componentID
                 ))
             }
-            for prev in rects where prev.rect.intersects(r.insetBy(dx: 0.4, dy: 0.4)) {
+            for hole in mountCorners {
+                if r.insetBy(dx: -2.4, dy: -2.4).contains(CGPoint(x: hole.x, y: hole.y)) {
+                    violations.append(PCBDrcViolation(
+                        code: "mounting-keepout",
+                        severity: "error",
+                        title: "\(pl.componentID) collides with M3 mounting hole",
+                        action: "Move \(pl.componentID) away from the corner M3 mounting screw keepout.",
+                        locationMM: hole,
+                        componentID: pl.componentID
+                    ))
+                }
+            }
+            for prev in rects where prev.side == pl.side && prev.rect.intersects(r.insetBy(dx: 0.4, dy: 0.4)) {
                 violations.append(PCBDrcViolation(
                     code: "courtyard-overlap",
                     severity: "error",
-                    title: "\(pl.componentID) overlaps \(prev.id)",
-                    action: "Move \(pl.componentID) or \(prev.id) so their physical bodies do not collide.",
+                    title: "\(pl.componentID) overlaps \(prev.id) on \(pl.side.rawValue)",
+                    action: "Move \(pl.componentID) or \(prev.id), or flip one component to the opposite board side.",
                     locationMM: PCBPointMM(x: pl.xMM, y: pl.yMM),
                     componentID: pl.componentID
                 ))
             }
-            rects.append((pl.componentID, r, PCBPointMM(x: pl.xMM, y: pl.yMM)))
+            rects.append((pl.componentID, pl.side, r, PCBPointMM(x: pl.xMM, y: pl.yMM)))
         }
 
-        // 3. Copper trace clearance check (< 0.20 mm between different nets on same layer)
-        let minClearanceMM = 0.20
+        // 3. Minimum trace width & same-layer copper clearance checks
+        let minClearanceMM = rules.minClearanceMM
         var clearanceHits = 0
+        for trace in layout.traces where trace.widthMM + 0.005 < rules.minTraceWidthMM {
+            violations.append(PCBDrcViolation(
+                code: "min-trace-width",
+                severity: "error",
+                title: "Trace \(trace.id) is narrower than \(String(format: "%.2f", rules.minTraceWidthMM)) mm rule",
+                action: "Widen trace \(trace.id) from \(String(format: "%.2f", trace.widthMM)) mm to at least \(String(format: "%.2f", rules.minTraceWidthMM)) mm.",
+                locationMM: trace.points.first,
+                componentID: nil
+            ))
+        }
         for i in 0..<layout.traces.count {
             let a = layout.traces[i]
             guard a.points.count >= 2 else { continue }
@@ -833,15 +808,51 @@ enum PCBDrcEngine {
                 let minCenterDist = (a.widthMM + b.widthMM) * 0.5 + minClearanceMM
                 if segmentGap(a.points, b.points) < minCenterDist {
                     clearanceHits += 1
-                    if clearanceHits <= 3 {
+                    if clearanceHits <= 4 {
                         violations.append(PCBDrcViolation(
                             code: "copper-clearance",
                             severity: "error",
-                            title: "Copper clearance < 0.20 mm on \(a.layer.rawValue)",
-                            action: "Traces for \(a.netID) and \(b.netID) are too close on \(a.layer.rawValue). Nudge one trace or hop to the opposite layer with a Via.",
+                            title: "Copper clearance < \(String(format: "%.2f", minClearanceMM)) mm on \(a.layer.rawValue)",
+                            action: "Traces for \(a.netID) and \(b.netID) violate clearance on \(a.layer.rawValue). Reroute or hop layers with a Via.",
                             locationMM: a.points.first,
                             componentID: nil
                         ))
+                    }
+                }
+            }
+        }
+
+        // 3b. Trace-to-other-net-pad clearance check
+        var padHits = 0
+        for pl in layout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            for pad in fp.pads {
+                let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]
+                let padPt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
+                let padRad = max(pad.padWidthMM, pad.padHeightMM) * 0.5
+                for tr in layout.traces where tr.netID != padNet && tr.points.count >= 2 {
+                    let layerClash = !pad.isSMD || (pl.side == .front ? tr.layer == .frontCopper : tr.layer == .backCopper)
+                    guard layerClash else { continue }
+                    let minDist = padRad + tr.widthMM * 0.5 + minClearanceMM
+                    var hit = false
+                    for k in 0..<(tr.points.count - 1) {
+                        if PCBAutoLayoutEngine.distToSegment(p: padPt, a: tr.points[k], b: tr.points[k + 1]) < minDist {
+                            hit = true; break
+                        }
+                    }
+                    if hit {
+                        padHits += 1
+                        if padHits <= 3 {
+                            violations.append(PCBDrcViolation(
+                                code: "pad-clearance",
+                                severity: "error",
+                                title: "Trace \(tr.id) violates clearance near \(pl.componentID).\(pad.terminalName)",
+                                action: "Reroute trace \(tr.id) around pad \(pl.componentID).\(pad.terminalName) or switch copper layer.",
+                                locationMM: padPt,
+                                componentID: pl.componentID
+                            ))
+                        }
                     }
                 }
             }
@@ -1065,7 +1076,22 @@ enum ManufacturingExporter {
         var fMask = header("Front Solder Mask F.Mask")
         var bMask = header("Back Solder Mask B.Mask")
         var fSilk = header("Front Silkscreen F.SilkS")
+        var bSilk = header("Back Silkscreen B.SilkS")
         var edge = header("Board Outline Edge.Cuts")
+        var cplLines = ["Designator,Val,Package,Mid X,Mid Y,Rotation,Layer"]
+
+        // Back-layer Ground Copper Pour region (Gerber G36*/G37*)
+        if layout.groundPourEnabled {
+            let inset = max(0.8, layout.designRules.edgeClearanceMM)
+            bCu += "G04 Back-layer GND copper pour region*\n"
+            bCu += "G36*\n"
+            bCu += "\(fmtXY(inset, inset))D02*\n"
+            bCu += "\(fmtXY(layout.widthMM - inset, inset))D01*\n"
+            bCu += "\(fmtXY(layout.widthMM - inset, layout.heightMM - inset))D01*\n"
+            bCu += "\(fmtXY(inset, layout.heightMM - inset))D01*\n"
+            bCu += "\(fmtXY(inset, inset))D01*\n"
+            bCu += "G37*\n"
+        }
         var drillTools: [(tool: Int, diaMM: Double, holes: [PCBPointMM])] = [
             (1, 0.40, []), // Vias
             (2, 0.85, []), // Standard THT leads
@@ -1098,23 +1124,32 @@ enum ManufacturingExporter {
             guard let comp = compsByID[pl.componentID] else { continue }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
 
-            // Silkscreen body rectangle
+            // Silkscreen body rectangle (on component's mounted side)
             let isRot = (abs(pl.rotationDeg) % 180) == 90
             let bw = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5
             let bh = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5
-            fSilk += "D10*\n"
-            fSilk += "\(fmtXY(pl.xMM - bw, pl.yMM - bh))D02*\n"
-            fSilk += "\(fmtXY(pl.xMM + bw, pl.yMM - bh))D01*\n"
-            fSilk += "\(fmtXY(pl.xMM + bw, pl.yMM + bh))D01*\n"
-            fSilk += "\(fmtXY(pl.xMM - bw, pl.yMM + bh))D01*\n"
-            fSilk += "\(fmtXY(pl.xMM - bw, pl.yMM - bh))D01*\n"
+            let silkRect = "D10*\n\(fmtXY(pl.xMM - bw, pl.yMM - bh))D02*\n\(fmtXY(pl.xMM + bw, pl.yMM - bh))D01*\n\(fmtXY(pl.xMM + bw, pl.yMM + bh))D01*\n\(fmtXY(pl.xMM - bw, pl.yMM + bh))D01*\n\(fmtXY(pl.xMM - bw, pl.yMM - bh))D01*\n"
+            if pl.side == .front { fSilk += silkRect } else { bSilk += silkRect }
+
+            // Pick-and-Place CPL row (JLCPCB / PCBWay standard)
+            let valStr = comp.value.flatMap { v in comp.unit.map { EngineeringFormat.value(v, unit: $0, digits: 3) } } ?? comp.model ?? comp.name
+            let sideLabel = pl.side == .front ? "top" : "bottom"
+            cplLines.append(String(format: "\"%@\",\"%@\",\"%@\",%.3fmm,%.3fmm,%d,%@", pl.componentID, valStr, fp.id, pl.xMM, layout.heightMM - pl.yMM, pl.rotationDeg, sideLabel))
 
             for pad in fp.pads {
                 let pt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                 let ap = pad.isSMD ? "D17*" : (pad.isSquare ? "D15*" : "D14*")
-                fCu += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
-                fMask += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
-                if !pad.isSMD {
+                if pad.isSMD {
+                    if pl.side == .front {
+                        fCu += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                        fMask += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                    } else {
+                        bCu += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                        bMask += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                    }
+                } else {
+                    fCu += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                    fMask += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
                     bCu += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
                     bMask += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
                     if pad.drillMM >= 0.95 {
@@ -1149,6 +1184,7 @@ enum ManufacturingExporter {
         fMask += "M02*\n"
         bMask += "M02*\n"
         fSilk += "M02*\n"
+        bSilk += "M02*\n"
         edge += "M02*\n"
 
         // Excellon 2 Drill File
@@ -1167,22 +1203,26 @@ enum ManufacturingExporter {
 
         let bomRows = SmartBOMGenerator.rows(from: snapshot, pcb: layout)
         let bomCSV = SmartBOMGenerator.csv(rows: bomRows)
+        let cplCSV = cplLines.joined(separator: "\n") + "\n"
         let readme = """
         MacELab 2-Layer PCB Manufacturing Package
         Project: \(title)
         Board Size: \(String(format: "%.1f", layout.widthMM)) mm x \(String(format: "%.1f", layout.heightMM)) mm
         Solder Mask: \(layout.solderMask.rawValue)
-        Ground Pour (B.Cu): \(layout.groundPourEnabled ? "Enabled" : "Disabled")
+        Ground Pour (B.Cu): \(layout.groundPourEnabled ? "Enabled (G36/G37)" : "Disabled")
+        Design Rules: Min Trace \(String(format: "%.2f", layout.designRules.minTraceWidthMM)) mm / Clearance \(String(format: "%.2f", layout.designRules.minClearanceMM)) mm
 
         Files Included:
-        - F_Cu.gbr       Front Copper
-        - B_Cu.gbr       Back Copper
-        - F_Mask.gbr     Front Solder Mask
-        - B_Mask.gbr     Back Solder Mask
-        - F_SilkS.gbr    Front Silkscreen
-        - Edge_Cuts.gbr  Board Outline
-        - drill.drl      Excellon Drill Holes
-        - BOM.csv        Bill of Materials
+        - F_Cu.gbr          Front Copper
+        - B_Cu.gbr          Back Copper (+ GND Pour Region)
+        - F_Mask.gbr        Front Solder Mask
+        - B_Mask.gbr        Back Solder Mask
+        - F_SilkS.gbr       Front Silkscreen
+        - B_SilkS.gbr       Back Silkscreen
+        - Edge_Cuts.gbr     Board Outline
+        - drill.drl         Excellon 2 Drill Holes
+        - BOM.csv           Bill of Materials (simulation-rated)
+        - PickAndPlace.csv  SMT Assembly Centroid File (CPL)
         """
 
         return GerberBundle(files: [
@@ -1191,9 +1231,11 @@ enum ManufacturingExporter {
             ("F_Mask.gbr", Data(fMask.utf8)),
             ("B_Mask.gbr", Data(bMask.utf8)),
             ("F_SilkS.gbr", Data(fSilk.utf8)),
+            ("B_SilkS.gbr", Data(bSilk.utf8)),
             ("Edge_Cuts.gbr", Data(edge.utf8)),
             ("drill.drl", Data(drl.utf8)),
             ("BOM.csv", Data(bomCSV.utf8)),
+            ("PickAndPlace.csv", Data(cplCSV.utf8)),
             ("README.txt", Data(readme.utf8))
         ])
     }

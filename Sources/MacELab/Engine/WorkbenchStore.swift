@@ -170,6 +170,10 @@ final class WorkbenchStore: ObservableObject {
     @Published var canvasMode: WorkspaceCanvasMode = .schematic
     @Published var breadboardLayout = BreadboardLayout()
     @Published var pcbLayout = PCBLayout()
+    @Published var canUndoPCB = false
+    @Published var canRedoPCB = false
+    private var pcbUndoStack: [PCBLayout] = []
+    private var pcbRedoStack: [PCBLayout] = []
     @Published var activeModal: ActiveSheetModal?
     @Published var toasts: [ToastNotification] = []
     @Published var isBusy = false
@@ -1354,11 +1358,54 @@ final class WorkbenchStore: ObservableObject {
            saved.pcb.circuitSignature == sig {
             breadboardLayout = saved.breadboard
             pcbLayout = saved.pcb
+            clearPCBUndoHistory()
             return
         }
         breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
         let placed = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout.placements.isEmpty ? nil : pcbLayout)
         pcbLayout = PCBAutoLayoutEngine.autoRoute(layout: placed, snapshot: snapshot)
+        clearPCBUndoHistory()
+    }
+
+    private func clearPCBUndoHistory() {
+        pcbUndoStack.removeAll()
+        pcbRedoStack.removeAll()
+        canUndoPCB = false
+        canRedoPCB = false
+    }
+
+    func pushPCBUndo() {
+        pcbUndoStack.append(pcbLayout)
+        if pcbUndoStack.count > 40 {
+            pcbUndoStack.removeFirst(pcbUndoStack.count - 40)
+        }
+        pcbRedoStack.removeAll()
+        canUndoPCB = !pcbUndoStack.isEmpty
+        canRedoPCB = false
+    }
+
+    func undoPCB() {
+        guard let prev = pcbUndoStack.popLast() else { return }
+        pcbRedoStack.append(pcbLayout)
+        pcbLayout = prev
+        canUndoPCB = !pcbUndoStack.isEmpty
+        canRedoPCB = !pcbRedoStack.isEmpty
+        savePhysicalLayouts()
+    }
+
+    func redoPCB() {
+        guard let next = pcbRedoStack.popLast() else { return }
+        pcbUndoStack.append(pcbLayout)
+        pcbLayout = next
+        canUndoPCB = !pcbUndoStack.isEmpty
+        canRedoPCB = !pcbRedoStack.isEmpty
+        savePhysicalLayouts()
+    }
+
+    func mutatePCBLayout(_ transform: (inout PCBLayout) -> Void) {
+        pushPCBUndo()
+        transform(&pcbLayout)
+        savePhysicalLayouts()
     }
 
     func savePhysicalLayouts() {
@@ -1402,12 +1449,14 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func autoPlacePCB() {
+        pushPCBUndo()
         pcbLayout = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout)
         savePhysicalLayouts()
         notify("Auto-placed \(pcbLayout.placements.count) PCB footprints")
     }
 
     func autoRoutePCB() {
+        pushPCBUndo()
         if pcbLayout.placements.isEmpty {
             pcbLayout = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout)
         }
@@ -1419,6 +1468,7 @@ final class WorkbenchStore: ObservableObject {
 
     func movePCBPart(componentID: String, to point: PCBPointMM) {
         guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
+        pushPCBUndo()
         pcbLayout.placements[idx].xMM = point.x
         pcbLayout.placements[idx].yMM = point.y
         savePhysicalLayouts()
@@ -1426,35 +1476,69 @@ final class WorkbenchStore: ObservableObject {
 
     func rotatePCBPart(componentID: String) {
         guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
+        pushPCBUndo()
         pcbLayout.placements[idx].rotationDeg = (pcbLayout.placements[idx].rotationDeg + 90) % 360
+        savePhysicalLayouts()
+    }
+
+    func flipPCBSide(componentID: String) {
+        guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
+        pushPCBUndo()
+        let nextSide: PCBBoardSide = pcbLayout.placements[idx].side == .front ? .back : .front
+        pcbLayout.placements[idx].side = nextSide
+        savePhysicalLayouts()
+        notify("Flipped \(componentID) to \(nextSide.rawValue) side")
+    }
+
+    func updatePCBDesignRules(_ rules: PCBDesignRules) {
+        pushPCBUndo()
+        pcbLayout.designRules = rules
+        if pcbLayout.defaultTraceWidthMM < rules.minTraceWidthMM {
+            pcbLayout.defaultTraceWidthMM = rules.minTraceWidthMM
+        }
         savePhysicalLayouts()
     }
 
     func setPCBFootprintStyle(componentID: String, style: FootprintStyle) {
         guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
+        pushPCBUndo()
         pcbLayout.placements[idx].footprintStyle = style
         savePhysicalLayouts()
     }
 
     func addPCBTrace(netID: String, layer: PCBLayer, points: [PCBPointMM]) {
         guard points.count >= 2 else { return }
+        pushPCBUndo()
         let id = "T\(pcbLayout.traces.count + 1)-\(UUID().uuidString.prefix(3))"
         pcbLayout.traces.append(PCBTrace(id: id, netID: netID, layer: layer, widthMM: pcbLayout.defaultTraceWidthMM, points: points))
         savePhysicalLayouts()
     }
 
     func removePCBTrace(id: String) {
+        guard pcbLayout.traces.contains(where: { $0.id == id }) else { return }
+        pushPCBUndo()
         pcbLayout.traces.removeAll { $0.id == id }
         savePhysicalLayouts()
     }
 
     func addPCBVia(netID: String, at point: PCBPointMM) {
+        pushPCBUndo()
         let id = "V\(pcbLayout.vias.count + 1)-\(UUID().uuidString.prefix(3))"
-        pcbLayout.vias.append(PCBVia(id: id, netID: netID, xMM: point.x, yMM: point.y, drillMM: 0.4, outerMM: 0.85))
+        let drill = max(0.3, pcbLayout.designRules.minViaDrillMM)
+        let outer = max(drill + 0.35, pcbLayout.designRules.minViaOuterMM)
+        pcbLayout.vias.append(PCBVia(id: id, netID: netID, xMM: point.x, yMM: point.y, drillMM: drill, outerMM: outer))
+        savePhysicalLayouts()
+    }
+
+    func removePCBVia(id: String) {
+        guard pcbLayout.vias.contains(where: { $0.id == id }) else { return }
+        pushPCBUndo()
+        pcbLayout.vias.removeAll { $0.id == id }
         savePhysicalLayouts()
     }
 
     func clearPCBTraces() {
+        pushPCBUndo()
         pcbLayout.traces.removeAll()
         pcbLayout.vias.removeAll()
         savePhysicalLayouts()

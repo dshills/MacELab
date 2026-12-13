@@ -1,9 +1,13 @@
 import SwiftUI
 import AppKit
 
-/// 2-Layer PCB Layout CAD Editor: resizable board outline, M3 mounting holes,
-/// F.Cu & B.Cu interactive 45° trace routing with vias, 1-click GND copper pour,
-/// elastic ratsnest airwires, realistic solder-mask preview, and simulation-aware live DRC.
+/// Professional 2-Layer PCB CAD Editor:
+/// - Smooth trackpad pan & pinch/wheel zoom with millimeter edge rulers & cursor tracking
+/// - Layer visibility manager (F.Cu, B.Cu, F.SilkS, B.SilkS, Courtyards, GND Pour, Ratsnest, Pad Labels, Dim Inactive)
+/// - True 45° mitered interactive router with posture flip, magnetic pad snap & live clearance clash warning
+/// - Interactive caliper measurement tool (ΔX, ΔY, D in mm & mil, angle)
+/// - Net highlighting + live Net Inspector (pin count, routed length, peak sim current, IPC-2221 min width)
+/// - Front/Back component side flip, PCB undo/redo, Design Rules presets, thermal-relief GND pour, & clickable DRC markers
 struct PCBLayoutCanvasView: View {
     @ObservedObject var store: WorkbenchStore
     let palette: StudioPalette
@@ -12,24 +16,48 @@ struct PCBLayoutCanvasView: View {
         case move
         case route
         case via
+        case measure
     }
 
     @State private var activeTool: PCBTool = .move
     @State private var activeLayer: PCBLayer = .frontCopper
     @State private var realisticPreview = false
+    @State private var visibility = PCBLayerVisibility()
+    @State private var showLayersPopover = false
     @State private var showBoardSetupPopover = false
     @State private var showDRCEndpoints = false
 
-    // Interaction state
+    // Viewport pan & zoom
+    @State private var viewZoom: CGFloat = 1.0
+    @State private var viewPanMM = PCBPointMM(x: 0, y: 0)
+    @State private var pinchStartZoom: CGFloat?
+
+    // Part dragging state
     @State private var draggingPartID: String?
-    @State private var dragStartMM: PCBPointMM = PCBPointMM(x: 0, y: 0)
-    @State private var dragOrigMM: PCBPointMM = PCBPointMM(x: 0, y: 0)
+    @State private var dragStartMM = PCBPointMM(x: 0, y: 0)
+    @State private var dragOrigMM = PCBPointMM(x: 0, y: 0)
     @State private var dragPreviewMM: PCBPointMM?
 
+    // 45° interactive routing state
     @State private var routingNetID: String?
     @State private var routingPoints: [PCBPointMM] = []
+    @State private var miterHorizontalFirst = true
+
+    // Caliper measure tool state
+    @State private var measureStartMM: PCBPointMM?
+    @State private var measureEndMM: PCBPointMM?
+
+    // Hover & selection state
     @State private var hoverMM: PCBPointMM?
     @State private var selectedTraceID: String?
+    @State private var highlightedNetID: String?
+    @State private var focusedDRCLocation: PCBPointMM?
+
+    private let rulerThickness: CGFloat = 20
+
+    private var netInfo: PhysicalNetInfo {
+        PhysicalNetlistHelper.buildNetInfo(from: store.snapshot)
+    }
 
     private var ratsnest: [PCBRatsnestLine] {
         PCBAutoLayoutEngine.computeRatsnest(layout: store.pcbLayout, snapshot: store.snapshot)
@@ -39,28 +67,82 @@ struct PCBLayoutCanvasView: View {
         PCBDrcEngine.runDRC(layout: store.pcbLayout, snapshot: store.snapshot)
     }
 
+    private var activeRouteSegments: [PCBPointMM] {
+        guard activeTool == .route, routingNetID != nil, let last = routingPoints.last else {
+            return routingPoints
+        }
+        guard let target = snappedRouteHoverTarget() else { return routingPoints }
+        let miter = PCB45Miter.segments(from: last, to: target, horizontalFirst: miterHorizontalFirst)
+        return routingPoints + Array(miter.dropFirst())
+    }
+
+    private var activeRouteHasClash: Bool {
+        guard let net = routingNetID else { return false }
+        let segs = activeRouteSegments
+        guard segs.count >= 2 else { return false }
+        return PCB45Miter.hasClearanceConflict(
+            points: segs,
+            layer: activeLayer,
+            widthMM: store.pcbLayout.defaultTraceWidthMM,
+            netID: net,
+            layout: store.pcbLayout,
+            snapshot: store.snapshot
+        )
+    }
+
+    private var activeRouteLengthMM: Double {
+        let pts = activeRouteSegments
+        guard pts.count >= 2 else { return 0 }
+        var total = 0.0
+        for i in 0..<(pts.count - 1) {
+            total += hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+        }
+        return total
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             pcbToolbar
 
             GeometryReader { geo in
-                let geom = PCBGeometry(canvasSize: geo.size, boardW: store.pcbLayout.widthMM, boardH: store.pcbLayout.heightMM)
+                let geom = PCBGeometry(
+                    canvasSize: geo.size,
+                    boardW: store.pcbLayout.widthMM,
+                    boardH: store.pcbLayout.heightMM,
+                    zoom: viewZoom,
+                    panMM: viewPanMM,
+                    rulerInset: rulerThickness
+                )
+                let currentNetInfo = netInfo
+                let currentViolations = drcViolations
+                let snapPad = snappedSameNetPad()
+                let hasClash = activeRouteHasClash
 
                 ZStack {
                     palette.canvasBackground
 
-                    Canvas { context, size in
+                    // Main Retina CAD Canvas
+                    Canvas { context, _ in
                         drawBoardSubstrate(in: &context, geom: geom)
                         drawGridMM(in: &context, geom: geom)
-                        drawGroundPour(in: &context, geom: geom)
-                        drawCopperLayer(.backCopper, in: &context, geom: geom)
-                        drawCopperLayer(.frontCopper, in: &context, geom: geom)
+                        if visibility.groundPour {
+                            drawGroundPourWithThermals(in: &context, geom: geom, netInfo: currentNetInfo)
+                        }
+                        if visibility.backCopper {
+                            drawCopperLayer(.backCopper, in: &context, geom: geom)
+                        }
+                        if visibility.frontCopper {
+                            drawCopperLayer(.frontCopper, in: &context, geom: geom)
+                        }
                         drawVias(in: &context, geom: geom)
-                        drawFootprints(in: &context, geom: geom)
-                        if !realisticPreview {
+                        drawFootprints(in: &context, geom: geom, netInfo: currentNetInfo)
+                        if !realisticPreview && visibility.ratsnest {
                             drawRatsnest(in: &context, geom: geom)
                         }
-                        drawActiveRoutePreview(in: &context, geom: geom)
+                        drawActiveRoutePreview(in: &context, geom: geom, snapPad: snapPad, hasClash: hasClash)
+                        drawDRCMarkers(in: &context, geom: geom, violations: currentViolations)
+                        drawMeasureCaliper(in: &context, geom: geom)
+                        drawMillimeterRulers(in: &context, geom: geom)
                     }
                     .drawingGroup(opaque: false)
                     .contentShape(Rectangle())
@@ -73,253 +155,346 @@ struct PCBLayoutCanvasView: View {
                         }
                     }
                     .gesture(pcbDragGesture(geom: geom))
+                    .simultaneousGesture(
+                        MagnificationGesture()
+                            .onChanged { scale in
+                                if pinchStartZoom == nil { pinchStartZoom = viewZoom }
+                                viewZoom = max(0.45, min(6.0, (pinchStartZoom ?? 1.0) * scale))
+                            }
+                            .onEnded { _ in
+                                pinchStartZoom = nil
+                            }
+                    )
 
-                    // Top-left Live Simulation-Aware DRC Banner
-                    VStack {
-                        HStack(alignment: .top) {
-                            drcStatusBanner
-                            Spacer()
-                            // Selected part quick footprint/rotate HUD
-                            if let selID = store.snapshot?.selected,
-                               let pl = store.pcbLayout.placements.first(where: { $0.componentID == selID }) {
-                                selectedPartQuickBar(pl)
+                    // Native AppKit trackpad pan + Cmd/Option scroll-wheel zoom + right-click catcher
+                    ScrollWheelZoomPanCatcher(
+                        onScroll: { dx, dy, isZoom, cursorPt in
+                            if isZoom {
+                                let factor: CGFloat = dy > 0 ? 1.10 : (dy < 0 ? 1.0 / 1.10 : 1.0)
+                                zoomAround(screenPoint: cursorPt, factor: factor, geom: geom)
+                            } else {
+                                viewPanMM.x += Double(dx / geom.pxPerMM)
+                                viewPanMM.y += Double(dy / geom.pxPerMM)
+                            }
+                        },
+                        onRightClick: { _ in
+                            if routingNetID != nil {
+                                // Right-click while routing flips 45° elbow posture
+                                miterHorizontalFirst.toggle()
+                            } else if activeTool == .measure {
+                                measureStartMM = nil
+                                measureEndMM = nil
+                            } else {
+                                highlightedNetID = nil
+                                selectedTraceID = nil
                             }
                         }
-                        .padding(12)
+                    )
+                    .allowsHitTesting(false)
+
+                    // Overlay HUDs (inset below top/left millimeter rulers)
+                    VStack {
+                        HStack(alignment: .top, spacing: 10) {
+                            drcStatusBanner(issues: currentViolations)
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 6) {
+                                if let selID = store.snapshot?.selected,
+                                   let pl = store.pcbLayout.placements.first(where: { $0.componentID == selID }) {
+                                    selectedPartQuickBar(pl)
+                                }
+                                if let hlNet = highlightedNetID ?? routingNetID {
+                                    netInspectorPill(netID: hlNet, netInfo: currentNetInfo)
+                                }
+                            }
+                        }
+                        .padding(.top, rulerThickness + 10)
+                        .padding(.leading, rulerThickness + 10)
+                        .padding(.trailing, 12)
 
                         Spacer()
 
-                        // Bottom HUD: coords & hint left, route / trace actions right
-                        HStack {
+                        // Bottom HUD: coordinates & hints left, route/trace/measure actions & zoom pill right
+                        HStack(alignment: .bottom, spacing: 8) {
                             HStack(spacing: 10) {
                                 Text(statusHintText)
                                     .font(.system(size: 11))
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                                 if let h = hoverMM {
-                                    Text(String(format: "X %.1f mm · Y %.1f mm", h.x, h.y))
+                                    Text(String(format: "X %.2f mm · Y %.2f mm", h.x, h.y))
                                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                         .foregroundStyle(palette.accent)
                                 }
                             }
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 5)
                             .background(.ultraThinMaterial, in: Capsule())
                             .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
 
                             Spacer()
 
                             if routingNetID != nil {
-                                HStack(spacing: 6) {
-                                    Button {
-                                        dropViaAndFlipLayer()
-                                    } label: {
-                                        Label("Drop Via → \(activeLayer == .frontCopper ? "B.Cu" : "F.Cu")", systemImage: "arrow.triangle.2.circlepath.circle")
-                                            .font(.system(size: 11, weight: .semibold))
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(palette.accent)
-                                    .controlSize(.small)
-
-                                    Button("Finish Trace") {
-                                        finishCurrentRoute()
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-
-                                    Button("Cancel") {
-                                        routingNetID = nil
-                                        routingPoints = []
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                            } else if let tid = selectedTraceID {
-                                Button(role: .destructive) {
-                                    store.removePCBTrace(id: tid)
-                                    selectedTraceID = nil
-                                } label: {
-                                    Label("Delete Trace \(tid)", systemImage: "trash")
-                                        .font(.system(size: 11, weight: .semibold))
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(palette.danger)
-                                .controlSize(.small)
+                                activeRouteControlsHUD(hasClash: hasClash)
+                            } else if let tid = selectedTraceID,
+                                      let tr = store.pcbLayout.traces.first(where: { $0.id == tid }) {
+                                selectedTraceHUD(tr)
+                            } else if let ms = measureStartMM, let me = measureEndMM {
+                                measureReadoutHUD(from: ms, to: me)
                             }
+
+                            zoomControlsHUD
                         }
-                        .padding(12)
+                        .padding(.leading, rulerThickness + 10)
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 10)
                     }
                 }
             }
             .clipped()
         }
+        .onChange(of: store.fitRequestCounter) { _, _ in
+            if store.canvasMode == .pcb {
+                resetViewport()
+            }
+        }
+        .onChange(of: store.zoomRequestDelta) { _, delta in
+            guard store.canvasMode == .pcb, delta != 0 else { return }
+            withAnimation(.easeOut(duration: 0.14)) {
+                viewZoom = max(0.45, min(6.0, viewZoom * (delta > 0 ? 1.25 : 0.8)))
+            }
+            store.zoomRequestDelta = 0
+        }
     }
 
     private var statusHintText: String {
         switch activeTool {
-        case .move: return "Drag footprints to position · Click a trace to select · Use Auto-Route or Route Trace"
+        case .move:
+            return "Drag footprints · Click pad/trace to highlight net · Scroll to pan · ⌥-scroll or pinch to zoom"
         case .route:
             if let net = routingNetID {
-                return "Routing \(net) on \(activeLayer.rawValue) — click waypoints or destination pad"
+                return "Routing \(net) on \(activeLayer.rawValue) — right-click to flip 45° elbow · click destination pad"
             }
-            return "Click any pad to begin routing a 45° copper trace"
-        case .via: return "Click anywhere on the board to drop a through-hole via"
+            return "Click any pad to start a 45° copper trace"
+        case .via:
+            return "Click board to place a plated through-hole via (\(String(format: "%.2f", store.pcbLayout.designRules.minViaDrillMM)) mm drill)"
+        case .measure:
+            return "Click and drag between any two points or pads to measure mm, mil & angle"
         }
     }
 
-    // MARK: - Top CAD Toolbar
+    // MARK: - Top Pro CAD Toolbar
 
     private var pcbToolbar: some View {
-        HStack(spacing: 8) {
-            // CAD Tool cluster
-            HStack(spacing: 2) {
-                pcbToolBtn("Move", icon: "cursorarrow", active: activeTool == .move) {
-                    activeTool = .move
-                    routingNetID = nil; routingPoints = []
-                }
-                pcbToolBtn("Trace", icon: "point.topleft.down.to.point.bottomright.curvepath", active: activeTool == .route) {
-                    activeTool = .route
-                    selectedTraceID = nil
-                }
-                pcbToolBtn("Via", icon: "circle.circle", active: activeTool == .via) {
-                    activeTool = .via
-                    routingNetID = nil; routingPoints = []
-                }
-            }
-            .padding(3)
-            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
-
-            // Layer toggle (F.Cu red / B.Cu blue)
-            HStack(spacing: 2) {
-                layerChip(.frontCopper, dot: Color(red: 0.92, green: 0.30, blue: 0.28))
-                layerChip(.backCopper, dot: Color(red: 0.28, green: 0.62, blue: 0.98))
-            }
-            .padding(2)
-            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
-
-            // Trace width picker
-            Menu {
-                ForEach([0.25, 0.35, 0.65, 1.20], id: \.self) { w in
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                // Undo / Redo cluster
+                HStack(spacing: 2) {
                     Button {
-                        store.pcbLayout.defaultTraceWidthMM = w
-                        store.savePhysicalLayouts()
+                        store.undoPCB()
                     } label: {
-                        Text(String(format: "%.2f mm%@", w, w == 0.25 ? " (Signal)" : (w == 0.65 ? " (Power)" : (w == 1.20 ? " (High Current)" : " (Default)"))))
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!store.canUndoPCB)
+                    .opacity(store.canUndoPCB ? 1 : 0.35)
+                    .help("Undo PCB Edit (⌘Z)")
+
+                    Button {
+                        store.redoPCB()
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!store.canRedoPCB)
+                    .opacity(store.canRedoPCB ? 1 : 0.35)
+                    .help("Redo PCB Edit (⇧⌘Z)")
+                }
+                .padding(.horizontal, 3)
+                .padding(.vertical, 2)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
+
+                // CAD Tool cluster
+                HStack(spacing: 2) {
+                    pcbToolBtn("Move", icon: "cursorarrow", active: activeTool == .move) {
+                        activeTool = .move
+                        routingNetID = nil; routingPoints = []
+                    }
+                    pcbToolBtn("Trace", icon: "point.topleft.down.to.point.bottomright.curvepath", active: activeTool == .route) {
+                        activeTool = .route
+                        selectedTraceID = nil
+                    }
+                    pcbToolBtn("Via", icon: "circle.circle", active: activeTool == .via) {
+                        activeTool = .via
+                        routingNetID = nil; routingPoints = []
+                    }
+                    pcbToolBtn("Measure", icon: "ruler", active: activeTool == .measure) {
+                        activeTool = .measure
+                        routingNetID = nil; routingPoints = []
                     }
                 }
-            } label: {
-                Text(String(format: "%.2f mm", store.pcbLayout.defaultTraceWidthMM))
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Active copper trace width")
+                .padding(3)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
-            Divider().frame(height: 18)
-
-            Button {
-                store.autoPlacePCB()
-                routingNetID = nil; routingPoints = []
-            } label: {
-                Label("Auto-Place", systemImage: "square.grid.3x3")
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button {
-                store.autoRoutePCB()
-                routingNetID = nil; routingPoints = []
-            } label: {
-                Label("Auto-Route", systemImage: "wand.and.stars")
-                    .font(.system(size: 11, weight: .semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(palette.accent)
-            .controlSize(.small)
-
-            Toggle("GND Pour", isOn: Binding(
-                get: { store.pcbLayout.groundPourEnabled },
-                set: { store.pcbLayout.groundPourEnabled = $0; store.savePhysicalLayouts() }
-            ))
-            .toggleStyle(.checkbox)
-            .font(.system(size: 11, weight: .medium))
-
-            Button {
-                realisticPreview.toggle()
-            } label: {
-                Label(realisticPreview ? "CAD View" : "2D Preview", systemImage: realisticPreview ? "square.stack.3d.down.right" : "sparkles")
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button {
-                showBoardSetupPopover = true
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 11.5))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Board dimensions, mounting holes & solder mask finish")
-            .popover(isPresented: $showBoardSetupPopover) {
-                boardSetupPopover
-            }
-
-            Spacer()
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.14)) {
-                    store.canvasMode = .pcb3D
+                // Active Copper Layer toggle (F.Cu red / B.Cu blue)
+                HStack(spacing: 2) {
+                    layerChip(.frontCopper, dot: Color(red: 0.92, green: 0.30, blue: 0.28))
+                    layerChip(.backCopper, dot: Color(red: 0.28, green: 0.62, blue: 0.98))
                 }
-            } label: {
-                Label("3D View", systemImage: "cube.transparent")
-                    .font(.system(size: 11.5, weight: .semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+                .padding(2)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
 
-            Button {
-                store.activeModal = .smartBOM
-            } label: {
-                Label("BOM", systemImage: "list.bullet.rectangle")
-                    .font(.system(size: 11.5, weight: .medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Menu {
+                // Layer visibility popover
                 Button {
-                    store.exportGerberZip()
+                    showLayersPopover = true
                 } label: {
-                    Label("Export Gerber + Drill (.zip)…", systemImage: "shippingbox")
+                    Label("Layers", systemImage: "square.3.layers.3d.top.filled")
+                        .font(.system(size: 11, weight: .medium))
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .popover(isPresented: $showLayersPopover) {
+                    layersVisibilityPopover
+                }
+
+                // Trace width picker
+                Menu {
+                    ForEach([0.20, 0.25, 0.35, 0.65, 1.20], id: \.self) { w in
+                        Button {
+                            store.mutatePCBLayout { $0.defaultTraceWidthMM = w }
+                        } label: {
+                            let label: String = {
+                                switch w {
+                                case 0.20: return " (Fine)"
+                                case 0.25: return " (Signal)"
+                                case 0.35: return " (Default)"
+                                case 0.65: return " (Power)"
+                                default:   return " (High Current)"
+                                }
+                            }()
+                            Text(String(format: "%.2f mm%@", w, label))
+                        }
+                    }
+                } label: {
+                    Text(String(format: "%.2f mm", store.pcbLayout.defaultTraceWidthMM))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Active copper trace width")
+
+                Divider().frame(height: 18)
+
                 Button {
-                    store.exportTrueScaleLayoutPDF()
+                    store.autoPlacePCB()
+                    routingNetID = nil; routingPoints = []
                 } label: {
-                    Label("Export 1:1 Printable PDF…", systemImage: "printer")
+                    Label("Auto-Place", systemImage: "square.grid.3x3")
+                        .font(.system(size: 11, weight: .medium))
                 }
-                Divider()
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
                 Button {
-                    store.clearPCBTraces()
+                    store.autoRoutePCB()
+                    routingNetID = nil; routingPoints = []
                 } label: {
-                    Label("Clear All Traces & Vias", systemImage: "trash")
+                    Label("Auto-Route", systemImage: "wand.and.stars")
+                        .font(.system(size: 11, weight: .semibold))
                 }
-            } label: {
-                Label("Fab Export", systemImage: "arrow.down.doc")
-                    .font(.system(size: 11.5, weight: .semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+                .controlSize(.small)
+
+                Toggle("GND Pour", isOn: Binding(
+                    get: { store.pcbLayout.groundPourEnabled },
+                    set: { val in store.mutatePCBLayout { $0.groundPourEnabled = val } }
+                ))
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11, weight: .medium))
+
+                Button {
+                    realisticPreview.toggle()
+                } label: {
+                    Label(realisticPreview ? "CAD" : "Preview", systemImage: realisticPreview ? "square.stack.3d.down.right" : "sparkles")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    showBoardSetupPopover = true
+                } label: {
+                    Label("Rules", systemImage: "slider.horizontal.3")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Board dimensions, solder mask & DRC design rules")
+                .popover(isPresented: $showBoardSetupPopover) {
+                    boardSetupAndRulesPopover
+                }
+
+                Divider().frame(height: 18)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        store.canvasMode = .pcb3D
+                    }
+                } label: {
+                    Label("3D", systemImage: "cube.transparent")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    store.activeModal = .smartBOM
+                } label: {
+                    Label("BOM", systemImage: "list.bullet.rectangle")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Menu {
+                    Button {
+                        store.exportGerberZip()
+                    } label: {
+                        Label("Export Gerber + Drill + CPL (.zip)…", systemImage: "shippingbox")
+                    }
+                    Button {
+                        store.exportTrueScaleLayoutPDF()
+                    } label: {
+                        Label("Export 1:1 Printable PDF…", systemImage: "printer")
+                    }
+                    Divider()
+                    Button {
+                        store.clearPCBTraces()
+                        selectedTraceID = nil
+                    } label: {
+                        Label("Clear All Traces & Vias", systemImage: "trash")
+                    }
+                } label: {
+                    Label("Fab Export", systemImage: "arrow.down.doc")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
             }
-            .menuStyle(.borderedButton)
-            .controlSize(.small)
-            .fixedSize()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
         .background(palette.sidebarBackground)
         .overlay(alignment: .bottom) {
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
@@ -332,7 +507,7 @@ struct PCBLayoutCanvasView: View {
                 Image(systemName: icon).font(.system(size: 10.5))
                 Text(title).font(.system(size: 11, weight: active ? .semibold : .regular))
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7)
             .padding(.vertical, 4)
             .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
             .foregroundStyle(active ? palette.accent : .primary)
@@ -356,11 +531,60 @@ struct PCBLayoutCanvasView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Board Setup Popover & Selected Part Quick Bar
+    // MARK: - Layers Visibility Popover
 
-    private var boardSetupPopover: some View {
+    private var layersVisibilityPopover: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("Board Layers")
+                    .font(.system(size: 13.5, weight: .bold))
+                Spacer()
+                Button("Show All") {
+                    visibility = PCBLayerVisibility()
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11))
+            }
+
+            Divider()
+
+            layerToggleRow("F.Cu — Front Copper", swatch: Color(red: 0.94, green: 0.32, blue: 0.28), isOn: $visibility.frontCopper)
+            layerToggleRow("B.Cu — Back Copper", swatch: Color(red: 0.26, green: 0.64, blue: 0.98), isOn: $visibility.backCopper)
+            layerToggleRow("F.SilkS — Front Silkscreen", swatch: Color.white.opacity(0.92), isOn: $visibility.frontSilk)
+            layerToggleRow("B.SilkS — Back Silkscreen", swatch: Color(red: 0.42, green: 0.90, blue: 0.88), isOn: $visibility.backSilk)
+            layerToggleRow("Courtyards & Outlines", swatch: Color.gray.opacity(0.75), isOn: $visibility.courtyards)
+            layerToggleRow("GND Copper Pour + Thermals", swatch: Color(red: 0.22, green: 0.56, blue: 0.92), isOn: $visibility.groundPour)
+            layerToggleRow("Ratsnest Airwires", swatch: Color(red: 0.98, green: 0.86, blue: 0.34), isOn: $visibility.ratsnest)
+            layerToggleRow("Pad Pin Labels (Zoomed)", swatch: Color(red: 0.88, green: 0.72, blue: 0.30), isOn: $visibility.padLabels)
+
+            Divider()
+
+            Toggle("Dim Inactive Copper Layer", isOn: $visibility.dimInactiveLayer)
+                .font(.system(size: 12, weight: .medium))
+        }
+        .padding(14)
+        .frame(width: 265)
+    }
+
+    private func layerToggleRow(_ title: String, swatch: Color, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            HStack(spacing: 7) {
+                RoundedRectangle(cornerRadius: 2.5)
+                    .fill(swatch)
+                    .frame(width: 11, height: 11)
+                    .overlay(RoundedRectangle(cornerRadius: 2.5).stroke(Color.black.opacity(0.25), lineWidth: 0.6))
+                Text(title)
+                    .font(.system(size: 12))
+            }
+        }
+        .toggleStyle(.checkbox)
+    }
+
+    // MARK: - Board Setup & Design Rules Popover
+
+    private var boardSetupAndRulesPopover: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Board Setup")
+            Text("Board & Fab Design Rules")
                 .font(.system(size: 14, weight: .bold))
 
             HStack(spacing: 10) {
@@ -368,7 +592,7 @@ struct PCBLayoutCanvasView: View {
                     Text("Width (mm)").font(.system(size: 11)).foregroundStyle(.secondary)
                     Stepper(value: Binding(
                         get: { store.pcbLayout.widthMM },
-                        set: { store.pcbLayout.widthMM = max(30, min(220, $0)); store.savePhysicalLayouts() }
+                        set: { v in store.mutatePCBLayout { $0.widthMM = max(30, min(220, v)) } }
                     ), in: 30...220, step: 5) {
                         Text("\(Int(store.pcbLayout.widthMM)) mm").font(.system(size: 12, design: .monospaced))
                     }
@@ -377,7 +601,7 @@ struct PCBLayoutCanvasView: View {
                     Text("Height (mm)").font(.system(size: 11)).foregroundStyle(.secondary)
                     Stepper(value: Binding(
                         get: { store.pcbLayout.heightMM },
-                        set: { store.pcbLayout.heightMM = max(25, min(180, $0)); store.savePhysicalLayouts() }
+                        set: { v in store.mutatePCBLayout { $0.heightMM = max(25, min(180, v)) } }
                     ), in: 25...180, step: 5) {
                         Text("\(Int(store.pcbLayout.heightMM)) mm").font(.system(size: 12, design: .monospaced))
                     }
@@ -386,7 +610,7 @@ struct PCBLayoutCanvasView: View {
 
             Toggle("M3 Corner Mounting Holes (3.2 mm drill)", isOn: Binding(
                 get: { store.pcbLayout.mountingHoles },
-                set: { store.pcbLayout.mountingHoles = $0; store.savePhysicalLayouts() }
+                set: { v in store.mutatePCBLayout { $0.mountingHoles = v } }
             ))
             .font(.system(size: 12))
 
@@ -397,14 +621,16 @@ struct PCBLayoutCanvasView: View {
                 HStack(spacing: 8) {
                     ForEach(SolderMaskFinish.allCases) { finish in
                         Button {
-                            store.pcbLayout.solderMask = finish
-                            store.savePhysicalLayouts()
+                            store.mutatePCBLayout { $0.solderMask = finish }
                         } label: {
                             Circle()
                                 .fill(finish.color)
                                 .frame(width: 22, height: 22)
                                 .overlay(
-                                    Circle().stroke(store.pcbLayout.solderMask == finish ? Color.white : Color.white.opacity(0.25), lineWidth: store.pcbLayout.solderMask == finish ? 2.2 : 1)
+                                    Circle().stroke(
+                                        store.pcbLayout.solderMask == finish ? Color.white : Color.white.opacity(0.25),
+                                        lineWidth: store.pcbLayout.solderMask == finish ? 2.2 : 1
+                                    )
                                 )
                         }
                         .buttonStyle(.plain)
@@ -412,24 +638,129 @@ struct PCBLayoutCanvasView: View {
                     }
                 }
             }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Fab Design Rules (DRC)")
+                    .font(.system(size: 12, weight: .bold))
+
+                HStack(spacing: 5) {
+                    rulePresetButton("Beginner", rules: .beginnerSafe)
+                    rulePresetButton("Standard Fab", rules: .standardFab)
+                    rulePresetButton("High Density", rules: .highDensity)
+                }
+
+                VStack(spacing: 5) {
+                    ruleStepperRow(
+                        title: "Min Trace Width",
+                        value: store.pcbLayout.designRules.minTraceWidthMM,
+                        range: 0.10...0.60,
+                        step: 0.05
+                    ) { v in
+                        var r = store.pcbLayout.designRules; r.minTraceWidthMM = v
+                        store.updatePCBDesignRules(r)
+                    }
+                    ruleStepperRow(
+                        title: "Copper Clearance",
+                        value: store.pcbLayout.designRules.minClearanceMM,
+                        range: 0.10...0.60,
+                        step: 0.05
+                    ) { v in
+                        var r = store.pcbLayout.designRules; r.minClearanceMM = v
+                        store.updatePCBDesignRules(r)
+                    }
+                    ruleStepperRow(
+                        title: "Board Edge Keepout",
+                        value: store.pcbLayout.designRules.edgeClearanceMM,
+                        range: 0.50...3.50,
+                        step: 0.25
+                    ) { v in
+                        var r = store.pcbLayout.designRules; r.edgeClearanceMM = v
+                        store.updatePCBDesignRules(r)
+                    }
+                }
+            }
         }
         .padding(14)
-        .frame(width: 310)
+        .frame(width: 330)
     }
 
+    private func rulePresetButton(_ title: String, rules: PCBDesignRules) -> some View {
+        let active = store.pcbLayout.designRules == rules
+        return Button {
+            store.updatePCBDesignRules(rules)
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: active ? .semibold : .regular))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .background(active ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(active ? palette.accent : palette.borderSubtle, lineWidth: 1))
+                .foregroundStyle(active ? palette.accent : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func ruleStepperRow(
+        title: String,
+        value: Double,
+        range: ClosedRange<Double>,
+        step: Double,
+        onChange: @escaping (Double) -> Void
+    ) -> some View {
+        HStack {
+            Text(title).font(.system(size: 11.5)).foregroundStyle(.secondary)
+            Spacer()
+            Stepper(value: Binding(
+                get: { value },
+                set: { onChange(($0 * 100).rounded() / 100) }
+            ), in: range, step: step) {
+                Text(String(format: "%.2f mm", value))
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .frame(width: 58, alignment: .trailing)
+            }
+            .controlSize(.mini)
+        }
+    }
+
+    // MARK: - Floating Context HUDs
+
     private func selectedPartQuickBar(_ pl: PCBPlacement) -> some View {
-        HStack(spacing: 8) {
-            Text(pl.componentID)
-                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(palette.accent)
+        HStack(spacing: 7) {
+            HStack(spacing: 4) {
+                Text(pl.componentID)
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(palette.accent)
+                Text(pl.side == .front ? "Top" : "Bot")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        (pl.side == .front ? Color(red: 0.94, green: 0.32, blue: 0.28) : Color(red: 0.26, green: 0.64, blue: 0.98)).opacity(0.22),
+                        in: Capsule()
+                    )
+            }
+
             Button {
                 store.rotatePCBPart(componentID: pl.componentID)
             } label: {
-                Label("Rotate 90°", systemImage: "rotate.right")
-                    .font(.system(size: 11, weight: .medium))
+                Label("90°", systemImage: "rotate.right")
+                    .font(.system(size: 10.5, weight: .medium))
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            .help("Rotate component 90° (⌘R)")
+
+            Button {
+                store.flipPCBSide(componentID: pl.componentID)
+            } label: {
+                Label("Flip Side", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                    .font(.system(size: 10.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .help("Move component between Front (Top) and Back (Bottom) of board")
 
             Picker("Package", selection: Binding(
                 get: { pl.footprintStyle },
@@ -439,7 +770,7 @@ struct PCBLayoutCanvasView: View {
                 Text("SMD").tag(FootprintStyle.smd)
             }
             .pickerStyle(.segmented)
-            .frame(width: 92)
+            .frame(width: 84)
             .controlSize(.mini)
         }
         .padding(.horizontal, 10)
@@ -448,15 +779,196 @@ struct PCBLayoutCanvasView: View {
         .overlay(Capsule().stroke(palette.borderStrong, lineWidth: 1))
     }
 
-    // MARK: - Live Simulation-Aware DRC Banner
+    private func netInspectorPill(netID: String, netInfo: PhysicalNetInfo) -> some View {
+        let pinCount = netInfo.netToTerminals[netID]?.count ?? 0
+        let routedMM = store.pcbLayout.traces
+            .filter { $0.netID == netID }
+            .reduce(0.0) { $0 + $1.lengthMM }
+        let peakI = netInfo.netPeakCurrentA[netID] ?? 0
+        let minWidthMM = max(store.pcbLayout.designRules.minTraceWidthMM, peakI > 0.01 ? (0.15 + peakI * 0.65) : 0.20)
+        let isGnd = netID == netInfo.groundNetID
+
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(isGnd ? Color(red: 0.28, green: 0.72, blue: 1.0) : Color(red: 0.25, green: 0.94, blue: 0.88))
+                .frame(width: 8, height: 8)
+            Text("NET \(isGnd ? "GND (\(netID))" : netID)")
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+            Text("\(pinCount) pins")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+            Text(String(format: "%.1f mm", routedMM))
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+            if peakI > 0.0001 {
+                Text(String(format: "I %.1f mA · ≥%.2f mm", peakI * 1000, minWidthMM))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.warning)
+            }
+            if routingNetID == nil {
+                Button {
+                    highlightedNetID = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.55), lineWidth: 1))
+    }
+
+    private func activeRouteControlsHUD(hasClash: Bool) -> some View {
+        HStack(spacing: 6) {
+            if hasClash {
+                Label("Clearance Clash", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(palette.danger)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(palette.danger.opacity(0.16), in: Capsule())
+            }
+
+            Text(String(format: "L = %.1f mm", activeRouteLengthMM))
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.ultraThinMaterial, in: Capsule())
+
+            Button {
+                miterHorizontalFirst.toggle()
+            } label: {
+                Label("45° Flip", systemImage: "arrow.triangle.swap")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                dropViaAndFlipLayer()
+            } label: {
+                Label("Via → \(activeLayer == .frontCopper ? "B.Cu" : "F.Cu")", systemImage: "arrow.triangle.2.circlepath.circle")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(palette.accent)
+            .controlSize(.small)
+
+            Button("Finish") {
+                finishCurrentRoute()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button("Cancel") {
+                routingNetID = nil
+                routingPoints = []
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+    }
+
+    private func selectedTraceHUD(_ tr: PCBTrace) -> some View {
+        HStack(spacing: 8) {
+            Text("\(tr.id) · \(tr.layer.rawValue) · \(String(format: "%.2f mm × %.1f mm", tr.widthMM, tr.lengthMM))")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(.ultraThinMaterial, in: Capsule())
+
+            Button(role: .destructive) {
+                store.removePCBTrace(id: tr.id)
+                selectedTraceID = nil
+            } label: {
+                Label("Delete Trace", systemImage: "trash")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(palette.danger)
+            .controlSize(.small)
+        }
+    }
+
+    private func measureReadoutHUD(from a: PCBPointMM, to b: PCBPointMM) -> some View {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let distMM = hypot(dx, dy)
+        let distMil = distMM / 0.0254
+        let angle = atan2(-dy, dx) * 180.0 / .pi
+
+        return HStack(spacing: 8) {
+            Image(systemName: "ruler.fill").foregroundStyle(palette.accent)
+            Text(String(format: "D = %.2f mm (%.0f mil) · ΔX %.2f · ΔY %.2f · %.1f°", distMM, distMil, abs(dx), abs(dy), angle))
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            Button {
+                measureStartMM = nil
+                measureEndMM = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(palette.accent.opacity(0.5), lineWidth: 1))
+    }
+
+    private var zoomControlsHUD: some View {
+        HStack(spacing: 4) {
+            Button {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    viewZoom = max(0.45, viewZoom / 1.25)
+                }
+            } label: {
+                Image(systemName: "minus").font(.system(size: 10.5, weight: .bold))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+
+            Text("\(Int((viewZoom * 100).rounded()))%")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .frame(minWidth: 38)
+
+            Button {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    viewZoom = min(6.0, viewZoom * 1.25)
+                }
+            } label: {
+                Image(systemName: "plus").font(.system(size: 10.5, weight: .bold))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+
+            Divider().frame(height: 12)
+
+            Button("Fit") {
+                resetViewport()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(palette.accent)
+            .padding(.horizontal, 4)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+    }
+
+    // MARK: - Live Simulation-Aware DRC Banner (with Click-to-Zoom Markers)
 
     @ViewBuilder
-    private var drcStatusBanner: some View {
-        let issues = drcViolations
+    private func drcStatusBanner(issues: [PCBDrcViolation]) -> some View {
         if issues.isEmpty {
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.seal.fill").foregroundStyle(palette.positive)
-                Text("DRC Clean · 0 unrouted · Ready for Gerbers")
+                Text("DRC Clean · 0 unrouted · Ready for Gerbers & CPL")
                     .font(.system(size: 11.5, weight: .semibold))
             }
             .padding(.horizontal, 10)
@@ -464,14 +976,15 @@ struct PCBLayoutCanvasView: View {
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(palette.positive.opacity(0.45), lineWidth: 1))
         } else {
-            let hasErr = issues.contains { $0.severity == "error" }
-            let tone = hasErr ? palette.danger : palette.warning
+            let errCount = issues.filter { $0.severity == "error" }.count
+            let warnCount = issues.count - errCount
+            let tone = errCount > 0 ? palette.danger : palette.warning
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 7) {
-                    Image(systemName: hasErr ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                    Image(systemName: errCount > 0 ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
                         .foregroundStyle(tone)
-                    Text("DRC: \(issues.count) item\(issues.count == 1 ? "" : "s")")
-                        .font(.system(size: 12, weight: .semibold))
+                    Text("DRC: \(errCount) error\(errCount == 1 ? "" : "s") · \(warnCount) warning\(warnCount == 1 ? "" : "s")")
+                        .font(.system(size: 11.5, weight: .semibold))
                     Spacer(minLength: 8)
                     Button {
                         showDRCEndpoints.toggle()
@@ -483,32 +996,119 @@ struct PCBLayoutCanvasView: View {
                 }
 
                 if showDRCEndpoints {
-                    ForEach(issues.prefix(5)) { v in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(v.title).font(.system(size: 11.5, weight: .semibold))
-                            Text(v.action).font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(issues.prefix(12)) { v in
+                                Button {
+                                    jumpToDRCViolation(v)
+                                } label: {
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Circle()
+                                            .fill(v.severity == "error" ? palette.danger : palette.warning)
+                                            .frame(width: 6, height: 6)
+                                            .padding(.top, 4)
+                                        VStack(alignment: .leading, spacing: 1.5) {
+                                            Text(v.title)
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(.primary)
+                                            Text(v.action)
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        Spacer()
+                                        if v.locationMM != nil {
+                                            Image(systemName: "scope")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(palette.accent)
+                                        }
+                                    }
+                                    .padding(5)
+                                    .background(palette.surfaceSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .padding(.top, 2)
                     }
+                    .frame(maxHeight: 200)
                 } else if let first = issues.first {
-                    Text(first.title).font(.system(size: 11)).foregroundStyle(.secondary)
+                    Button {
+                        jumpToDRCViolation(first)
+                    } label: {
+                        Text(first.title)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 8)
-            .frame(maxWidth: 420, alignment: .leading)
+            .frame(maxWidth: 410, alignment: .leading)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(tone.opacity(0.5), lineWidth: 1))
         }
     }
 
-    // MARK: - Gestures
+    private func jumpToDRCViolation(_ v: PCBDrcViolation) {
+        if let compID = v.componentID, !compID.isEmpty {
+            store.selectObject(compID)
+        }
+        if let loc = v.locationMM {
+            focusedDRCLocation = loc
+            withAnimation(.easeInOut(duration: 0.22)) {
+                viewZoom = max(viewZoom, 2.2)
+                viewPanMM = PCBPointMM(
+                    x: store.pcbLayout.widthMM * 0.5 - loc.x,
+                    y: store.pcbLayout.heightMM * 0.5 - loc.y
+                )
+            }
+        }
+    }
+
+    private func resetViewport() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            viewZoom = 1.0
+            viewPanMM = PCBPointMM(x: 0, y: 0)
+            focusedDRCLocation = nil
+        }
+    }
+
+    private func zoomAround(screenPoint: CGPoint, factor: CGFloat, geom: PCBGeometry) {
+        let beforeMM = geom.screenToMM(screenPoint)
+        let nextZoom = max(0.45, min(6.0, viewZoom * factor))
+        guard abs(nextZoom - viewZoom) > 0.0001 else { return }
+        let nextGeom = PCBGeometry(
+            canvasSize: geom.canvasSize,
+            boardW: geom.boardW,
+            boardH: geom.boardH,
+            zoom: nextZoom,
+            panMM: viewPanMM,
+            rulerInset: rulerThickness
+        )
+        let afterMM = nextGeom.screenToMM(screenPoint)
+        viewZoom = nextZoom
+        viewPanMM.x += (afterMM.x - beforeMM.x)
+        viewPanMM.y += (afterMM.y - beforeMM.y)
+    }
+
+    // MARK: - Gestures & Hit Testing
 
     private func pcbDragGesture(geom: PCBGeometry) -> some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { value in
                 let ptMM = geom.screenToMM(value.location)
                 hoverMM = ptMM
+
+                if activeTool == .measure {
+                    let startPt = geom.screenToMM(value.startLocation)
+                    if measureStartMM == nil {
+                        measureStartMM = hitTestPad(at: startPt)?.point ?? startPt
+                    }
+                    measureEndMM = hitTestPad(at: ptMM)?.point ?? ptMM
+                    return
+                }
+
                 guard activeTool == .move else { return }
                 let moved = hypot(value.translation.width, value.translation.height)
                 if moved > 3 {
@@ -523,8 +1123,8 @@ struct PCBLayoutCanvasView: View {
                         let nx = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.x + (ptMM.x - dragStartMM.x), grid: grid)
                         let ny = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.y + (ptMM.y - dragStartMM.y), grid: grid)
                         dragPreviewMM = PCBPointMM(
-                            x: max(3, min(store.pcbLayout.widthMM - 3, nx)),
-                            y: max(3, min(store.pcbLayout.heightMM - 3, ny))
+                            x: max(2.5, min(store.pcbLayout.widthMM - 2.5, nx)),
+                            y: max(2.5, min(store.pcbLayout.heightMM - 2.5, ny))
                         )
                     }
                 }
@@ -532,6 +1132,14 @@ struct PCBLayoutCanvasView: View {
             .onEnded { value in
                 let endMM = geom.screenToMM(value.location)
                 let moved = hypot(value.translation.width, value.translation.height)
+
+                if activeTool == .measure {
+                    if moved <= 3 {
+                        measureStartMM = nil
+                        measureEndMM = nil
+                    }
+                    return
+                }
 
                 defer {
                     draggingPartID = nil
@@ -551,36 +1159,55 @@ struct PCBLayoutCanvasView: View {
                         x: PCBAutoLayoutEngine.snapToGrid(endMM.x, grid: store.pcbLayout.gridMM),
                         y: PCBAutoLayoutEngine.snapToGrid(endMM.y, grid: store.pcbLayout.gridMM)
                     )
-                    store.addPCBVia(netID: routingNetID ?? "GND", at: snapped)
+                    store.addPCBVia(netID: routingNetID ?? highlightedNetID ?? netInfo.groundNetID ?? "GND", at: snapped)
 
                 case .route:
                     let hitPad = hitTestPad(at: endMM)
-                    if routingNetID != nil {
-                        if let pad = hitPad {
-                            routingPoints.append(pad.point)
+                    if let net = routingNetID, let last = routingPoints.last {
+                        if let pad = hitPad, pad.netID == net || pad.netID == nil {
+                            let miter = PCB45Miter.segments(from: last, to: pad.point, horizontalFirst: miterHorizontalFirst)
+                            routingPoints.append(contentsOf: miter.dropFirst())
                             finishCurrentRoute()
                         } else {
                             let snapped = PCBPointMM(
                                 x: PCBAutoLayoutEngine.snapToGrid(endMM.x, grid: store.pcbLayout.gridMM),
                                 y: PCBAutoLayoutEngine.snapToGrid(endMM.y, grid: store.pcbLayout.gridMM)
                             )
-                            routingPoints.append(snapped)
+                            let miter = PCB45Miter.segments(from: last, to: snapped, horizontalFirst: miterHorizontalFirst)
+                            routingPoints.append(contentsOf: miter.dropFirst())
                         }
                     } else if let pad = hitPad {
-                        routingNetID = pad.netID ?? "NET"
+                        let net = pad.netID ?? "NET"
+                        routingNetID = net
+                        highlightedNetID = net
                         routingPoints = [pad.point]
                     }
 
                 case .move:
-                    if let pl = hitTestFootprint(at: endMM) {
+                    if let pad = hitTestPad(at: endMM), let net = pad.netID {
+                        highlightedNetID = (highlightedNetID == net) ? nil : net
+                        selectedTraceID = nil
+                        if let pl = hitTestFootprint(at: endMM) {
+                            store.selectObject(pl.componentID)
+                        }
+                    } else if let pl = hitTestFootprint(at: endMM) {
                         selectedTraceID = nil
                         store.selectObject(pl.componentID)
-                    } else if let tid = hitTestTrace(at: endMM) {
-                        selectedTraceID = tid
+                    } else if let tr = hitTestTrace(at: endMM) {
+                        selectedTraceID = tr.id
+                        highlightedNetID = tr.netID
+                    } else if let via = hitTestVia(at: endMM) {
+                        selectedTraceID = nil
+                        highlightedNetID = via.netID
                     } else {
                         selectedTraceID = nil
+                        highlightedNetID = nil
+                        focusedDRCLocation = nil
                         store.selectObject("")
                     }
+
+                case .measure:
+                    break
                 }
             }
     }
@@ -603,6 +1230,24 @@ struct PCBLayoutCanvasView: View {
         routingPoints = []
     }
 
+    private func snappedSameNetPad() -> PCBPointMM? {
+        guard activeTool == .route, let net = routingNetID, let h = hoverMM else { return nil }
+        if let pad = hitTestPad(at: h, radiusMM: 2.2), pad.netID == net {
+            return pad.point
+        }
+        return nil
+    }
+
+    private func snappedRouteHoverTarget() -> PCBPointMM? {
+        if let pad = snappedSameNetPad() { return pad }
+        guard let h = hoverMM else { return nil }
+        let g = store.pcbLayout.gridMM
+        return PCBPointMM(
+            x: PCBAutoLayoutEngine.snapToGrid(h.x, grid: g),
+            y: PCBAutoLayoutEngine.snapToGrid(h.y, grid: g)
+        )
+    }
+
     private func hitTestFootprint(at ptMM: PCBPointMM) -> PCBPlacement? {
         let compsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
         for pl in store.pcbLayout.placements.reversed() {
@@ -618,9 +1263,9 @@ struct PCBLayoutCanvasView: View {
         return nil
     }
 
-    private func hitTestPad(at ptMM: PCBPointMM) -> (point: PCBPointMM, netID: String?)? {
+    private func hitTestPad(at ptMM: PCBPointMM, radiusMM: Double = 1.9) -> (point: PCBPointMM, netID: String?)? {
         let compsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
-        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: store.snapshot)
+        let info = netInfo
         var best: (point: PCBPointMM, netID: String?, dist: Double)?
         for pl in store.pcbLayout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
@@ -628,26 +1273,37 @@ struct PCBLayoutCanvasView: View {
             for pad in fp.pads {
                 let p = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                 let d = hypot(ptMM.x - p.x, ptMM.y - p.y)
-                if d <= 2.0 && (best == nil || d < best!.dist) {
-                    best = (p, netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"], d)
+                if d <= radiusMM && (best == nil || d < best!.dist) {
+                    best = (p, info.terminalToNet["\(pl.componentID).\(pad.terminalName)"], d)
                 }
             }
         }
         return best.map { ($0.point, $0.netID) }
     }
 
-    private func hitTestTrace(at ptMM: PCBPointMM) -> String? {
+    private func hitTestTrace(at ptMM: PCBPointMM) -> PCBTrace? {
         for tr in store.pcbLayout.traces.reversed() where tr.points.count >= 2 {
+            if tr.layer == .frontCopper && !visibility.frontCopper { continue }
+            if tr.layer == .backCopper && !visibility.backCopper { continue }
             for i in 0..<(tr.points.count - 1) {
-                if PCBAutoLayoutEngine.distToSegment(p: ptMM, a: tr.points[i], b: tr.points[i + 1]) <= max(1.0, tr.widthMM) {
-                    return tr.id
+                if PCBAutoLayoutEngine.distToSegment(p: ptMM, a: tr.points[i], b: tr.points[i + 1]) <= max(0.95, tr.widthMM) {
+                    return tr
                 }
             }
         }
         return nil
     }
 
-    // MARK: - Retina CAD Drawing
+    private func hitTestVia(at ptMM: PCBPointMM) -> PCBVia? {
+        for via in store.pcbLayout.vias.reversed() {
+            if hypot(ptMM.x - via.xMM, ptMM.y - via.yMM) <= max(1.1, via.outerMM) {
+                return via
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Retina Pro CAD Drawing
 
     private func drawBoardSubstrate(in context: inout GraphicsContext, geom: PCBGeometry) {
         let r = CGFloat(store.pcbLayout.cornerRadiusMM) * geom.pxPerMM
@@ -656,11 +1312,24 @@ struct PCBLayoutCanvasView: View {
 
         let boardColor: Color = realisticPreview
             ? store.pcbLayout.solderMask.color
-            : Color(red: 0.055, green: 0.072, blue: 0.085)
+            : Color(red: 0.052, green: 0.068, blue: 0.082)
         context.fill(Path(roundedRect: rect, cornerRadius: r), with: .color(boardColor))
+
+        // Subtle board-edge keepout guide line in CAD mode
+        if !realisticPreview {
+            let edgeInset = CGFloat(store.pcbLayout.designRules.edgeClearanceMM) * geom.pxPerMM
+            if rect.width > edgeInset * 2.5 && rect.height > edgeInset * 2.5 {
+                context.stroke(
+                    Path(roundedRect: rect.insetBy(dx: edgeInset, dy: edgeInset), cornerRadius: max(1, r - edgeInset)),
+                    with: .color(Color(red: 0.96, green: 0.80, blue: 0.25).opacity(0.18)),
+                    style: StrokeStyle(lineWidth: 0.8, dash: [3, 4])
+                )
+            }
+        }
+
         context.stroke(
             Path(roundedRect: rect, cornerRadius: r),
-            with: .color(realisticPreview ? Color(red: 0.85, green: 0.72, blue: 0.34).opacity(0.65) : Color(red: 0.96, green: 0.80, blue: 0.25)),
+            with: .color(realisticPreview ? Color(red: 0.85, green: 0.72, blue: 0.34).opacity(0.68) : Color(red: 0.96, green: 0.80, blue: 0.25)),
             lineWidth: 1.8
         )
 
@@ -685,14 +1354,16 @@ struct PCBLayoutCanvasView: View {
 
     private func drawGridMM(in context: inout GraphicsContext, geom: PCBGeometry) {
         guard !realisticPreview else { return }
-        let stepMM = 2.54
+        let stepMM: Double = geom.pxPerMM >= 16 ? 1.27 : 2.54
         var dots = Path()
         var x = stepMM
         while x < store.pcbLayout.widthMM {
             var y = stepMM
             while y < store.pcbLayout.heightMM {
                 let sp = geom.mmToScreen(PCBPointMM(x: x, y: y))
-                dots.addRect(CGRect(x: sp.x - 0.6, y: sp.y - 0.6, width: 1.2, height: 1.2))
+                if sp.x >= rulerThickness && sp.y >= rulerThickness && sp.x <= geom.canvasSize.width && sp.y <= geom.canvasSize.height {
+                    dots.addRect(CGRect(x: sp.x - 0.55, y: sp.y - 0.55, width: 1.1, height: 1.1))
+                }
                 y += stepMM
             }
             x += stepMM
@@ -700,17 +1371,81 @@ struct PCBLayoutCanvasView: View {
         context.fill(dots, with: .color(.white.opacity(0.14)))
     }
 
-    private func drawGroundPour(in context: inout GraphicsContext, geom: PCBGeometry) {
+    /// Renders B.Cu GND copper pour with realistic clearance anti-pads around non-GND pads/traces
+    /// and 4-spoke thermal relief bridges connecting every GND pad to the pour!
+    private func drawGroundPourWithThermals(in context: inout GraphicsContext, geom: PCBGeometry, netInfo: PhysicalNetInfo) {
         guard store.pcbLayout.groundPourEnabled else { return }
-        let inset = 1.6 * geom.pxPerMM
+        let insetMM = max(1.2, store.pcbLayout.designRules.edgeClearanceMM)
+        let inset = CGFloat(insetMM) * geom.pxPerMM
         let rect = geom.boardRect.insetBy(dx: inset, dy: inset)
+        guard rect.width > 12 && rect.height > 12 else { return }
         let r = max(2, CGFloat(store.pcbLayout.cornerRadiusMM) * geom.pxPerMM - inset)
-        let pourColor = realisticPreview
-            ? Color.white.opacity(0.06)
-            : Color(red: 0.22, green: 0.56, blue: 0.92).opacity(0.11)
-        context.fill(Path(roundedRect: rect, cornerRadius: r), with: .color(pourColor))
+
+        let dimFactor: Double = (!realisticPreview && visibility.dimInactiveLayer && activeLayer != .backCopper) ? 0.50 : 1.0
+        let isGndHighlighted = highlightedNetID != nil && highlightedNetID == netInfo.groundNetID
+        let pourFill: Color = {
+            if realisticPreview { return Color.white.opacity(0.065) }
+            if isGndHighlighted { return Color(red: 0.24, green: 0.78, blue: 1.0).opacity(0.24) }
+            return Color(red: 0.22, green: 0.56, blue: 0.92).opacity(0.14 * dimFactor)
+        }()
+        let boardBg: Color = realisticPreview
+            ? store.pcbLayout.solderMask.color
+            : Color(red: 0.052, green: 0.068, blue: 0.082)
+
+        context.fill(Path(roundedRect: rect, cornerRadius: r), with: .color(pourFill))
         if !realisticPreview {
-            context.stroke(Path(roundedRect: rect, cornerRadius: r), with: .color(Color(red: 0.28, green: 0.62, blue: 0.98).opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
+            context.stroke(
+                Path(roundedRect: rect, cornerRadius: r),
+                with: .color(Color(red: 0.28, green: 0.66, blue: 0.98).opacity(isGndHighlighted ? 0.85 : 0.35 * dimFactor)),
+                style: StrokeStyle(lineWidth: isGndHighlighted ? 1.5 : 1.0, dash: [6, 4])
+            )
+        }
+
+        // Clearance cutouts around non-GND traces on B.Cu
+        let clearancePx = CGFloat(store.pcbLayout.designRules.minClearanceMM * 2.2) * geom.pxPerMM
+        for tr in store.pcbLayout.traces where tr.layer == .backCopper && tr.netID != netInfo.groundNetID && tr.points.count >= 2 {
+            var p = Path()
+            for (i, pt) in tr.points.enumerated() {
+                let sp = geom.mmToScreen(pt)
+                if i == 0 { p.move(to: sp) } else { p.addLine(to: sp) }
+            }
+            let wPx = max(1.8, CGFloat(tr.widthMM) * geom.pxPerMM) + clearancePx
+            context.stroke(p, with: .color(boardBg.opacity(0.88)), style: StrokeStyle(lineWidth: wPx, lineCap: .round, lineJoin: .round))
+        }
+
+        // Clearance anti-pads & 4-spoke thermal relief bridges around pads
+        let compsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
+        let spokeColor = realisticPreview
+            ? Color.white.opacity(0.12)
+            : Color(red: 0.28, green: 0.66, blue: 0.98).opacity(isGndHighlighted ? 0.85 : 0.55 * dimFactor)
+
+        for pl in store.pcbLayout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            var effective = pl
+            if draggingPartID == pl.componentID, let prev = dragPreviewMM {
+                effective.xMM = prev.x; effective.yMM = prev.y
+            }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: effective.footprintStyle)
+            for pad in fp.pads {
+                let touchesBack = !pad.isSMD || effective.side == .back
+                guard touchesBack else { continue }
+                let sp = geom.mmToScreen(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: effective))
+                let antiR = max(4.2, CGFloat(max(pad.padWidthMM, pad.padHeightMM) * 0.5 + store.pcbLayout.designRules.minClearanceMM + 0.25) * geom.pxPerMM)
+                context.fill(Path(ellipseIn: CGRect(x: sp.x - antiR, y: sp.y - antiR, width: antiR * 2, height: antiR * 2)), with: .color(boardBg.opacity(0.92)))
+
+                let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]
+                if let gnd = netInfo.groundNetID, padNet == gnd {
+                    // 4-spoke thermal relief cross connecting GND pad to the copper pour
+                    let spokeLen = antiR + 1.2
+                    let spokeW = max(1.3, 0.35 * geom.pxPerMM)
+                    var spokes = Path()
+                    spokes.move(to: CGPoint(x: sp.x - spokeLen, y: sp.y))
+                    spokes.addLine(to: CGPoint(x: sp.x + spokeLen, y: sp.y))
+                    spokes.move(to: CGPoint(x: sp.x, y: sp.y - spokeLen))
+                    spokes.addLine(to: CGPoint(x: sp.x, y: sp.y + spokeLen))
+                    context.stroke(spokes, with: .color(spokeColor), style: StrokeStyle(lineWidth: spokeW, lineCap: .butt))
+                }
+            }
         }
     }
 
@@ -727,6 +1462,9 @@ struct PCBLayoutCanvasView: View {
                 : Color(red: 0.26, green: 0.64, blue: 0.98)
         }()
 
+        let layerDim: Double = (!realisticPreview && visibility.dimInactiveLayer && layer != activeLayer) ? 0.32 : 1.0
+        let activeNet = highlightedNetID ?? routingNetID
+
         for tr in store.pcbLayout.traces where tr.layer == layer && tr.points.count >= 2 {
             var p = Path()
             for (idx, pt) in tr.points.enumerated() {
@@ -734,25 +1472,41 @@ struct PCBLayoutCanvasView: View {
                 if idx == 0 { p.move(to: sp) } else { p.addLine(to: sp) }
             }
             let wPx = max(1.8, CGFloat(tr.widthMM) * geom.pxPerMM)
+            let isNetHit = activeNet != nil && tr.netID == activeNet
+            let alpha: Double = {
+                if isNetHit { return 1.0 }
+                if activeNet != nil { return 0.22 * layerDim }
+                return layerDim
+            }()
+
             if selectedTraceID == tr.id {
-                context.stroke(p, with: .color(palette.selectionGlow.opacity(0.55)), style: StrokeStyle(lineWidth: wPx + 5, lineCap: .round, lineJoin: .round))
+                context.stroke(p, with: .color(palette.selectionGlow.opacity(0.65)), style: StrokeStyle(lineWidth: wPx + 5.5, lineCap: .round, lineJoin: .round))
+            } else if isNetHit {
+                context.stroke(p, with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.45)), style: StrokeStyle(lineWidth: wPx + 5.0, lineCap: .round, lineJoin: .round))
             }
-            context.stroke(p, with: .color(baseColor), style: StrokeStyle(lineWidth: wPx, lineCap: .round, lineJoin: .round))
+            context.stroke(p, with: .color(baseColor.opacity(alpha)), style: StrokeStyle(lineWidth: wPx, lineCap: .round, lineJoin: .round))
         }
     }
 
     private func drawVias(in context: inout GraphicsContext, geom: PCBGeometry) {
+        let activeNet = highlightedNetID ?? routingNetID
         for via in store.pcbLayout.vias {
             let sp = geom.mmToScreen(PCBPointMM(x: via.xMM, y: via.yMM))
             let outerR = max(3.2, CGFloat(via.outerMM) * 0.5 * geom.pxPerMM)
-            let drillR = max(1.5, CGFloat(via.drillMM) * 0.5 * geom.pxPerMM)
+            let drillR = max(1.4, CGFloat(via.drillMM) * 0.5 * geom.pxPerMM)
+            let isNetHit = activeNet != nil && via.netID == activeNet
+            if isNetHit {
+                let gr = outerR + 3.0
+                context.fill(Path(ellipseIn: CGRect(x: sp.x - gr, y: sp.y - gr, width: gr * 2, height: gr * 2)), with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.50)))
+            }
             context.fill(Path(ellipseIn: CGRect(x: sp.x - outerR, y: sp.y - outerR, width: outerR * 2, height: outerR * 2)), with: .color(Color(red: 0.88, green: 0.74, blue: 0.34)))
             context.fill(Path(ellipseIn: CGRect(x: sp.x - drillR, y: sp.y - drillR, width: drillR * 2, height: drillR * 2)), with: .color(Color(red: 0.06, green: 0.07, blue: 0.09)))
         }
     }
 
-    private func drawFootprints(in context: inout GraphicsContext, geom: PCBGeometry) {
+    private func drawFootprints(in context: inout GraphicsContext, geom: PCBGeometry, netInfo: PhysicalNetInfo) {
         let compsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
+        let activeNet = highlightedNetID ?? routingNetID
 
         for pl in store.pcbLayout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
@@ -762,6 +1516,8 @@ struct PCBLayoutCanvasView: View {
                 effective.yMM = prev.y
             }
 
+            let isBack = effective.side == .back
+            let showSilk = isBack ? visibility.backSilk : visibility.frontSilk
             let fp = PhysicalFootprintLibrary.footprint(for: comp, style: effective.footprintStyle)
             let isSelected = store.snapshot?.selected == comp.id || store.selectedIDs.contains(comp.id)
             let center = geom.mmToScreen(PCBPointMM(x: effective.xMM, y: effective.yMM))
@@ -770,25 +1526,41 @@ struct PCBLayoutCanvasView: View {
             let bh = CGFloat(isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * geom.pxPerMM
             let bodyRect = CGRect(x: center.x - bw * 0.5, y: center.y - bh * 0.5, width: bw, height: bh)
 
-            // Silkscreen courtyard outline
-            if realisticPreview {
-                context.fill(Path(roundedRect: bodyRect, cornerRadius: 3), with: .color(.white.opacity(0.06)))
-            }
-            context.stroke(
-                Path(roundedRect: bodyRect, cornerRadius: 2.5),
-                with: .color(isSelected ? palette.selectionGlow : .white.opacity(realisticPreview ? 0.90 : 0.78)),
-                lineWidth: isSelected ? 1.8 : 1.1
-            )
+            let silkColor: Color = isSelected
+                ? palette.selectionGlow
+                : (isBack ? Color(red: 0.42, green: 0.90, blue: 0.88).opacity(0.82) : Color.white.opacity(realisticPreview ? 0.90 : 0.80))
 
-            // Gold ENIG pads + drills
+            if visibility.courtyards || isSelected {
+                if realisticPreview {
+                    context.fill(Path(roundedRect: bodyRect, cornerRadius: 3), with: .color(.white.opacity(isBack ? 0.03 : 0.06)))
+                }
+                let style = isBack && !isSelected
+                    ? StrokeStyle(lineWidth: 1.0, dash: [4, 3])
+                    : StrokeStyle(lineWidth: isSelected ? 1.8 : 1.1)
+                context.stroke(Path(roundedRect: bodyRect, cornerRadius: 2.5), with: .color(silkColor), style: style)
+            }
+
+            // Gold ENIG pads + drills + pin micro-labels
             for pad in fp.pads {
                 let pt = geom.mmToScreen(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: effective))
                 let pw = max(5.0, CGFloat(pad.padWidthMM) * geom.pxPerMM)
                 let ph = max(5.0, CGFloat(pad.padHeightMM) * geom.pxPerMM)
                 let pr = CGRect(x: pt.x - pw * 0.5, y: pt.y - ph * 0.5, width: pw, height: ph)
-                let padColor = pad.isSMD
-                    ? Color(red: 0.90, green: 0.74, blue: 0.34)
-                    : Color(red: 0.88, green: 0.72, blue: 0.30)
+
+                let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]
+                let isNetHit = activeNet != nil && padNet == activeNet
+
+                if isNetHit {
+                    let halo = pr.insetBy(dx: -3.2, dy: -3.2)
+                    context.fill(Path(ellipseIn: halo), with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.55)))
+                }
+
+                let padColor: Color = {
+                    if isNetHit { return Color(red: 0.35, green: 0.98, blue: 0.90) }
+                    if pad.isSMD && isBack { return Color(red: 0.52, green: 0.78, blue: 0.92) }
+                    return Color(red: 0.88, green: 0.72, blue: 0.30)
+                }()
+
                 if pad.isSquare || pad.isSMD {
                     context.fill(Path(roundedRect: pr, cornerRadius: pad.isSMD ? 1.5 : 1.0), with: .color(padColor))
                 } else {
@@ -798,44 +1570,252 @@ struct PCBLayoutCanvasView: View {
                     let dr = max(2.2, CGFloat(pad.drillMM) * geom.pxPerMM)
                     context.fill(Path(ellipseIn: CGRect(x: pt.x - dr * 0.5, y: pt.y - dr * 0.5, width: dr, height: dr)), with: .color(Color(red: 0.07, green: 0.08, blue: 0.10)))
                 }
+
+                // Pad pin / terminal micro-label when zoomed in
+                if !realisticPreview && visibility.padLabels && geom.pxPerMM >= 8.5 {
+                    let shortLabel = shortPinLabel(pad.terminalName, pinNum: pad.pinNumber)
+                    context.draw(
+                        Text(shortLabel)
+                            .font(.system(size: min(9.5, max(7.0, geom.pxPerMM * 0.68)), weight: .bold, design: .monospaced))
+                            .foregroundStyle(isNetHit ? Color.black : Color.white.opacity(0.86)),
+                        at: CGPoint(x: pt.x, y: pt.y + ph * 0.5 + 5.5),
+                        anchor: .center
+                    )
+                }
             }
 
-            // Crisp silkscreen reference designator
-            context.draw(
-                Text(comp.id)
-                    .font(.system(size: max(8.5, min(12, geom.pxPerMM * 1.15)), weight: .bold, design: .monospaced))
-                    .foregroundStyle(isSelected ? palette.selectionGlow : .white.opacity(0.92)),
-                at: CGPoint(x: center.x, y: bodyRect.minY - 5),
-                anchor: .bottom
-            )
+            // Silkscreen reference designator (tagged [B] when mounted on Back side)
+            if showSilk {
+                let refLabel = isBack ? "\(comp.id) [B]" : comp.id
+                context.draw(
+                    Text(refLabel)
+                        .font(.system(size: max(8.5, min(12.5, geom.pxPerMM * 1.1)), weight: .bold, design: .monospaced))
+                        .foregroundStyle(silkColor),
+                    at: CGPoint(x: center.x, y: bodyRect.minY - 4),
+                    anchor: .bottom
+                )
+            }
+        }
+    }
+
+    private func shortPinLabel(_ name: String, pinNum: Int) -> String {
+        switch name.lowercased() {
+        case "positive", "vcc", "vdd": return "+"
+        case "negative", "gnd", "vss": return "−"
+        case "anode": return "A"
+        case "cathode": return "K"
+        case "base": return "B"
+        case "collector": return "C"
+        case "emitter": return "E"
+        case "gate": return "G"
+        case "drain": return "D"
+        case "source": return "S"
+        case "wiper": return "W"
+        case "out", "output": return "O"
+        case "in", "input": return "I"
+        default:
+            return name.count <= 3 ? name.uppercased() : "\(pinNum)"
         }
     }
 
     private func drawRatsnest(in context: inout GraphicsContext, geom: PCBGeometry) {
+        let activeNet = highlightedNetID ?? routingNetID
         for wire in ratsnest {
+            let isHit = activeNet != nil && wire.netID == activeNet
             var p = Path()
             p.move(to: geom.mmToScreen(wire.from))
             p.addLine(to: geom.mmToScreen(wire.to))
-            context.stroke(p, with: .color(Color(red: 0.98, green: 0.86, blue: 0.34).opacity(0.72)), style: StrokeStyle(lineWidth: 1.1, dash: [4, 4]))
+            let color: Color = isHit
+                ? Color(red: 0.25, green: 0.94, blue: 0.88)
+                : Color(red: 0.98, green: 0.86, blue: 0.34).opacity(activeNet != nil ? 0.22 : 0.72)
+            context.stroke(p, with: .color(color), style: StrokeStyle(lineWidth: isHit ? 1.8 : 1.05, dash: [4, 4]))
         }
     }
 
-    private func drawActiveRoutePreview(in context: inout GraphicsContext, geom: PCBGeometry) {
+    private func drawActiveRoutePreview(
+        in context: inout GraphicsContext,
+        geom: PCBGeometry,
+        snapPad: PCBPointMM?,
+        hasClash: Bool
+    ) {
         guard activeTool == .route, !routingPoints.isEmpty else { return }
+        let pts = activeRouteSegments
+        guard pts.count >= 2 else { return }
+
         var p = Path()
-        for (i, pt) in routingPoints.enumerated() {
+        for (i, pt) in pts.enumerated() {
             let sp = geom.mmToScreen(pt)
             if i == 0 { p.move(to: sp) } else { p.addLine(to: sp) }
         }
-        if let h = hoverMM {
-            p.addLine(to: geom.mmToScreen(h))
+        let color: Color = hasClash
+            ? Color(red: 1.0, green: 0.22, blue: 0.24)
+            : (activeLayer == .frontCopper ? Color(red: 0.98, green: 0.38, blue: 0.34) : Color(red: 0.32, green: 0.70, blue: 1.0))
+        let w = max(2.2, CGFloat(store.pcbLayout.defaultTraceWidthMM) * geom.pxPerMM)
+
+        // Clearance halo envelope around preview trace
+        let clearEnv = w + CGFloat(store.pcbLayout.designRules.minClearanceMM * 2.0) * geom.pxPerMM
+        context.stroke(p, with: .color(color.opacity(hasClash ? 0.28 : 0.14)), style: StrokeStyle(lineWidth: clearEnv, lineCap: .round, lineJoin: .round))
+        context.stroke(p, with: .color(color.opacity(0.95)), style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round))
+
+        // Magnetic same-net pad bullseye target
+        if let pad = snapPad {
+            let sp = geom.mmToScreen(pad)
+            let r1: CGFloat = max(7.0, geom.pxPerMM * 1.15)
+            context.stroke(Path(ellipseIn: CGRect(x: sp.x - r1, y: sp.y - r1, width: r1 * 2, height: r1 * 2)), with: .color(Color(red: 0.20, green: 0.94, blue: 0.56)), lineWidth: 2.0)
         }
-        let color = activeLayer == .frontCopper ? Color(red: 0.96, green: 0.36, blue: 0.32) : Color(red: 0.32, green: 0.68, blue: 1.0)
-        let w = max(2.0, CGFloat(store.pcbLayout.defaultTraceWidthMM) * geom.pxPerMM)
-        context.stroke(p, with: .color(color.opacity(0.9)), style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round))
     }
 
-    // MARK: - Board Millimeter Geometry
+    private func drawDRCMarkers(in context: inout GraphicsContext, geom: PCBGeometry, violations: [PCBDrcViolation]) {
+        guard !realisticPreview else { return }
+        for v in violations {
+            guard let loc = v.locationMM else { continue }
+            let sp = geom.mmToScreen(loc)
+            let isFocused = focusedDRCLocation == loc
+            let color = v.severity == "error" ? palette.danger : palette.warning
+            let r: CGFloat = isFocused ? 11.0 : 7.0
+            let circle = Path(ellipseIn: CGRect(x: sp.x - r, y: sp.y - r, width: r * 2, height: r * 2))
+            context.fill(circle, with: .color(color.opacity(isFocused ? 0.30 : 0.18)))
+            context.stroke(circle, with: .color(color), lineWidth: isFocused ? 2.2 : 1.5)
+
+            var cross = Path()
+            let d = r * 0.55
+            cross.move(to: CGPoint(x: sp.x - d, y: sp.y - d))
+            cross.addLine(to: CGPoint(x: sp.x + d, y: sp.y + d))
+            cross.move(to: CGPoint(x: sp.x + d, y: sp.y - d))
+            cross.addLine(to: CGPoint(x: sp.x - d, y: sp.y + d))
+            context.stroke(cross, with: .color(color), lineWidth: 1.5)
+        }
+    }
+
+    private func drawMeasureCaliper(in context: inout GraphicsContext, geom: PCBGeometry) {
+        guard let aMM = measureStartMM, let bMM = measureEndMM else { return }
+        let a = geom.mmToScreen(aMM)
+        let b = geom.mmToScreen(bMM)
+        let cyan = Color(red: 0.25, green: 0.92, blue: 0.96)
+
+        // Orthogonal ΔX / ΔY reference legs
+        var legs = Path()
+        legs.move(to: a)
+        legs.addLine(to: CGPoint(x: b.x, y: a.y))
+        legs.addLine(to: b)
+        context.stroke(legs, with: .color(cyan.opacity(0.38)), style: StrokeStyle(lineWidth: 1.0, dash: [4, 3]))
+
+        // Main Euclidean caliper line
+        var line = Path()
+        line.move(to: a)
+        line.addLine(to: b)
+        context.stroke(line, with: .color(cyan), lineWidth: 1.8)
+
+        // Endpoint circles
+        for pt in [a, b] {
+            context.fill(Path(ellipseIn: CGRect(x: pt.x - 3.5, y: pt.y - 3.5, width: 7, height: 7)), with: .color(cyan))
+        }
+
+        // Midpoint distance badge
+        let distMM = hypot(bMM.x - aMM.x, bMM.y - aMM.y)
+        let mid = CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 - 12)
+        context.draw(
+            Text(String(format: "%.2f mm", distMM))
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(cyan),
+            at: mid,
+            anchor: .center
+        )
+    }
+
+    private func drawMillimeterRulers(in context: inout GraphicsContext, geom: PCBGeometry) {
+        let rt = rulerThickness
+        let w = geom.canvasSize.width
+        let h = geom.canvasSize.height
+        let bg = palette.sidebarBackground.opacity(0.92)
+        let tickColor = Color.secondary.opacity(0.65)
+
+        // Top & left strips + corner square
+        context.fill(Path(CGRect(x: 0, y: 0, width: w, height: rt)), with: .color(bg))
+        context.fill(Path(CGRect(x: 0, y: rt, width: rt, height: max(0, h - rt))), with: .color(bg))
+        context.stroke(Path { p in
+            p.move(to: CGPoint(x: 0, y: rt)); p.addLine(to: CGPoint(x: w, y: rt))
+            p.move(to: CGPoint(x: rt, y: 0)); p.addLine(to: CGPoint(x: rt, y: h))
+        }, with: .color(palette.borderSubtle), lineWidth: 1)
+
+        context.draw(
+            Text("mm").font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundStyle(.secondary),
+            at: CGPoint(x: rt * 0.5, y: rt * 0.5),
+            anchor: .center
+        )
+
+        let majorMM: Double = geom.pxPerMM >= 11 ? 5.0 : (geom.pxPerMM >= 5 ? 10.0 : 20.0)
+        let minorMM: Double = majorMM / 5.0
+
+        // Horizontal X ruler
+        let startXMM = floor(Double((rt - geom.boardRect.minX) / geom.pxPerMM) / minorMM) * minorMM
+        let endXMM = ceil(Double((w - geom.boardRect.minX) / geom.pxPerMM) / minorMM) * minorMM
+        var xMM = startXMM
+        var xTicks = Path()
+        while xMM <= endXMM {
+            let sx = geom.boardRect.minX + CGFloat(xMM) * geom.pxPerMM
+            if sx >= rt && sx <= w {
+                let isMajor = abs(xMM.truncatingRemainder(dividingBy: majorMM)) < 0.01
+                let len: CGFloat = isMajor ? 8 : 4
+                xTicks.move(to: CGPoint(x: sx, y: rt - len))
+                xTicks.addLine(to: CGPoint(x: sx, y: rt))
+                if isMajor {
+                    context.draw(
+                        Text("\(Int(xMM.rounded()))")
+                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary),
+                        at: CGPoint(x: sx + 2, y: 3),
+                        anchor: .topLeading
+                    )
+                }
+            }
+            xMM += minorMM
+        }
+        context.stroke(xTicks, with: .color(tickColor), lineWidth: 0.8)
+
+        // Vertical Y ruler
+        let startYMM = floor(Double((rt - geom.boardRect.minY) / geom.pxPerMM) / minorMM) * minorMM
+        let endYMM = ceil(Double((h - geom.boardRect.minY) / geom.pxPerMM) / minorMM) * minorMM
+        var yMM = startYMM
+        var yTicks = Path()
+        while yMM <= endYMM {
+            let sy = geom.boardRect.minY + CGFloat(yMM) * geom.pxPerMM
+            if sy >= rt && sy <= h {
+                let isMajor = abs(yMM.truncatingRemainder(dividingBy: majorMM)) < 0.01
+                let len: CGFloat = isMajor ? 8 : 4
+                yTicks.move(to: CGPoint(x: rt - len, y: sy))
+                yTicks.addLine(to: CGPoint(x: rt, y: sy))
+                if isMajor {
+                    context.draw(
+                        Text("\(Int(yMM.rounded()))")
+                            .font(.system(size: 8, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.secondary),
+                        at: CGPoint(x: 2, y: sy + 2),
+                        anchor: .topLeading
+                    )
+                }
+            }
+            yMM += minorMM
+        }
+        context.stroke(yTicks, with: .color(tickColor), lineWidth: 0.8)
+
+        // Live cyan cursor hairlines on both rulers
+        if let hover = hoverMM {
+            let sp = geom.mmToScreen(hover)
+            var hair = Path()
+            if sp.x >= rt && sp.x <= w {
+                hair.move(to: CGPoint(x: sp.x, y: 0))
+                hair.addLine(to: CGPoint(x: sp.x, y: rt))
+            }
+            if sp.y >= rt && sp.y <= h {
+                hair.move(to: CGPoint(x: 0, y: sp.y))
+                hair.addLine(to: CGPoint(x: rt, y: sp.y))
+            }
+            context.stroke(hair, with: .color(palette.accent), lineWidth: 1.5)
+        }
+    }
+
+    // MARK: - Board Millimeter Geometry (with Pan, Zoom & Ruler Offset)
 
     private struct PCBGeometry {
         let canvasSize: CGSize
@@ -844,16 +1824,19 @@ struct PCBLayoutCanvasView: View {
         let pxPerMM: CGFloat
         let boardRect: CGRect
 
-        init(canvasSize: CGSize, boardW: Double, boardH: Double) {
+        init(canvasSize: CGSize, boardW: Double, boardH: Double, zoom: CGFloat, panMM: PCBPointMM, rulerInset: CGFloat) {
             self.canvasSize = canvasSize
             self.boardW = max(20, boardW)
             self.boardH = max(20, boardH)
-            let availW = max(200, canvasSize.width - 88)
-            let availH = max(160, canvasSize.height - 96)
-            self.pxPerMM = min(availW / CGFloat(self.boardW), availH / CGFloat(self.boardH), 14.0)
+            let availW = max(200, canvasSize.width - rulerInset - 88)
+            let availH = max(160, canvasSize.height - rulerInset - 96)
+            let basePxPerMM = min(availW / CGFloat(self.boardW), availH / CGFloat(self.boardH), 14.0)
+            self.pxPerMM = basePxPerMM * zoom
             let rw = CGFloat(self.boardW) * pxPerMM
             let rh = CGFloat(self.boardH) * pxPerMM
-            self.boardRect = CGRect(x: (canvasSize.width - rw) * 0.5, y: (canvasSize.height - rh) * 0.5, width: rw, height: rh)
+            let cx = rulerInset + (canvasSize.width - rulerInset) * 0.5 + CGFloat(panMM.x) * pxPerMM
+            let cy = rulerInset + (canvasSize.height - rulerInset) * 0.5 + CGFloat(panMM.y) * pxPerMM
+            self.boardRect = CGRect(x: cx - rw * 0.5, y: cy - rh * 0.5, width: rw, height: rh)
         }
 
         func mmToScreen(_ pt: PCBPointMM) -> CGPoint {

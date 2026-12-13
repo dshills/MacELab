@@ -1026,9 +1026,9 @@ final class MacELabTests: XCTestCase {
         let md = SmartBOMGenerator.markdown(title: "LED Circuit", rows: bomRows)
         XCTAssertTrue(md.contains("# Bill of Materials"))
 
-        // 7. Gerber RS-274X + Excellon Drill + Pure-Swift ZIP + 1:1 True-Scale PDF
+        // 7. Gerber RS-274X + Excellon Drill + Pick-and-Place CPL + Pure-Swift ZIP + 1:1 True-Scale PDF
         let gerberBundle = ManufacturingExporter.generateGerbers(title: "LED", layout: routedPCB, snapshot: store.snapshot)
-        XCTAssertEqual(gerberBundle.files.count, 9)
+        XCTAssertEqual(gerberBundle.files.count, 11)
         let fCuText = String(decoding: try XCTUnwrap(gerberBundle.files.first(where: { $0.name == "F_Cu.gbr" })?.data), as: UTF8.self)
         XCTAssertTrue(fCuText.contains("%FSLAX46Y46*%"))
         XCTAssertTrue(fCuText.contains("M02*"))
@@ -1047,5 +1047,133 @@ final class MacELabTests: XCTestCase {
         PhysicalLayoutStorage.save(bundle: bundle, key: "test_led", dataDirectory: tmpDir)
         let loaded = PhysicalLayoutStorage.load(key: "test_led", dataDirectory: tmpDir)
         XCTAssertEqual(loaded?.pcb.traces.count, routedPCB.traces.count)
+    }
+
+    /// Professional-Grade PCB CAD Verification:
+    /// True 45° miter geometry & clash detection, 2-layer obstacle-aware A* auto-router,
+    /// Front/Back side flip & pad mirroring, per-side courtyard DRC, PCB undo/redo,
+    /// Design Rules enforcement, GND copper pour Gerbers (G36*/G37*), B_SilkS.gbr, and PickAndPlace.csv.
+    @MainActor
+    func testProPCBAStarRouter45MiterFlipSideRulesAndCPL() async throws {
+        // 1. True 45° Miter elbow geometry
+        let a = PCBPointMM(x: 10, y: 10)
+        let b = PCBPointMM(x: 20, y: 14)
+        let segH = PCB45Miter.segments(from: a, to: b, horizontalFirst: true)
+        XCTAssertEqual(segH.count, 3)
+        XCTAssertEqual(segH[1].x, 16, accuracy: 0.001)
+        XCTAssertEqual(segH[1].y, 10, accuracy: 0.001)
+        // Diagonal leg must be exact 45° (|dx| == |dy|)
+        XCTAssertEqual(abs(segH[2].x - segH[1].x), abs(segH[2].y - segH[1].y), accuracy: 0.001)
+
+        let segD = PCB45Miter.segments(from: a, to: b, horizontalFirst: false)
+        XCTAssertEqual(segD.count, 3)
+        XCTAssertEqual(segD[1].x, 14, accuracy: 0.001)
+        XCTAssertEqual(segD[1].y, 14, accuracy: 0.001)
+
+        // 2. Live clearance clash detector
+        var clashLayout = PCBLayout()
+        clashLayout.designRules = .standardFab
+        clashLayout.traces = [
+            PCBTrace(id: "T1", netID: "NET_A", layer: .frontCopper, widthMM: 0.35, points: [
+                PCBPointMM(x: 15, y: 5), PCBPointMM(x: 15, y: 25)
+            ])
+        ]
+        // Crossing different-net trace on same layer -> clash
+        XCTAssertTrue(PCB45Miter.hasClearanceConflict(
+            points: [PCBPointMM(x: 10, y: 15), PCBPointMM(x: 20, y: 15)],
+            layer: .frontCopper, widthMM: 0.35, netID: "NET_B", layout: clashLayout, snapshot: nil
+        ))
+        // Different layer (B.Cu) -> no clash
+        XCTAssertFalse(PCB45Miter.hasClearanceConflict(
+            points: [PCBPointMM(x: 10, y: 15), PCBPointMM(x: 20, y: 15)],
+            layer: .backCopper, widthMM: 0.35, netID: "NET_B", layout: clashLayout, snapshot: nil
+        ))
+        // Same net -> no clash
+        XCTAssertFalse(PCB45Miter.hasClearanceConflict(
+            points: [PCBPointMM(x: 10, y: 15), PCBPointMM(x: 20, y: 15)],
+            layer: .frontCopper, widthMM: 0.35, netID: "NET_A", layout: clashLayout, snapshot: nil
+        ))
+
+        // 3. Front vs Back pad mirroring math
+        let testPad = FootprintPad(terminalName: "1", pinNumber: 1, xMM: 5.0, yMM: 1.0, drillMM: 0.8, padWidthMM: 1.7, padHeightMM: 1.7, isSquare: false, isSMD: false)
+        let frontPl = PCBPlacement(componentID: "R1", xMM: 20, yMM: 20, rotationDeg: 0, footprintStyle: .tht, side: .front)
+        let backPl = PCBPlacement(componentID: "R1", xMM: 20, yMM: 20, rotationDeg: 0, footprintStyle: .tht, side: .back)
+        XCTAssertEqual(PhysicalNetlistHelper.padWorldPosition(pad: testPad, placement: frontPl).x, 25.0, accuracy: 0.001)
+        XCTAssertEqual(PhysicalNetlistHelper.padWorldPosition(pad: testPad, placement: backPl).x, 15.0, accuracy: 0.001)
+
+        // 4. Live engine checks: A* obstacle-avoidance routing, per-side courtyard DRC, undo/redo, Design Rules, Gerbers & CPL
+        let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-pro-pcb-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        // Auto-route both RC and 555-flasher with 2-layer obstacle-aware A* router
+        for exID in ["rc", "555-flasher"] {
+            _ = await store.runCommand("example.load", params: ["id": .string(exID), "discard_changes": .bool(true)])
+            store.autoPlacePCB()
+            store.autoRoutePCB()
+            let remaining = PCBAutoLayoutEngine.computeRatsnest(layout: store.pcbLayout, snapshot: store.snapshot)
+            XCTAssertTrue(remaining.isEmpty, "A* router should leave 0 unrouted airwires on \(exID), got \(remaining.count)")
+            let drc = PCBDrcEngine.runDRC(layout: store.pcbLayout, snapshot: store.snapshot)
+            let copperErrors = drc.filter { $0.code == "copper-clearance" || $0.code == "pad-clearance" }
+            XCTAssertTrue(copperErrors.isEmpty, "A* router should avoid copper/pad clearance clashes on \(exID), got: \(copperErrors.map(\.title))")
+        }
+
+        // PCB Undo / Redo & Front/Back Side Flip + Per-Side Courtyard DRC
+        let firstID = try XCTUnwrap(store.pcbLayout.placements.first?.componentID)
+        let secondID = try XCTUnwrap(store.pcbLayout.placements.dropFirst().first?.componentID)
+        let origPos = PCBPointMM(x: store.pcbLayout.placements[0].xMM, y: store.pcbLayout.placements[0].yMM)
+
+        // Move second part on top of first part (same side -> overlap DRC)
+        store.movePCBPart(componentID: secondID, to: origPos)
+        XCTAssertTrue(store.canUndoPCB)
+        let overlapSameSide = PCBDrcEngine.runDRC(layout: store.pcbLayout, snapshot: store.snapshot)
+        XCTAssertTrue(overlapSameSide.contains(where: { $0.code == "courtyard-overlap" }), "Overlapping parts on Front side must trigger courtyard-overlap DRC")
+
+        // Flip second part to Back side -> same XY on opposite sides is now allowed!
+        store.flipPCBSide(componentID: secondID)
+        XCTAssertEqual(store.pcbLayout.placements.first(where: { $0.componentID == secondID })?.side, .back)
+        let overlapOppositeSides = PCBDrcEngine.runDRC(layout: store.pcbLayout, snapshot: store.snapshot)
+        XCTAssertFalse(
+            overlapOppositeSides.contains(where: { $0.code == "courtyard-overlap" && $0.title.contains(firstID) && $0.title.contains(secondID) }),
+            "Components on opposite sides (Front vs Back) must not trigger same-side courtyard overlap"
+        )
+
+        // Undo flip -> back to front; Redo flip -> back to back
+        store.undoPCB()
+        XCTAssertEqual(store.pcbLayout.placements.first(where: { $0.componentID == secondID })?.side, .front)
+        XCTAssertTrue(store.canRedoPCB)
+        store.redoPCB()
+        XCTAssertEqual(store.pcbLayout.placements.first(where: { $0.componentID == secondID })?.side, .back)
+
+        // Design Rules enforcement: adding a trace narrower than Beginner Safe (0.25 mm) must trigger min-trace-width error
+        store.updatePCBDesignRules(.beginnerSafe)
+        store.pcbLayout.traces.append(PCBTrace(id: "T_THIN", netID: "TEST", layer: .frontCopper, widthMM: 0.12, points: [PCBPointMM(x: 20, y: 20), PCBPointMM(x: 25, y: 20)]))
+        let ruleDrc = PCBDrcEngine.runDRC(layout: store.pcbLayout, snapshot: store.snapshot)
+        XCTAssertTrue(ruleDrc.contains(where: { $0.code == "min-trace-width" }), "Trace narrower than designRules.minTraceWidthMM must trigger min-trace-width DRC")
+
+        // Manufacturing package checks: B_Cu G36*/G37* copper pour, B_SilkS.gbr, and PickAndPlace.csv (with top & bottom rows)
+        let bundle = ManufacturingExporter.generateGerbers(title: "ProPCB", layout: store.pcbLayout, snapshot: store.snapshot)
+        XCTAssertEqual(bundle.files.count, 11)
+        let bCu = String(decoding: try XCTUnwrap(bundle.files.first(where: { $0.name == "B_Cu.gbr" })?.data), as: UTF8.self)
+        XCTAssertTrue(bCu.contains("G36*") && bCu.contains("G37*"), "B_Cu.gbr must emit RS-274X copper pour region G36*..G37* when groundPourEnabled is true")
+        let bSilk = String(decoding: try XCTUnwrap(bundle.files.first(where: { $0.name == "B_SilkS.gbr" })?.data), as: UTF8.self)
+        XCTAssertTrue(bSilk.contains("M02*"), "B_SilkS.gbr must be emitted as valid Gerber")
+        let cpl = String(decoding: try XCTUnwrap(bundle.files.first(where: { $0.name == "PickAndPlace.csv" })?.data), as: UTF8.self)
+        XCTAssertTrue(cpl.contains("Designator,Val,Package,Mid X,Mid Y,Rotation,Layer"))
+        XCTAssertTrue(cpl.contains(",top"), "PickAndPlace.csv should include top-side placements")
+        XCTAssertTrue(cpl.contains(",bottom"), "PickAndPlace.csv should include bottom-side placements after flip")
     }
 }

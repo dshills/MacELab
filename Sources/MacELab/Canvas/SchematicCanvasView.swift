@@ -2296,7 +2296,7 @@ private struct PartCanvasDropDelegate: DropDelegate {
 }
 
 /// AppKit bridge for smooth trackpad scroll-pan, Cmd/Option-wheel zoom, and right-click target capture.
-private struct ScrollWheelZoomPanCatcher: NSViewRepresentable {
+struct ScrollWheelZoomPanCatcher: NSViewRepresentable {
     let onScroll: (CGFloat, CGFloat, Bool, CGPoint) -> Void
     let onRightClick: (CGPoint) -> Void
 

@@ -559,6 +559,36 @@ enum SolderMaskFinish: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum PCBBoardSide: String, Codable, CaseIterable, Identifiable, Sendable {
+    case front = "Front"
+    case back = "Back"
+    var id: String { rawValue }
+}
+
+struct PCBDesignRules: Codable, Equatable, Sendable {
+    var minTraceWidthMM: Double = 0.20
+    var minClearanceMM: Double = 0.20
+    var minViaDrillMM: Double = 0.30
+    var minViaOuterMM: Double = 0.70
+    var edgeClearanceMM: Double = 1.50
+
+    static let beginnerSafe = PCBDesignRules(minTraceWidthMM: 0.25, minClearanceMM: 0.25, minViaDrillMM: 0.40, minViaOuterMM: 0.85, edgeClearanceMM: 2.0)
+    static let standardFab  = PCBDesignRules(minTraceWidthMM: 0.20, minClearanceMM: 0.20, minViaDrillMM: 0.30, minViaOuterMM: 0.70, edgeClearanceMM: 1.5)
+    static let highDensity  = PCBDesignRules(minTraceWidthMM: 0.13, minClearanceMM: 0.13, minViaDrillMM: 0.25, minViaOuterMM: 0.55, edgeClearanceMM: 1.0)
+}
+
+struct PCBLayerVisibility: Equatable, Sendable {
+    var frontCopper = true
+    var backCopper = true
+    var frontSilk = true
+    var backSilk = true
+    var courtyards = true
+    var groundPour = true
+    var ratsnest = true
+    var padLabels = true
+    var dimInactiveLayer = true
+}
+
 struct PCBPointMM: Codable, Equatable, Hashable, Sendable {
     var x: Double
     var y: Double
@@ -571,6 +601,26 @@ struct PCBPlacement: Codable, Identifiable, Equatable, Sendable {
     var yMM: Double
     var rotationDeg: Int
     var footprintStyle: FootprintStyle
+    var side: PCBBoardSide
+
+    init(componentID: String, xMM: Double, yMM: Double, rotationDeg: Int, footprintStyle: FootprintStyle, side: PCBBoardSide = .front) {
+        self.componentID = componentID
+        self.xMM = xMM
+        self.yMM = yMM
+        self.rotationDeg = rotationDeg
+        self.footprintStyle = footprintStyle
+        self.side = side
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        componentID = try c.decode(String.self, forKey: .componentID)
+        xMM = try c.decode(Double.self, forKey: .xMM)
+        yMM = try c.decode(Double.self, forKey: .yMM)
+        rotationDeg = try c.decode(Int.self, forKey: .rotationDeg)
+        footprintStyle = try c.decode(FootprintStyle.self, forKey: .footprintStyle)
+        side = try c.decodeIfPresent(PCBBoardSide.self, forKey: .side) ?? .front
+    }
 }
 
 struct PCBTrace: Codable, Identifiable, Equatable, Sendable {
@@ -579,6 +629,15 @@ struct PCBTrace: Codable, Identifiable, Equatable, Sendable {
     var layer: PCBLayer
     var widthMM: Double
     var points: [PCBPointMM]
+
+    var lengthMM: Double {
+        guard points.count >= 2 else { return 0 }
+        var total = 0.0
+        for i in 0..<(points.count - 1) {
+            total += hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y)
+        }
+        return total
+    }
 }
 
 struct PCBVia: Codable, Identifiable, Equatable, Sendable {
@@ -599,10 +658,30 @@ struct PCBLayout: Codable, Equatable, Sendable {
     var solderMask: SolderMaskFinish = .apolloTeal
     var defaultTraceWidthMM: Double = 0.35
     var gridMM: Double = 1.27
+    var designRules: PCBDesignRules = .standardFab
     var placements: [PCBPlacement] = []
     var traces: [PCBTrace] = []
     var vias: [PCBVia] = []
     var circuitSignature: String = ""
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        widthMM = try c.decodeIfPresent(Double.self, forKey: .widthMM) ?? 80.0
+        heightMM = try c.decodeIfPresent(Double.self, forKey: .heightMM) ?? 55.0
+        cornerRadiusMM = try c.decodeIfPresent(Double.self, forKey: .cornerRadiusMM) ?? 3.0
+        mountingHoles = try c.decodeIfPresent(Bool.self, forKey: .mountingHoles) ?? true
+        groundPourEnabled = try c.decodeIfPresent(Bool.self, forKey: .groundPourEnabled) ?? true
+        solderMask = try c.decodeIfPresent(SolderMaskFinish.self, forKey: .solderMask) ?? .apolloTeal
+        defaultTraceWidthMM = try c.decodeIfPresent(Double.self, forKey: .defaultTraceWidthMM) ?? 0.35
+        gridMM = try c.decodeIfPresent(Double.self, forKey: .gridMM) ?? 1.27
+        designRules = try c.decodeIfPresent(PCBDesignRules.self, forKey: .designRules) ?? .standardFab
+        placements = try c.decodeIfPresent([PCBPlacement].self, forKey: .placements) ?? []
+        traces = try c.decodeIfPresent([PCBTrace].self, forKey: .traces) ?? []
+        vias = try c.decodeIfPresent([PCBVia].self, forKey: .vias) ?? []
+        circuitSignature = try c.decodeIfPresent(String.self, forKey: .circuitSignature) ?? ""
+    }
 }
 
 struct PCBRatsnestLine: Identifiable, Equatable, Sendable {

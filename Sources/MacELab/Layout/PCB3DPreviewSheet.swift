@@ -331,8 +331,10 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         }
 
         func geometrySignature(layout: PCBLayout, components: [ComponentModel]) -> String {
-            let plSig = layout.placements.map { "\($0.componentID):\($0.xMM):\($0.yMM):\($0.rotationDeg):\($0.footprintStyle.rawValue)" }.joined(separator: ";")
-            let trSig = "\(layout.traces.count)-\(layout.vias.count)-\(layout.widthMM)-\(layout.heightMM)-\(layout.mountingHoles)-\(layout.groundPourEnabled)"
+            let plSig = layout.placements.map { "\($0.componentID):\($0.xMM):\($0.yMM):\($0.rotationDeg):\($0.footprintStyle.rawValue):\($0.side.rawValue)" }.joined(separator: ";")
+            let trList = layout.traces.map { "\($0.id):\($0.layer.rawValue):\($0.widthMM):\($0.points.count)" }.joined(separator: ",")
+            let viaList = layout.vias.map { "\($0.id):\($0.xMM):\($0.yMM)" }.joined(separator: ",")
+            let trSig = "\(layout.widthMM)-\(layout.heightMM)-\(layout.mountingHoles)-\(layout.groundPourEnabled)-\(trList)-\(viaList)"
             let compSig = components.map { "\($0.id):\($0.kind):\($0.value ?? 0)" }.joined(separator: ",")
             return "\(trSig)|\(plSig)|\(compSig)"
         }
@@ -438,7 +440,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 for pad in fp.pads {
                     let p = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                     let padH: CGFloat = pad.isSMD ? 0.014 : (thickness + 0.018)
-                    let padZ: CGFloat = pad.isSMD ? (thickness * 0.5 + 0.007) : 0
+                    let smdZ: CGFloat = pl.side == .back ? -(thickness * 0.5 + 0.007) : (thickness * 0.5 + 0.007)
+                    let padZ: CGFloat = pad.isSMD ? smdZ : 0
                     let geom: SCNGeometry = (pad.isSquare || pad.isSMD)
                         ? SCNBox(width: CGFloat(pad.padWidthMM) * s, height: padH, length: CGFloat(pad.padHeightMM) * s, chamferRadius: 0.004)
                         : SCNCylinder(radius: CGFloat(pad.padWidthMM) * 0.5 * s, height: padH)
@@ -449,8 +452,15 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 }
 
                 let compNode = SCNNode()
-                compNode.position = pos(pl.xMM, pl.yMM, z: thickness * 0.5)
-                compNode.eulerAngles = SCNVector3(0, -Float(Double(pl.rotationDeg) * .pi / 180.0), 0)
+                let rad = Float(Double(pl.rotationDeg) * .pi / 180.0)
+                if pl.side == .back {
+                    compNode.position = pos(pl.xMM, pl.yMM, z: -thickness * 0.5)
+                    compNode.simdOrientation = simd_quatf(angle: -rad, axis: SIMD3<Float>(0, 1, 0))
+                        * simd_quatf(angle: Float.pi, axis: SIMD3<Float>(0, 0, 1))
+                } else {
+                    compNode.position = pos(pl.xMM, pl.yMM, z: thickness * 0.5)
+                    compNode.eulerAngles = SCNVector3(0, -rad, 0)
+                }
 
                 switch fp.artwork {
                 case .axialResistor:

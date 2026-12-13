@@ -210,20 +210,39 @@ private struct MacELabCommands: Commands {
 
         // Edit Menu
         CommandGroup(replacing: .undoRedo) {
-            Button("Undo") { store?.undo() }
-                .keyboardShortcut("z", modifiers: .command)
-                .disabled(store?.snapshot?.canUndo != true)
-            Button("Redo") { store?.redo() }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(store?.snapshot?.canRedo != true)
+            Button(store?.canvasMode == .pcb ? "Undo PCB Edit" : "Undo") {
+                if store?.canvasMode == .pcb {
+                    store?.undoPCB()
+                } else {
+                    store?.undo()
+                }
+            }
+            .keyboardShortcut("z", modifiers: .command)
+            .disabled(store?.canvasMode == .pcb ? (store?.canUndoPCB != true) : (store?.snapshot?.canUndo != true))
+
+            Button(store?.canvasMode == .pcb ? "Redo PCB Edit" : "Redo") {
+                if store?.canvasMode == .pcb {
+                    store?.redoPCB()
+                } else {
+                    store?.redo()
+                }
+            }
+            .keyboardShortcut("z", modifiers: [.command, .shift])
+            .disabled(store?.canvasMode == .pcb ? (store?.canRedoPCB != true) : (store?.snapshot?.canRedo != true))
         }
 
         CommandGroup(after: .pasteboard) {
             Divider()
             Button("Duplicate") { store?.duplicateSelected() }
                 .keyboardShortcut("d", modifiers: .command)
-            Button("Rotate 90°") { store?.rotateSelected() }
-                .keyboardShortcut("r", modifiers: .command)
+            Button("Rotate 90°") {
+                if store?.canvasMode == .pcb, let sel = store?.snapshot?.selected, !sel.isEmpty {
+                    store?.rotatePCBPart(componentID: sel)
+                } else {
+                    store?.rotateSelected()
+                }
+            }
+            .keyboardShortcut("r", modifiers: .command)
             Button("Delete Selected") { store?.deleteSelected() }
             Divider()
             Button("Find in Project…") { store?.activeModal = .findInProject }
