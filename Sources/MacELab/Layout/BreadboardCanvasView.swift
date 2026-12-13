@@ -65,11 +65,12 @@ struct BreadboardCanvasView: View {
                         hoverStripPill(hole: hole, at: pt, canvasSize: geo.size)
                     }
 
-                    // Top-left live wiring check status badge
+                    // Top-left live wiring check status badge + Top-right Bench Controls HUD
                     VStack {
                         HStack(alignment: .top) {
                             wiringCheckBanner
                             Spacer()
+                            LiveHardwareBenchHUD(store: store, palette: palette)
                         }
                         .padding(12)
                         Spacer()
@@ -732,7 +733,7 @@ struct BreadboardCanvasView: View {
                 }
                 context.stroke(Path(ellipseIn: rect), with: .color(.black.opacity(0.35)), lineWidth: 1.1)
 
-            case .dipIC, .sevenSegment:
+            case .dipIC:
                 let boxW = max(geom.pitch * 2.2, (maxX - minX) + geom.pitch * 0.9)
                 let boxH = max(geom.pitch * 1.8, (maxY - minY) - geom.pitch * 0.35)
                 let rect = CGRect(x: center.x - boxW * 0.5, y: center.y - boxH * 0.5, width: boxW, height: boxH)
@@ -747,6 +748,37 @@ struct BreadboardCanvasView: View {
                     at: center,
                     anchor: .center
                 )
+
+            case .sevenSegment:
+                let boxW = max(geom.pitch * 2.4, (maxX - minX) + geom.pitch * 0.9)
+                let boxH = max(geom.pitch * 2.2, (maxY - minY) - geom.pitch * 0.25)
+                let rect = CGRect(x: center.x - boxW * 0.5, y: center.y - boxH * 0.5, width: boxW, height: boxH)
+                context.fill(Path(roundedRect: rect.offsetBy(dx: 0, dy: 2.5), cornerRadius: 3), with: .color(.black.opacity(0.34)))
+                context.fill(Path(roundedRect: rect, cornerRadius: 3), with: .color(Color(red: 0.10, green: 0.11, blue: 0.13)))
+                context.stroke(Path(roundedRect: rect, cornerRadius: 3), with: .color(.white.opacity(0.22)), lineWidth: 1)
+
+                let lit = store.sevenSegmentLitMap()[comp.id] ?? []
+                let segL = min(boxW * 0.42, boxH * 0.30)
+                let segT = max(2.2, segL * 0.22)
+                let hx = segL * 0.54
+                let hy = segL * 0.54
+                let segs: [(CGFloat, CGFloat, Bool)] = [
+                    (0, -hy * 1.9, true),
+                    (hx, -hy * 0.95, false),
+                    (hx, hy * 0.95, false),
+                    (0, hy * 1.9, true),
+                    (-hx, hy * 0.95, false),
+                    (-hx, -hy * 0.95, false),
+                    (0, 0, true)
+                ]
+                for (idx, seg) in segs.enumerated() {
+                    let isOn = idx < lit.count && lit[idx]
+                    let w = seg.2 ? segL * 0.85 : segT
+                    let h = seg.2 ? segT : segL * 0.85
+                    let sr = CGRect(x: center.x + seg.0 - w * 0.5, y: center.y + seg.1 - h * 0.5, width: w, height: h)
+                    let col: Color = isOn ? Color(red: 1.0, green: 0.18, blue: 0.16) : Color(red: 0.26, green: 0.10, blue: 0.10)
+                    context.fill(Path(roundedRect: sr, cornerRadius: 1.2), with: .color(col))
+                }
 
             case .tactileButton, .slideSwitch:
                 let s = max(14, geom.pitch * 1.2)
@@ -770,12 +802,28 @@ struct BreadboardCanvasView: View {
                 context.stroke(slot, with: .color(Color(red: 0.16, green: 0.44, blue: 0.76)), lineWidth: 2)
 
             default:
-                let boxW = max(geom.pitch * 1.4, (maxX - minX) + 8)
-                let boxH = max(12, geom.pitch * 0.92)
-                let rect = CGRect(x: center.x - boxW * 0.5, y: center.y - boxH * 0.5, width: boxW, height: boxH)
-                let fill: Color = (fp.artwork == .batteryHolder || fp.artwork == .header2Pin) ? Color(red: 0.15, green: 0.17, blue: 0.20) : Color(red: 0.24, green: 0.27, blue: 0.32)
-                context.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(fill))
-                context.stroke(Path(roundedRect: rect, cornerRadius: 4), with: .color(.white.opacity(0.25)), lineWidth: 1)
+                if comp.kind == "dc-motor" {
+                    let r = max(11, geom.pitch * 0.95)
+                    let circle = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+                    context.fill(Path(ellipseIn: circle), with: .color(Color(red: 0.64, green: 0.67, blue: 0.72)))
+                    context.stroke(Path(ellipseIn: circle), with: .color(.black.opacity(0.35)), lineWidth: 1.2)
+                    let spd = store.motorSpeedMap()[comp.id] ?? 0
+                    let badge = abs(spd) > 0.05 ? (spd > 0 ? "CW" : "CCW") : "M"
+                    context.draw(
+                        Text(badge)
+                            .font(.system(size: max(8, geom.pitch * 0.42), weight: .bold, design: .monospaced))
+                            .foregroundStyle(abs(spd) > 0.05 ? palette.warning : Color(red: 0.12, green: 0.14, blue: 0.18)),
+                        at: center,
+                        anchor: .center
+                    )
+                } else {
+                    let boxW = max(geom.pitch * 1.4, (maxX - minX) + 8)
+                    let boxH = max(12, geom.pitch * 0.92)
+                    let rect = CGRect(x: center.x - boxW * 0.5, y: center.y - boxH * 0.5, width: boxW, height: boxH)
+                    let fill: Color = (fp.artwork == .batteryHolder || fp.artwork == .header2Pin) ? Color(red: 0.15, green: 0.17, blue: 0.20) : Color(red: 0.24, green: 0.27, blue: 0.32)
+                    context.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(fill))
+                    context.stroke(Path(roundedRect: rect, cornerRadius: 4), with: .color(.white.opacity(0.25)), lineWidth: 1)
+                }
             }
 
             // Selection highlight & crisp designator badge

@@ -2455,5 +2455,15 @@ final class MacELabTests: XCTestCase {
             let gndTel = store.liveNetTelemetry(netID: gnd, netInfo: netInfo)
             XCTAssertEqual(gndTel.voltageV ?? 99, 0.0, accuracy: 0.01, "Ground net live telemetry should report 0 V")
         }
+
+        // Verify interactive 3D & Breadboard hardware controls (#4): switches, 7-segment display, motor speed map
+        _ = await store.runCommand("example.load", params: ["id": .string("display-counter"), "discard_changes": .bool(true)])
+        XCTAssertFalse(store.sevenSegmentLitMap().isEmpty, "Display counter should expose live 7-segment lit state for 3D & Breadboard")
+
+        _ = await store.runCommand("example.load", params: ["id": .string("night-light"), "discard_changes": .bool(true)])
+        XCTAssertFalse(store.interactiveHardwareComponents.isEmpty, "Night-light circuit should expose interactive hardware controls (LDR / pot)")
+
+        _ = await store.runCommand("example.load", params: ["id": .string("hbridge-motor"), "discard_changes": .bool(true)])
+        XCTAssertFalse(store.motorSpeedMap().isEmpty, "H-Bridge motor circuit should expose live motor speed map for 3D spinning rotor")
     }
 }

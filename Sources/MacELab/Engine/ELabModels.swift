@@ -201,10 +201,10 @@ struct ScenePart: Codable, Identifiable, Equatable, Sendable {
     let rotation: Int
     let label: String?
     let sheet: String?
-    let switchClosed: Bool?
-    let wiperPosition: Double?
-    let temperatureC: Double?
-    let illuminanceLux: Double?
+    var switchClosed: Bool?
+    var wiperPosition: Double?
+    var temperatureC: Double?
+    var illuminanceLux: Double?
     let block: CircuitBlock?
     var labels: [SceneLabel]?
     var segments: [String]?
@@ -431,10 +431,10 @@ struct ComponentModel: Codable, Identifiable, Equatable, Sendable {
     let rotation: Int
     let label: String?
     let sheet: String?
-    let switchClosed: Bool?
-    let wiperPosition: Double?
-    let temperatureC: Double?
-    let illuminanceLux: Double?
+    var switchClosed: Bool?
+    var wiperPosition: Double?
+    var temperatureC: Double?
+    var illuminanceLux: Double?
     let initialVoltage: Double?
     let initialCurrent: Double?
     let sine: SineWaveform?

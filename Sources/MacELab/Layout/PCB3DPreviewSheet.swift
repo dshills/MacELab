@@ -63,6 +63,14 @@ struct PCB3DCanvasView: View {
                         layout: store.pcbLayout,
                         components: store.snapshot?.components ?? [],
                         ledBrightness: ledBrightnessMap,
+                        sevenSegmentLit: store.sevenSegmentLitMap(),
+                        motorSpeeds: store.motorSpeedMap(),
+                        switchStates: Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).compactMap { c in
+                            c.switchClosed.map { (c.id, $0) }
+                        }),
+                        potPositions: Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).compactMap { c in
+                            c.wiperPosition.map { (c.id, $0) }
+                        }),
                         thermalGrid: report.thermalGrid,
                         thermalMode: thermalMode,
                         xRayMode: xRayMode,
@@ -76,6 +84,13 @@ struct PCB3DCanvasView: View {
                         stageBackgroundColor: NSColor(palette.canvasBackground),
                         onSelectPart: { partID in
                             store.selectObject(partID)
+                            if let comp = store.snapshot?.components.first(where: { $0.id == partID }) {
+                                if comp.kind == "switch" || comp.kind == "spdt-switch" {
+                                    store.toggleSwitch(partID)
+                                } else if comp.kind == "button" || comp.kind == "pushbutton" {
+                                    store.pulseButton(partID)
+                                }
+                            }
                         }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -151,7 +166,7 @@ struct PCB3DCanvasView: View {
                         Spacer()
 
                         HStack {
-                            Text("Auto-generated live from PCB · Drag to orbit · Scroll/pinch to zoom · Option-drag to pan · Double-click to reset")
+                            Text("Click switches/buttons or orbit · Scroll/pinch to zoom · Option-drag to pan · Double-click to reset")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 10)
@@ -163,6 +178,16 @@ struct PCB3DCanvasView: View {
                         .padding(12)
                     }
                     .allowsHitTesting(false)
+
+                    // Interactive Hardware Bench Controls HUD (bottom-right, hit-testable!)
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            LiveHardwareBenchHUD(store: store, palette: palette)
+                        }
+                        .padding(12)
+                    }
                 }
             }
         }
@@ -378,6 +403,10 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
     let layout: PCBLayout
     let components: [ComponentModel]
     let ledBrightness: [String: Double]
+    let sevenSegmentLit: [String: [Bool]]
+    let motorSpeeds: [String: Double]
+    let switchStates: [String: Bool]
+    let potPositions: [String: Double]
     let thermalGrid: PCBThermalGrid
     let thermalMode: Bool
     let xRayMode: Bool
@@ -398,12 +427,18 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         let haloNode = SCNNode()
         let currentFlowRoot = SCNNode()
 
-        // Retained materials updated in place for instant zero-rebuild updates
+        // Retained materials & animated hardware nodes updated in place for zero-rebuild 60 FPS interaction
         let maskMat = SCNMaterial()
         let copperTopMat = SCNMaterial()
         let copperBotMat = SCNMaterial()
         let haloMat = SCNMaterial()
         var ledMaterials: [String: SCNMaterial] = [:]
+        var sevenSegMaterials: [String: [SCNMaterial]] = [:]
+        var motorShaftNodes: [String: SCNNode] = [:]
+        var lastMotorSpeedBucket: [String: Int] = [:]
+        var potKnobNodes: [String: SCNNode] = [:]
+        var switchActuatorNodes: [String: (node: SCNNode, mat: SCNMaterial)] = [:]
+        var buttonCapNodes: [String: SCNNode] = [:]
         var partBounds: [String: (pos: SCNVector3, radius: CGFloat, isBack: Bool)] = [:]
 
         weak var scnView: SCNView?
@@ -588,6 +623,12 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 child.removeFromParentNode()
             }
             ledMaterials.removeAll()
+            sevenSegMaterials.removeAll()
+            motorShaftNodes.removeAll()
+            lastMotorSpeedBucket.removeAll()
+            potKnobNodes.removeAll()
+            switchActuatorNodes.removeAll()
+            buttonCapNodes.removeAll()
             partBounds.removeAll()
             lastCurrentFlowKey = ""
             lastHaloKey = ""
@@ -860,8 +901,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                         compNode.addChildNode(cn)
                     }
 
-                case .dipIC, .sevenSegment:
-                    let isSOIC = pl.footprintStyle == .smd && fp.artwork == .dipIC
+                case .dipIC:
+                    let isSOIC = pl.footprintStyle == .smd
                     let icH: CGFloat = isSOIC ? 0.15 : 0.34
                     let icBox = SCNBox(width: CGFloat(fp.bodyWidthMM) * s, height: icH, length: CGFloat(fp.bodyHeightMM) * s, chamferRadius: isSOIC ? 0.015 : 0.03)
                     let icMat = SCNMaterial()
@@ -886,6 +927,51 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                             compNode.addChildNode(ln)
                         }
                     }
+
+                case .sevenSegment:
+                    // Realistic 7-Segment LED Display with 7 individually illuminated red bar segments (a..g)!
+                    let dw = max(1.1, CGFloat(fp.bodyWidthMM) * s)
+                    let dl = max(1.4, CGFloat(fp.bodyHeightMM) * s)
+                    let dh: CGFloat = 0.44
+                    let housing = SCNBox(width: dw, height: dh, length: dl, chamferRadius: 0.03)
+                    let hMat = SCNMaterial(); hMat.diffuse.contents = NSColor(red: 0.10, green: 0.11, blue: 0.12, alpha: 1.0); hMat.roughness.contents = 0.55
+                    housing.materials = [hMat]
+                    let hn = SCNNode(geometry: housing); hn.position = SCNVector3(0, dh * 0.5, 0)
+                    compNode.addChildNode(hn)
+
+                    let segLen = min(dw * 0.46, dl * 0.30)
+                    let segThick: CGFloat = max(0.06, segLen * 0.19)
+                    let topY = dh + 0.008
+                    let halfX = segLen * 0.52
+                    let halfZ = segLen * 0.52
+                    // Standard 7-segment geometry: [a: top, b: top-right, c: bot-right, d: bottom, e: bot-left, f: top-left, g: middle]
+                    let segSpecs: [(x: CGFloat, z: CGFloat, horizontal: Bool)] = [
+                        (0, -halfZ * 1.9, true),       // a
+                        (halfX, -halfZ * 0.95, false), // b
+                        (halfX, halfZ * 0.95, false),  // c
+                        (0, halfZ * 1.9, true),        // d
+                        (-halfX, halfZ * 0.95, false), // e
+                        (-halfX, -halfZ * 0.95, false),// f
+                        (0, 0, true)                   // g
+                    ]
+                    var mats: [SCNMaterial] = []
+                    for spec in segSpecs {
+                        let mat = SCNMaterial()
+                        mat.diffuse.contents = NSColor(red: 0.24, green: 0.08, blue: 0.08, alpha: 1.0)
+                        mat.emission.contents = NSColor.black
+                        mats.append(mat)
+                        let bar = SCNBox(
+                            width: spec.horizontal ? segLen * 0.88 : segThick,
+                            height: 0.016,
+                            length: spec.horizontal ? segThick : segLen * 0.88,
+                            chamferRadius: 0.01
+                        )
+                        bar.materials = [mat]
+                        let bn = SCNNode(geometry: bar)
+                        bn.position = SCNVector3(spec.x, topY, spec.z)
+                        compNode.addChildNode(bn)
+                    }
+                    sevenSegMaterials[comp.id] = mats
 
                 case .diode:
                     if pl.footprintStyle == .smd {
@@ -921,29 +1007,53 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                         compNode.addChildNode(cn)
                     }
 
-                case .tactileButton, .slideSwitch:
-                    let base = SCNBox(width: 0.58, height: 0.26, length: 0.58, chamferRadius: 0.03)
+                case .tactileButton:
+                    let base = SCNBox(width: 0.58, height: 0.24, length: 0.58, chamferRadius: 0.03)
                     let bm = SCNMaterial(); bm.diffuse.contents = NSColor(white: 0.22, alpha: 1)
                     base.materials = [bm]
-                    let bn = SCNNode(geometry: base); bn.position = SCNVector3(0, 0.13, 0)
+                    let bn = SCNNode(geometry: base); bn.position = SCNVector3(0, 0.12, 0)
                     compNode.addChildNode(bn)
                     let cap = SCNCylinder(radius: 0.16, height: 0.18)
-                    let capMat = SCNMaterial(); capMat.diffuse.contents = NSColor(red: 0.82, green: 0.20, blue: 0.18, alpha: 1)
+                    let capMat = SCNMaterial(); capMat.diffuse.contents = NSColor(red: 0.86, green: 0.20, blue: 0.18, alpha: 1)
                     cap.materials = [capMat]
-                    let cn = SCNNode(geometry: cap); cn.position = SCNVector3(0, 0.30, 0)
+                    let cn = SCNNode(geometry: cap); cn.position = SCNVector3(0, 0.29, 0)
                     compNode.addChildNode(cn)
+                    buttonCapNodes[comp.id] = cn
+
+                case .slideSwitch:
+                    let base = SCNBox(width: 0.72, height: 0.24, length: 0.42, chamferRadius: 0.03)
+                    let bm = SCNMaterial(); bm.diffuse.contents = NSColor(white: 0.20, alpha: 1)
+                    base.materials = [bm]
+                    let bn = SCNNode(geometry: base); bn.position = SCNVector3(0, 0.12, 0)
+                    compNode.addChildNode(bn)
+                    let slider = SCNBox(width: 0.22, height: 0.20, length: 0.24, chamferRadius: 0.025)
+                    let sm = SCNMaterial(); sm.diffuse.contents = NSColor(red: 0.82, green: 0.24, blue: 0.22, alpha: 1)
+                    slider.materials = [sm]
+                    let sn = SCNNode(geometry: slider); sn.position = SCNVector3(-0.14, 0.28, 0)
+                    compNode.addChildNode(sn)
+                    switchActuatorNodes[comp.id] = (node: sn, mat: sm)
 
                 case .potentiometer:
-                    let pot = SCNBox(width: 0.85, height: 0.45, length: 0.85, chamferRadius: 0.04)
+                    let pot = SCNBox(width: 0.85, height: 0.44, length: 0.85, chamferRadius: 0.04)
                     let pm = SCNMaterial(); pm.diffuse.contents = NSColor(red: 0.15, green: 0.42, blue: 0.78, alpha: 1)
                     pot.materials = [pm]
-                    let pn = SCNNode(geometry: pot); pn.position = SCNVector3(0, 0.225, 0)
+                    let pn = SCNNode(geometry: pot); pn.position = SCNVector3(0, 0.22, 0)
                     compNode.addChildNode(pn)
-                    let knob = SCNCylinder(radius: 0.24, height: 0.22)
+                    let knobPivot = SCNNode()
+                    knobPivot.position = SCNVector3(0, 0.48, 0)
+                    let knob = SCNCylinder(radius: 0.25, height: 0.22)
                     let km = SCNMaterial(); km.diffuse.contents = NSColor(white: 0.92, alpha: 1)
                     knob.materials = [km]
-                    let kn = SCNNode(geometry: knob); kn.position = SCNVector3(0, 0.50, 0)
-                    compNode.addChildNode(kn)
+                    knobPivot.addChildNode(SCNNode(geometry: knob))
+                    // Indicator pointer bar on top of knob so rotation angle is unmistakably visible
+                    let pointer = SCNBox(width: 0.045, height: 0.03, length: 0.20, chamferRadius: 0.008)
+                    let ptm = SCNMaterial(); ptm.diffuse.contents = NSColor(red: 0.12, green: 0.14, blue: 0.18, alpha: 1)
+                    pointer.materials = [ptm]
+                    let ptrNode = SCNNode(geometry: pointer)
+                    ptrNode.position = SCNVector3(0, 0.12, -0.08)
+                    knobPivot.addChildNode(ptrNode)
+                    compNode.addChildNode(knobPivot)
+                    potKnobNodes[comp.id] = knobPivot
 
                 case .to92Transistor, .to220Power:
                     let isPower = fp.artwork == .to220Power
@@ -980,14 +1090,99 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     }
 
                 default:
-                    let box = SCNBox(width: max(0.35, CGFloat(fp.bodyWidthMM) * s * 0.85), height: 0.42, length: max(0.35, CGFloat(fp.bodyHeightMM) * s * 0.85), chamferRadius: 0.04)
-                    let dm = SCNMaterial(); dm.diffuse.contents = NSColor(red: 0.18, green: 0.20, blue: 0.24, alpha: 1)
-                    box.materials = [dm]
-                    let dn = SCNNode(geometry: box); dn.position = SCNVector3(0, 0.21, 0)
-                    compNode.addChildNode(dn)
+                    if comp.kind == "dc-motor" {
+                        // Realistic brushed-metal cylindrical DC motor with live spinning rotor vane!
+                        let can = SCNCylinder(radius: 0.58, height: 0.92)
+                        let metalMat = SCNMaterial()
+                        metalMat.diffuse.contents = NSColor(white: 0.68, alpha: 1)
+                        metalMat.metalness.contents = 0.82
+                        metalMat.roughness.contents = 0.28
+                        can.materials = [metalMat]
+                        let canNode = SCNNode(geometry: can); canNode.position = SCNVector3(0, 0.46, 0)
+                        compNode.addChildNode(canNode)
+
+                        let shaftPivot = SCNNode()
+                        shaftPivot.position = SCNVector3(0, 1.04, 0)
+                        let shaft = SCNCylinder(radius: 0.08, height: 0.32)
+                        shaft.materials = [silverMat]
+                        shaftPivot.addChildNode(SCNNode(geometry: shaft))
+                        let vane = SCNBox(width: 0.92, height: 0.05, length: 0.16, chamferRadius: 0.02)
+                        let vaneMat = SCNMaterial()
+                        vaneMat.diffuse.contents = NSColor(red: 0.96, green: 0.44, blue: 0.16, alpha: 1)
+                        vane.materials = [vaneMat]
+                        let vaneNode = SCNNode(geometry: vane); vaneNode.position = SCNVector3(0, 0.14, 0)
+                        shaftPivot.addChildNode(vaneNode)
+                        compNode.addChildNode(shaftPivot)
+                        motorShaftNodes[comp.id] = shaftPivot
+                    } else {
+                        let box = SCNBox(width: max(0.35, CGFloat(fp.bodyWidthMM) * s * 0.85), height: 0.42, length: max(0.35, CGFloat(fp.bodyHeightMM) * s * 0.85), chamferRadius: 0.04)
+                        let dm = SCNMaterial(); dm.diffuse.contents = NSColor(red: 0.18, green: 0.20, blue: 0.24, alpha: 1)
+                        box.materials = [dm]
+                        let dn = SCNNode(geometry: box); dn.position = SCNVector3(0, 0.21, 0)
+                        compNode.addChildNode(dn)
+                    }
                 }
 
                 boardRoot.addChildNode(compNode)
+            }
+        }
+
+        /// Updates live glowing 7-segment displays, spinning DC motor shafts, potentiometer knobs & slide switches in place!
+        func updateLiveHardware(
+            sevenSegmentLit: [String: [Bool]],
+            motorSpeeds: [String: Double],
+            switchStates: [String: Bool],
+            potPositions: [String: Double]
+        ) {
+            // 1. Live 7-Segment LEDs
+            for (id, mats) in sevenSegMaterials {
+                let lit = sevenSegmentLit[id] ?? []
+                for (idx, mat) in mats.enumerated() {
+                    let isOn = idx < lit.count && lit[idx]
+                    mat.diffuse.contents = isOn
+                        ? NSColor(red: 1.0, green: 0.16, blue: 0.14, alpha: 1.0)
+                        : NSColor(red: 0.22, green: 0.08, blue: 0.08, alpha: 1.0)
+                    mat.emission.contents = isOn
+                        ? NSColor(red: 1.0, green: 0.20, blue: 0.14, alpha: 1.0)
+                        : NSColor.black
+                }
+            }
+
+            // 2. Live Spinning DC Motors (quantized speed buckets so SCNAction restarts only when RPM/direction changes)
+            for (id, shaft) in motorShaftNodes {
+                let spd = motorSpeeds[id] ?? 0
+                let bucket = Int((spd * 8.0).rounded())
+                guard lastMotorSpeedBucket[id] != bucket else { continue }
+                lastMotorSpeedBucket[id] = bucket
+                shaft.removeAction(forKey: "motorSpin")
+                if bucket != 0 {
+                    let dir: CGFloat = bucket > 0 ? -1.0 : 1.0
+                    let rps = max(0.4, min(6.0, Double(abs(bucket)) * 0.75))
+                    let spin = SCNAction.repeatForever(SCNAction.rotateBy(x: 0, y: dir * CGFloat.pi * 2, z: 0, duration: 1.0 / rps))
+                    shaft.runAction(spin, forKey: "motorSpin")
+                }
+            }
+
+            // 3. Live Rotating Potentiometer Knobs (-135° .. +135°)
+            for (id, knob) in potKnobNodes {
+                let pos = max(0.0, min(1.0, potPositions[id] ?? 0.5))
+                let angle = Float((0.5 - pos) * 1.5 * .pi)
+                knob.eulerAngles = SCNVector3(0, angle, 0)
+            }
+
+            // 4. Live Slide Switch Actuators (slides left/right + emerald ON glow)
+            for (id, pair) in switchActuatorNodes {
+                let closed = switchStates[id] ?? false
+                SCNTransaction.begin()
+                SCNTransaction.animationDuration = 0.12
+                pair.node.position.x = closed ? 0.14 : -0.14
+                pair.mat.diffuse.contents = closed
+                    ? NSColor(red: 0.22, green: 0.84, blue: 0.48, alpha: 1.0)
+                    : NSColor(red: 0.82, green: 0.24, blue: 0.22, alpha: 1.0)
+                pair.mat.emission.contents = closed
+                    ? NSColor(red: 0.14, green: 0.52, blue: 0.28, alpha: 1.0)
+                    : NSColor.black
+                SCNTransaction.commit()
             }
         }
 
@@ -1091,6 +1286,11 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 while let node = cursor {
                     if let name = node.name, name.hasPrefix("part:") {
                         let partID = String(name.dropFirst(5))
+                        if let cap = buttonCapNodes[partID] {
+                            let down = SCNAction.moveBy(x: 0, y: -0.07, z: 0, duration: 0.06)
+                            let up = SCNAction.moveBy(x: 0, y: 0.07, z: 0, duration: 0.09)
+                            cap.runAction(SCNAction.sequence([down, up]))
+                        }
                         onSelectPart?(partID)
                         return
                     }
@@ -1129,6 +1329,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
         coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)
         coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness, xRayMode: xRayMode)
+        coord.updateLiveHardware(sevenSegmentLit: sevenSegmentLit, motorSpeeds: motorSpeeds, switchStates: switchStates, potPositions: potPositions)
         coord.updateCrossProbeHalo(selectedPartID: selectedPartID, hoveredPartID: hoveredPartID)
         coord.updateCurrentFlow(layout: layout, enabled: currentFlowMode, xRayMode: xRayMode, netPeakCurrentA: netPeakCurrentA)
         coord.lastCircuitSignature = layout.circuitSignature
@@ -1148,6 +1349,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)
         coord.rebuildBoardGeometryIfNeeded(layout: layout, components: components, ledBrightness: ledBrightness, xRayMode: xRayMode)
         coord.updateLEDs(ledBrightness)
+        coord.updateLiveHardware(sevenSegmentLit: sevenSegmentLit, motorSpeeds: motorSpeeds, switchStates: switchStates, potPositions: potPositions)
         coord.updateCrossProbeHalo(selectedPartID: selectedPartID, hoveredPartID: hoveredPartID)
         coord.updateCurrentFlow(layout: layout, enabled: currentFlowMode, xRayMode: xRayMode, netPeakCurrentA: netPeakCurrentA)
         coord.applyAutoSpin(autoSpin)

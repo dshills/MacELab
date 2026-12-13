@@ -711,6 +711,127 @@ final class WorkbenchStore: ObservableObject {
         }
     }
 
+    // MARK: - Interactive Physical Hardware Controls (3D & Breadboard)
+
+    static let interactiveHardwareKinds: Set<String> = [
+        "switch", "spdt-switch", "button", "pushbutton", "potentiometer",
+        "ldr", "photoresistor", "photodiode", "thermistor"
+    ]
+
+    var interactiveHardwareComponents: [ComponentModel] {
+        (snapshot?.components ?? []).filter { Self.interactiveHardwareKinds.contains($0.kind) }
+    }
+
+    func toggleSwitch(_ id: String) {
+        guard let comp = snapshot?.components.first(where: { $0.id == id }) else { return }
+        let nextClosed = !(comp.switchClosed ?? false)
+        if isViewingLocalIndustrialPCB {
+            if let idx = snapshot?.components.firstIndex(where: { $0.id == id }) {
+                snapshot?.components[idx].switchClosed = nextClosed
+            }
+            return
+        }
+        Task {
+            await runCommand("switch.set", params: ["id": .string(id), "closed": .bool(nextClosed)])
+        }
+    }
+
+    func pulseButton(_ id: String) {
+        if isViewingLocalIndustrialPCB {
+            notify("Pulsed \(id)")
+            return
+        }
+        Task {
+            await runCommand("button.click", params: ["id": .string(id)])
+        }
+    }
+
+    func setPotentiometerWiper(_ id: String, position: Double) {
+        let clamped = max(0.0, min(1.0, position))
+        if isViewingLocalIndustrialPCB {
+            if let idx = snapshot?.components.firstIndex(where: { $0.id == id }) {
+                snapshot?.components[idx].wiperPosition = clamped
+            }
+            return
+        }
+        Task {
+            await runCommand("potentiometer.wiper.set", params: [
+                "id": .string(id),
+                "position": .number(clamped)
+            ], silentError: true)
+        }
+    }
+
+    func setLightSensorLux(_ id: String, lux: Double) {
+        let clamped = max(0.0, min(5000.0, lux))
+        if isViewingLocalIndustrialPCB { return }
+        Task {
+            await runCommand("sensor.light.set", params: [
+                "id": .string(id),
+                "illuminance_lux": .number(clamped)
+            ], silentError: true)
+        }
+    }
+
+    func setThermistorTempC(_ id: String, tempC: Double) {
+        let clamped = max(-20.0, min(125.0, tempC))
+        if isViewingLocalIndustrialPCB { return }
+        Task {
+            await runCommand("sensor.temperature.set", params: [
+                "id": .string(id),
+                "temperature_c": .number(clamped)
+            ], silentError: true)
+        }
+    }
+
+    /// Returns live 7-segment lit flags (`[a, b, c, d, e, f, g]`) per `seven-segment` component ID.
+    func sevenSegmentLitMap() -> [String: [Bool]] {
+        var map: [String: [Bool]] = [:]
+        for part in scene?.parts ?? [] where part.kind == "seven-segment" {
+            if let lit = part.lit, !lit.isEmpty {
+                map[part.id] = lit
+            }
+        }
+        return map
+    }
+
+    /// Returns signed normalized motor speed (`-1.0...1.0`, positive = CW, negative = CCW) per `dc-motor` ID.
+    func motorSpeedMap() -> [String: Double] {
+        var speeds: [String: Double] = [:]
+        let motors = (snapshot?.components ?? []).filter { $0.kind == "dc-motor" }
+        guard !motors.isEmpty else { return speeds }
+
+        for motor in motors {
+            var signedV: Double?
+            var signedI: Double?
+            if let traces = snapshot?.scope?.traces {
+                for tr in traces {
+                    guard let last = tr.points.last?.value, last.isFinite else { continue }
+                    if tr.probe.id == "v:\(motor.id)" { signedV = last }
+                    if tr.probe.id == "i:\(motor.id)" { signedI = last }
+                }
+            }
+            if signedV == nil || signedI == nil, let wires = snapshot?.display?.wires {
+                for w in wires {
+                    if w.from == "\(motor.id).positive" || w.to == "\(motor.id).positive" {
+                        if signedI == nil, let c = w.current, c.isFinite { signedI = c }
+                        if signedV == nil, let v = w.voltage, v.isFinite { signedV = v }
+                    }
+                }
+            }
+            if let i = signedI, abs(i) > 0.002 {
+                let norm = max(-1.0, min(1.0, i / 0.25))
+                speeds[motor.id] = norm
+            } else if let v = signedV, abs(v) > 0.2 {
+                let norm = max(-1.0, min(1.0, v / 9.0))
+                speeds[motor.id] = norm
+            } else {
+                speeds[motor.id] = 0.0
+            }
+        }
+        return speeds
+    }
+
     /// Returns the component ID associated with a Scope probe ID (e.g. "v:C1" or "v:R1.1" -> "C1" / "R1").
     func componentID(forProbeID probeID: String?) -> String? {
         guard let probeID, !probeID.isEmpty else { return nil }
