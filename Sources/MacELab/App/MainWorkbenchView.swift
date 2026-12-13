@@ -379,12 +379,17 @@ struct MainWorkbenchView: View {
                 .help("Appearance (System · Light · Dark · Apollo)")
 
                 Button("Open") {
-                    store.openElabFilePanel()
+                    if let tabManager {
+                        tabManager.openFileInNewTabPanel()
+                    } else {
+                        store.openElabFilePanel()
+                    }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+                .help("Open .elab project in a new tab (⌘O)")
 
                 Button {
                     store.saveCurrentProject()
@@ -561,7 +566,7 @@ struct MainWorkbenchView: View {
                 store: store,
                 onOpenInNewTab: tabManager.map { mgr in
                     { id, title in
-                        mgr.openNewTab(blank: false, exampleID: id, exampleTitle: title)
+                        mgr.openExampleInTab(id: id, title: title)
                     }
                 }
             )
@@ -570,8 +575,11 @@ struct MainWorkbenchView: View {
                 store: store,
                 onOpenInNewTab: tabManager.map { mgr in
                     { entry, isRecovery in
-                        mgr.openNewTab(blank: false, projectEntry: entry, isRecovery: isRecovery)
+                        mgr.openProjectInTab(entry: entry, isRecovery: isRecovery)
                     }
+                },
+                onOpenFileInNewTab: tabManager.map { mgr in
+                    { mgr.openFileInNewTabPanel() }
                 }
             )
         case .compareChange(let partID):

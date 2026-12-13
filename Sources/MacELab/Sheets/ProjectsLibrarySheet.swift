@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct ProjectsLibrarySheet: View {
     @ObservedObject var store: WorkbenchStore
     var onOpenInNewTab: ((ProjectEntry, Bool) -> Void)? = nil
+    var onOpenFileInNewTab: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     enum Tab: String, CaseIterable, Identifiable {
@@ -38,7 +39,11 @@ struct ProjectsLibrarySheet: View {
                 Spacer()
                 Button("Open .elab…") {
                     dismiss()
-                    store.openElabFilePanel()
+                    if let onOpenFileInNewTab {
+                        onOpenFileInNewTab()
+                    } else {
+                        store.openElabFilePanel()
+                    }
                 }
                 Button("Save Current…") {
                     dismiss()
@@ -158,21 +163,26 @@ struct ProjectsLibrarySheet: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             } else {
-                if let onOpenInNewTab {
-                    Button("New Tab") {
-                        dismiss()
-                        onOpenInNewTab(entry, isRecovery)
+                if onOpenInNewTab != nil {
+                    Button("Replace") {
+                        store.openSavedProject(entry, isRecovery: isRecovery)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("Open in a new workspace tab")
+                    .help("Replace the current tab instead of opening a new tab")
                 }
 
                 Button(isRecovery ? "Recover Copy" : "Open") {
-                    store.openSavedProject(entry, isRecovery: isRecovery)
+                    if let onOpenInNewTab {
+                        dismiss()
+                        onOpenInNewTab(entry, isRecovery)
+                    } else {
+                        store.openSavedProject(entry, isRecovery: isRecovery)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .help("Open in a new workspace tab")
 
                 if !isRecovery {
                     Button(role: .destructive) {

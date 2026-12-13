@@ -569,6 +569,15 @@ final class WorkbenchStore: ObservableObject {
         (snapshot?.document.dirty ?? false) || workspace.recovered
     }
 
+    /// True when the active workspace is an empty, clean blank circuit (no components or wires).
+    var isEmptyBlankCircuit: Bool {
+        !isViewingLocalIndustrialPCB
+            && !isDirty
+            && (snapshot?.components.isEmpty ?? true)
+            && (snapshot?.wires.isEmpty ?? true)
+            && (workspace.projectID?.isEmpty ?? true)
+    }
+
     var selectedComponent: ComponentModel? {
         guard let id = snapshot?.selected, !id.isEmpty else { return nil }
         return snapshot?.components.first(where: { $0.id == id })

@@ -2289,8 +2289,8 @@ final class MacELabTests: XCTestCase {
         tab1.store.canvasMode = .schematic
         XCTAssertEqual(tab1.store.snapshot?.example?.info.id, "led")
 
-        // Open a 2nd tab with RC circuit in PCB mode
-        let tab2 = mgr.openNewTab(blank: false, exampleID: "rc", exampleTitle: "RC charging")
+        // Open a 2nd tab via default openExampleInTab (non-empty active tab must open a NEW tab!)
+        let tab2 = mgr.openExampleInTab(id: "rc", title: "RC charging")
         // Wait for tab2 bootstrap + example load
         for _ in 0..<40 {
             if tab2.store.snapshot?.example?.info.id == "rc" { break }
@@ -2303,6 +2303,19 @@ final class MacELabTests: XCTestCase {
         XCTAssertFalse(tab1.store.isActiveTab, "Background tab must throttle polling when inactive")
         XCTAssertEqual(tab2.store.snapshot?.example?.info.id, "rc")
         XCTAssertEqual(tab1.store.snapshot?.example?.info.id, "led", "Opening tab 2 must not alter tab 1")
+
+        // Opening an example while a clean blank tab is active reuses that blank tab cleanly
+        let blankTab = mgr.openNewTab(blank: true)
+        for _ in 0..<40 {
+            if blankTab.store.isConnected && blankTab.store.isEmptyBlankCircuit { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(mgr.tabs.count, 3)
+        let reusedTab = mgr.openExampleInTab(id: "npn", title: "NPN")
+        XCTAssertEqual(reusedTab.id, blankTab.id, "Clean blank tab should be reused rather than leaving an empty orphan tab")
+        XCTAssertEqual(mgr.tabs.count, 3)
+        mgr.closeTab(blankTab.id, force: true)
+        mgr.selectTab(tab2.id)
 
         let tok1 = await tab1.store.client?.currentWorkspaceToken()
         let tok2 = await tab2.store.client?.currentWorkspaceToken()

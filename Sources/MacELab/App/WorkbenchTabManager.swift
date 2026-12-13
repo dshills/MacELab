@@ -145,10 +145,71 @@ final class WorkbenchTabManager: ObservableObject {
         return newTab
     }
 
-    /// Opens an `.elab` file picker and opens the chosen schematic directly in a fresh tab.
+    /// Opens an example circuit in a new tab by default (reusing the active tab only if it is an empty blank circuit).
+    @discardableResult
+    func openExampleInTab(id: String, title: String?) -> WorkbenchTab {
+        if activeStore.isConnected && activeStore.isEmptyBlankCircuit {
+            activeStore.loadExample(id, title: title)
+            return activeTab
+        }
+        return openNewTab(blank: false, exampleID: id, exampleTitle: title)
+    }
+
+    /// Opens a saved project or recovery snapshot in a new tab by default (reusing an empty blank tab if active).
+    @discardableResult
+    func openProjectInTab(entry: ProjectEntry, isRecovery: Bool = false) -> WorkbenchTab {
+        if activeStore.isConnected && activeStore.isEmptyBlankCircuit {
+            activeStore.openSavedProject(entry, isRecovery: isRecovery)
+            return activeTab
+        }
+        return openNewTab(blank: false, projectEntry: entry, isRecovery: isRecovery)
+    }
+
+    /// Opens a `.elab` file on disk in a new tab by default (reusing an empty blank tab if active).
+    @discardableResult
+    func openFileInTab(url: URL) -> WorkbenchTab {
+        if activeStore.isConnected && activeStore.isEmptyBlankCircuit {
+            activeStore.openElabFile(at: url)
+            return activeTab
+        }
+        return openNewTab(blank: false, fileURL: url)
+    }
+
+    /// Opens a recent circuit item (disk file or library project) in a new tab by default.
+    func openRecentInTab(_ item: RecentCircuitItem) {
+        switch item.kind {
+        case .file:
+            if let path = item.filePath {
+                let url = URL(fileURLWithPath: path)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    openFileInTab(url: url)
+                } else {
+                    activeStore.notify("File “\(item.title)” could not be found.", isError: true)
+                }
+            }
+        case .libraryProject:
+            guard let id = item.projectID else { return }
+            if let entry = activeStore.projectsList.first(where: { $0.id == id }) {
+                openProjectInTab(entry: entry, isRecovery: false)
+            } else {
+                let fallback = ProjectEntry(
+                    id: id,
+                    name: item.title,
+                    updatedAt: "",
+                    sha256: "",
+                    trashed: false,
+                    retained: nil,
+                    checkpoint: false
+                )
+                openProjectInTab(entry: fallback, isRecovery: false)
+            }
+        }
+    }
+
+    /// Opens an `.elab` file picker and opens the chosen schematic(s) directly in new tab(s).
     func openFileInNewTabPanel() {
         let panel = NSOpenPanel()
-        panel.title = "Open ELab Project in New Tab"
+        panel.title = "Open ELab Project"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
@@ -159,8 +220,12 @@ final class WorkbenchTabManager: ObservableObject {
         panel.allowedContentTypes = types
 
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        for url in panel.urls {
-            openNewTab(blank: false, fileURL: url)
+        for (idx, url) in panel.urls.enumerated() {
+            if idx == 0 {
+                openFileInTab(url: url)
+            } else {
+                openNewTab(blank: false, fileURL: url)
+            }
         }
     }
 

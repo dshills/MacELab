@@ -156,7 +156,7 @@ struct ExamplesBrowserSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Explore Example Circuits")
                         .font(.system(size: 17, weight: .bold))
-                    Text("\(allExamples.count) circuits (\(store.catalog?.examples.count ?? 95) live-simulated + \(IndustrialPCBExamples.industrialExamples.count) 6-layer industrial PCB references) — click to load, or ⌥-click / + to open in a new tab.")
+                    Text("\(allExamples.count) circuits (\(store.catalog?.examples.count ?? 95) live-simulated + \(IndustrialPCBExamples.industrialExamples.count) 6-layer industrial PCB references) — click any card to open in a new tab (⌥-click to replace current tab).")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -234,9 +234,9 @@ struct ExamplesBrowserSheet: View {
                                 let isCurrent = store.snapshot?.example?.info.id == ex.id
                                 let isHovered = hoveredID == ex.id
                                 Button {
-                                    let optionHeld = NSEvent.modifierFlags.contains(.option)
+                                    let replaceCurrent = NSEvent.modifierFlags.contains(.option)
                                     dismiss()
-                                    if optionHeld, let onOpenInNewTab {
+                                    if !replaceCurrent, let onOpenInNewTab {
                                         onOpenInNewTab(ex.id, ex.title)
                                     } else {
                                         store.loadExample(ex.id, title: ex.title)
@@ -327,29 +327,29 @@ struct ExamplesBrowserSheet: View {
                                                 Spacer()
 
                                                 HStack(spacing: 6) {
-                                                    if isHovered, let onOpenInNewTab {
+                                                    if isHovered, onOpenInNewTab != nil {
                                                         Button {
                                                             dismiss()
-                                                            onOpenInNewTab(ex.id, ex.title)
+                                                            store.loadExample(ex.id, title: ex.title)
                                                         } label: {
-                                                            Image(systemName: "plus.rectangle.on.rectangle")
-                                                                .font(.system(size: 11, weight: .semibold))
-                                                                .padding(.horizontal, 5)
+                                                            Text("Replace")
+                                                                .font(.system(size: 9.5, weight: .medium))
+                                                                .padding(.horizontal, 5.5)
                                                                 .padding(.vertical, 2)
-                                                                .background(palette.accentSoft, in: Capsule())
-                                                                .foregroundStyle(palette.accent)
+                                                                .background(palette.surfaceSubtle, in: Capsule())
+                                                                .foregroundStyle(.secondary)
                                                         }
                                                         .buttonStyle(.plain)
-                                                        .help("Open in New Tab (⌥-click)")
+                                                        .help("Replace current tab instead (⌥-click)")
                                                     }
 
                                                     HStack(spacing: 3) {
                                                         if isHovered {
-                                                            Text("Load")
+                                                            Text(onOpenInNewTab != nil ? "New Tab" : "Load")
                                                                 .font(.system(size: 10.5, weight: .semibold))
                                                         }
-                                                        Image(systemName: "arrow.right.circle.fill")
-                                                            .font(.system(size: 12.5))
+                                                        Image(systemName: onOpenInNewTab != nil ? "plus.rectangle.on.rectangle" : "arrow.right.circle.fill")
+                                                            .font(.system(size: 12))
                                                     }
                                                     .foregroundStyle(isHovered || isCurrent ? palette.accent : palette.accent.opacity(0.65))
                                                 }

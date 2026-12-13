@@ -162,9 +162,15 @@ private struct MacELabCommands: Commands {
             Button("Explore Examples…") { store?.activeModal = .examples }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
             Divider()
-            Button("Open .elab File…") { store?.openElabFilePanel() }
+            Button("Open .elab File…") {
+                if let mgr = tabManager {
+                    mgr.openFileInNewTabPanel()
+                } else {
+                    store?.openElabFilePanel()
+                }
+            }
                 .keyboardShortcut("o", modifiers: .command)
-            Button("Open .elab File in New Tab…") { tabManager?.openFileInNewTabPanel() }
+            Button("Open .elab File in Current Tab…") { store?.openElabFilePanel() }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
             Divider()
             Button("Close Tab") {
@@ -187,7 +193,11 @@ private struct MacELabCommands: Commands {
                 } else {
                     ForEach(recentStore.items) { item in
                         Button {
-                            store?.openRecentItem(item)
+                            if let mgr = tabManager {
+                                mgr.openRecentInTab(item)
+                            } else {
+                                store?.openRecentItem(item)
+                            }
                         } label: {
                             Label(
                                 item.title,
