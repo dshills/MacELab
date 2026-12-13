@@ -180,6 +180,9 @@ final class WorkbenchStore: ObservableObject {
     @Published var activeModal: ActiveSheetModal?
     @Published var toasts: [ToastNotification] = []
     @Published var isBusy = false
+    @Published var isViewingLocalIndustrialPCB = false
+    private var optimizingIndustrialSignature: String?
+    private var forceAcceptNextBackendEnvelope = false
 
     // Learning guide state
     @Published var activeLesson: LearningActivity?
@@ -304,6 +307,7 @@ final class WorkbenchStore: ObservableObject {
 
     func pollOnce(force: Bool = false) async {
         guard let client else { return }
+        if isViewingLocalIndustrialPCB && !force { return }
         do {
             let afterRev = force ? nil : snapshot?.revision
             let env = try await client.fetchState(
@@ -336,8 +340,10 @@ final class WorkbenchStore: ObservableObject {
 
         // Reject stale out-of-order poll responses so an in-flight poll can NEVER roll back
         // a newer command_revision or presentation revision!
+        let bypassStaleCheck = forceAcceptNextBackendEnvelope
+        forceAcceptNextBackendEnvelope = false
         let sameInstance = (instanceID == nil || env.instanceID == nil || env.instanceID == instanceID)
-        if sameInstance, let current = self.snapshot {
+        if !bypassStaleCheck, sameInstance, let current = self.snapshot {
             if nextState.revision < current.revision {
                 return
             }
@@ -417,7 +423,7 @@ final class WorkbenchStore: ObservableObject {
             activeLesson = nil
         }
 
-        if forceFit || generationChanged || sheetChanged {
+        if forceFit || bypassStaleCheck || generationChanged || sheetChanged {
             fitRequestCounter += 1
         }
         syncPhysicalLayoutsIfNeeded()
@@ -451,6 +457,12 @@ final class WorkbenchStore: ObservableObject {
         guard let client else {
             notify("Workbench is still connecting.", isError: true)
             return nil
+        }
+        if isViewingLocalIndustrialPCB {
+            isViewingLocalIndustrialPCB = false
+            optimizingIndustrialSignature = nil
+            forceAcceptNextBackendEnvelope = true
+            await pollOnce(force: true)
         }
         let capability = catalog?.commands.first(where: { $0.id == name })
         let isMutation = capability?.mutation ?? true
@@ -515,6 +527,15 @@ final class WorkbenchStore: ObservableObject {
     }
 
     // MARK: - Computed Helpers
+
+    /// Full example catalog combining all ELab live-simulated examples and large-scale 6-layer industrial PCB references.
+    var allExamples: [ExampleInfo] {
+        (catalog?.examples ?? []) + IndustrialPCBExamples.industrialExamples
+    }
+
+    var totalExampleCount: Int {
+        allExamples.count
+    }
 
     var activeScope: ScopeState? {
         if let rec = snapshot?.recording, rec.viewing {
@@ -754,6 +775,10 @@ final class WorkbenchStore: ObservableObject {
         } else {
             selectedIDs = [id]
         }
+        if isViewingLocalIndustrialPCB {
+            snapshot?.selected = id.isEmpty ? nil : id
+            return
+        }
         Task {
             await runCommand("component.select", params: ["id": .string(id)], silentError: true)
         }
@@ -943,12 +968,121 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func loadExample(_ exampleID: String, title: String? = nil) {
+        if IndustrialPCBExamples.isIndustrialExample(exampleID) {
+            guardedReplace(
+                title: "Open industrial PCB reference?",
+                message: "Your current circuit has unsaved changes. It will remain archived in Recovery History before opening this 6-layer PCB reference."
+            ) { [weak self] in
+                await MainActor.run {
+                    self?.loadIndustrialExampleNow(exampleID)
+                }
+            }
+            return
+        }
         guardedReplace(
             title: "Open example circuit?",
             message: "Your current circuit has unsaved changes. A recovery copy will be archived before loading this example."
         ) { [weak self] in
+            if self?.isViewingLocalIndustrialPCB == true {
+                self?.isViewingLocalIndustrialPCB = false
+                self?.optimizingIndustrialSignature = nil
+                self?.forceAcceptNextBackendEnvelope = true
+            }
             await self?.runCommand("example.load", params: ["id": .string(exampleID), "discard_changes": .bool(true)], toastMessage: title.map { "Loaded \($0)" })
         }
+    }
+
+    /// Loads one of the large-scale 6-layer industrial PCB reference systems (52, 84, or 121 parts)
+    /// directly into Schematic, Breadboard, PCB, and 3D X-Ray views without hitting the live solver cap.
+    func loadIndustrialExampleNow(_ exampleID: String, synchronousPCB: Bool = false) {
+        guard let base = snapshot,
+              let exInfo = IndustrialPCBExamples.info(for: exampleID),
+              let nextSnap = IndustrialPCBExamples.buildSnapshot(id: exampleID, base: base),
+              let nextScene = IndustrialPCBExamples.buildScene(id: exampleID, symbols: catalog?.symbols ?? [:]) else {
+            notify("Industrial PCB reference “\(exampleID)” could not be constructed.", isError: true)
+            return
+        }
+
+        stopAudioPlayback()
+        isViewingLocalIndustrialPCB = true
+        activeLesson = nil
+        selectedIDs.removeAll()
+        workspace = WorkspaceInfo(name: exInfo.title)
+        scene = nextScene
+        snapshot = nextSnap
+        fitRequestCounter += 1
+
+        let sig = PhysicalNetlistHelper.circuitSignature(for: nextSnap)
+        let key = layoutStorageKey
+        let dataDir = engineManager.dataDirectory
+        let strategy = pcbLayoutStrategy
+
+        // Fast path: already cached for current Engine version
+        if let saved = PhysicalLayoutStorage.load(key: key, dataDirectory: dataDir),
+           saved.breadboard.circuitSignature == sig,
+           saved.pcb.circuitSignature == sig,
+           (saved.pcb.isUserCustomized || saved.pcb.engineVersion >= PCBLayout.currentEngineVersion) {
+            breadboardLayout = saved.breadboard
+            pcbLayout = saved.pcb
+            optimizingIndustrialSignature = nil
+            clearPCBUndoHistory()
+            notify("Loaded \(exInfo.title) — 6-Layer PCB ready")
+            return
+        }
+
+        // Build breadboard immediately and optimize the 6-Layer PCB
+        breadboardLayout = BreadboardAutoBuilder.autoBuild(from: nextSnap)
+        clearPCBUndoHistory()
+
+        if synchronousPCB {
+            pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: nextSnap, existing: nil, strategy: strategy)
+            optimizingIndustrialSignature = nil
+            savePhysicalLayouts()
+            notify("Loaded \(exInfo.title) — 6-Layer PCB ready")
+            return
+        }
+
+        // Place initial footprints quickly so PCB/3D canvas shows the board immediately while routing completes
+        optimizingIndustrialSignature = sig
+        busyCount += 1
+        isBusy = true
+        notify("Loaded \(exInfo.title) — optimizing 6-Layer PCB…")
+
+        // Use a dedicated Foundation.Thread with a 4 MB stack for large multi-layer portfolio optimization
+        final class ThreadBox: @unchecked Sendable {
+            let snap: WorkbenchSnapshot
+            let strategy: PCBLayoutStrategy
+            let sig: String
+            let exampleID: String
+            let title: String
+            let key: String
+            let dataDir: URL
+            weak var store: WorkbenchStore?
+            init(snap: WorkbenchSnapshot, strategy: PCBLayoutStrategy, sig: String, exampleID: String, title: String, key: String, dataDir: URL, store: WorkbenchStore) {
+                self.snap = snap; self.strategy = strategy; self.sig = sig; self.exampleID = exampleID
+                self.title = title; self.key = key; self.dataDir = dataDir; self.store = store
+            }
+        }
+        let box = ThreadBox(snap: nextSnap, strategy: strategy, sig: sig, exampleID: exampleID, title: exInfo.title, key: key, dataDir: dataDir, store: self)
+        let worker = Thread {
+            let optimized = PCBAutoLayoutEngine.autoOptimize(from: box.snap, existing: nil, strategy: box.strategy)
+            let report = PCBPhysicsAnalyzer.analyze(layout: optimized, snapshot: box.snap)
+            Task { @MainActor in
+                guard let store = box.store else { return }
+                store.busyCount = max(0, store.busyCount - 1)
+                store.isBusy = store.busyCount > 0
+                if store.optimizingIndustrialSignature == box.sig {
+                    store.optimizingIndustrialSignature = nil
+                }
+                guard store.isViewingLocalIndustrialPCB, store.snapshot?.example?.info.id == box.exampleID else { return }
+                store.pcbLayout = optimized
+                store.savePhysicalLayouts()
+                store.clearPCBUndoHistory()
+                store.notify("\(box.title) PCB ready: \(report.overallScore)/100 (\(optimized.placements.count) parts, \(optimized.traces.count) traces)")
+            }
+        }
+        worker.stackSize = 4 * 1024 * 1024
+        worker.start()
     }
 
     func startLearningActivity(_ activity: LearningActivity) {
@@ -1012,6 +1146,11 @@ final class WorkbenchStore: ObservableObject {
             message: "Your current circuit has unsaved changes. It will be archived in Recovery History before opening."
         ) { [weak self] in
             guard let self, let client = self.client, let guards = self.currentGuards else { return }
+            if self.isViewingLocalIndustrialPCB {
+                self.isViewingLocalIndustrialPCB = false
+                self.optimizingIndustrialSignature = nil
+                self.forceAcceptNextBackendEnvelope = true
+            }
             do {
                 let env = try await client.projectAction(
                     action: isRecovery ? "recover" : "open",
@@ -1076,6 +1215,11 @@ final class WorkbenchStore: ObservableObject {
             message: "Your current circuit has unsaved changes. A recovery copy will be archived before importing."
         ) { [weak self] in
             guard let self, let client = self.client, let guards = self.currentGuards else { return }
+            if self.isViewingLocalIndustrialPCB {
+                self.isViewingLocalIndustrialPCB = false
+                self.optimizingIndustrialSignature = nil
+                self.forceAcceptNextBackendEnvelope = true
+            }
             do {
                 let data = try Data(contentsOf: url)
                 _ = try await client.uploadProject(
@@ -1357,6 +1501,9 @@ final class WorkbenchStore: ObservableObject {
     func syncPhysicalLayoutsIfNeeded() {
         let sig = PhysicalNetlistHelper.circuitSignature(for: snapshot)
         guard !sig.isEmpty else { return }
+        if optimizingIndustrialSignature == sig {
+            return
+        }
         if breadboardLayout.circuitSignature == sig
             && pcbLayout.circuitSignature == sig
             && (pcbLayout.isUserCustomized || pcbLayout.engineVersion >= PCBLayout.currentEngineVersion) {

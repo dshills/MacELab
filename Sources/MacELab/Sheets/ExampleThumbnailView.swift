@@ -32,7 +32,10 @@ final class ExampleThumbnailStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let cached { return cached }
-        let loaded = Self.loadFromBundle()
+        var loaded = Self.loadFromBundle()
+        for (id, thumb) in IndustrialPCBExamples.thumbnails() {
+            loaded[id] = thumb
+        }
         cached = loaded
         return loaded
     }

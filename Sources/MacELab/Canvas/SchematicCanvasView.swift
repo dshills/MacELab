@@ -1177,7 +1177,7 @@ struct SchematicCanvasView: View {
         } else {
             Button("Fit Circuit to View") { fitToCircuit(size: canvasSize) }
             Button("Add Component… (⌘K)") { store.activeModal = .commandPalette() }
-            Button("Explore \(store.catalog?.examples.count ?? 90) Examples…") { store.activeModal = .examples }
+            Button("Explore \(store.totalExampleCount) Examples…") { store.activeModal = .examples }
             Divider()
             Button("Why Isn’t This Working?") { store.activeModal = .troubleshoot }
             Button("Manage Sheets…") { store.activeModal = .manageSheets }

@@ -13,16 +13,67 @@ struct ExamplesBrowserSheet: View {
         StudioPalette.resolve(store.appearance, systemScheme: systemScheme)
     }
 
-    private var categories: [ExampleCategory] {
-        if let cats = store.catalog?.categories, !cats.isEmpty {
-            return cats
+    private var allExamples: [ExampleInfo] {
+        store.allExamples
+    }
+
+    private func exampleCount(for categoryID: String) -> Int {
+        switch categoryID {
+        case "all":
+            return allExamples.count
+        case IndustrialPCBExamples.industrialCategoryID:
+            return allExamples.filter { IndustrialPCBExamples.proPCBShowcaseIDs.contains($0.id) }.count
+        case "start":
+            return allExamples.filter { IndustrialPCBExamples.starterIDs.contains($0.id) }.count
+        default:
+            return allExamples.filter { IndustrialPCBExamples.authoritativeCategory(for: $0) == categoryID }.count
         }
-        return [ExampleCategory(id: "all", name: "All Circuits", count: store.catalog?.examples.count)]
+    }
+
+    private var categories: [ExampleCategory] {
+        var result: [ExampleCategory] = [
+            ExampleCategory(id: "all", name: "All Circuits", count: allExamples.count),
+            ExampleCategory(
+                id: IndustrialPCBExamples.industrialCategoryID,
+                name: "Pro & Industrial PCBs",
+                count: exampleCount(for: IndustrialPCBExamples.industrialCategoryID)
+            )
+        ]
+
+        if let cats = store.catalog?.categories, !cats.isEmpty {
+            for cat in cats where cat.id != "all" && cat.id != IndustrialPCBExamples.industrialCategoryID {
+                let c = exampleCount(for: cat.id)
+                if c > 0 {
+                    result.append(ExampleCategory(id: cat.id, name: cat.name, count: c))
+                }
+            }
+        } else {
+            let defaults: [(String, String)] = [
+                ("start", "Start here"),
+                ("basics", "Basics"),
+                ("transistors", "Transistors"),
+                ("timers", "555 Timers"),
+                ("logic", "Digital Logic"),
+                ("sensors", "Sensors"),
+                ("power", "Power & Switching"),
+                ("motors", "Motors"),
+                ("sound", "Sound"),
+                ("analysis", "Analog & Analysis")
+            ]
+            for (cid, cname) in defaults {
+                let c = exampleCount(for: cid)
+                if c > 0 {
+                    result.append(ExampleCategory(id: cid, name: cname, count: c))
+                }
+            }
+        }
+        return result
     }
 
     private func categoryIcon(for id: String) -> String {
         switch id {
         case "all": return "square.grid.2x2"
+        case IndustrialPCBExamples.industrialCategoryID: return "cpu.fill"
         case "start": return "sparkles"
         case "basics": return "bolt.circle"
         case "transistors": return "cpu"
@@ -37,39 +88,61 @@ struct ExamplesBrowserSheet: View {
         }
     }
 
-    private func inferredCategory(for ex: ExampleInfo) -> String {
-        if let cat = ex.category, !cat.isEmpty { return cat }
-        let hay = "\(ex.id) \(ex.title)".lowercased()
-        if hay.contains("555") { return "timers" }
-        if hay.contains("motor") || hay.contains("hbridge") { return "motors" }
-        if hay.contains("speaker") || hay.contains("buzzer") || hay.contains("tone") || hay.contains("piezo") || hay.contains("alarm") { return "sound" }
-        if hay.contains("logic") || hay.contains("flip") || hay.contains("counter") || hay.contains("shift") || hay.contains("bcd") || hay.contains("segment") { return "logic" }
-        if hay.contains("ldr") || hay.contains("photo") || hay.contains("therm") || hay.contains("sensor") || hay.contains("comparator") || hay.contains("light") { return "sensors" }
-        if hay.contains("buck") || hay.contains("regulator") || hay.contains("relay") || hay.contains("triac") || hay.contains("scr") || hay.contains("rectifier") || hay.contains("battery") || hay.contains("transformer") || hay.contains("supply") || hay.contains("flyback") { return "power" }
-        if hay.contains("opamp") || hay.contains("amp") || hay.contains("filter") || hay.contains("noise") || hay.contains("bode") { return "analysis" }
-        if hay.contains("npn") || hay.contains("pnp") || hay.contains("mos") || hay.contains("jfet") || hay.contains("transistor") || hay.contains("emitter") || hay.contains("push-pull") { return "transistors" }
-        return "basics"
+    private func categoryBadgeLabel(for ex: ExampleInfo) -> String {
+        if IndustrialPCBExamples.isIndustrialExample(ex.id) {
+            return "6-Layer PCB"
+        }
+        let catID = IndustrialPCBExamples.authoritativeCategory(for: ex)
+        if let name = store.catalog?.categories.first(where: { $0.id == catID })?.name {
+            return name
+        }
+        return catID.replacingOccurrences(of: "-", with: " ").capitalized
     }
 
-    private let starterIDs: Set<String> = ["led", "rc", "discrete-hbridge", "dual-hbridge", "amplifier-speaker", "rlc", "555-astable", "npn"]
-
     private var filteredExamples: [ExampleInfo] {
-        let all = store.catalog?.examples ?? []
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return all.filter { ex in
+        let filtered = allExamples.filter { ex in
             let catMatch: Bool = {
-                if selectedCategory == "all" { return true }
-                if selectedCategory == "start" { return starterIDs.contains(ex.id) || ex.id.contains("led") || ex.id == "rc" }
-                return inferredCategory(for: ex) == selectedCategory
+                switch selectedCategory {
+                case "all":
+                    return true
+                case IndustrialPCBExamples.industrialCategoryID:
+                    return IndustrialPCBExamples.proPCBShowcaseIDs.contains(ex.id)
+                case "start":
+                    return IndustrialPCBExamples.starterIDs.contains(ex.id)
+                default:
+                    return IndustrialPCBExamples.authoritativeCategory(for: ex) == selectedCategory
+                }
             }()
             guard catMatch else { return false }
             if q.isEmpty { return true }
+            let badge = IndustrialPCBExamples.complexityBadge(for: ex.id)?.lowercased() ?? ""
+            let catName = categoryBadgeLabel(for: ex).lowercased()
             return ex.title.lowercased().contains(q) ||
                 ex.id.lowercased().contains(q) ||
+                catName.contains(q) ||
+                badge.contains(q) ||
+                (ex.summary?.lowercased().contains(q) ?? false) ||
                 (ex.question?.lowercased().contains(q) ?? false) ||
                 (ex.expected?.lowercased().contains(q) ?? false) ||
                 (ex.tryNext?.lowercased().contains(q) ?? false)
         }
+        if selectedCategory == IndustrialPCBExamples.industrialCategoryID {
+            let order: [String: Int] = [
+                "full-class-ab": 0,
+                "isolated-dual-psu": 1,
+                "pro-buck-smps": 2,
+                "pro-hbridge-motor": 3,
+                "pro-tia-sensor": 4,
+                "pro-digital-telemetry": 5,
+                "dual-hbridge": 6,
+                "scale-52-controller": 7,
+                "scale-85-industrial": 8,
+                "scale-120-mixed-smd": 9
+            ]
+            return filtered.sorted { (order[$0.id] ?? 99) < (order[$1.id] ?? 99) }
+        }
+        return filtered
     }
 
     var body: some View {
@@ -82,7 +155,7 @@ struct ExamplesBrowserSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Explore Example Circuits")
                         .font(.system(size: 17, weight: .bold))
-                    Text("\(store.catalog?.examples.count ?? 90) ready-to-simulate circuits with live vector schematic previews — click any card to load it.")
+                    Text("\(allExamples.count) circuits (\(store.catalog?.examples.count ?? 95) live-simulated + \(IndustrialPCBExamples.industrialExamples.count) 6-layer industrial PCB references) — click any card to load it.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -125,9 +198,7 @@ struct ExamplesBrowserSheet: View {
                         Text(cat.name)
                             .font(.system(size: 12.5, weight: selectedCategory == cat.id ? .semibold : .regular))
                         Spacer()
-                        let count = cat.count ?? (cat.id == "all"
-                            ? (store.catalog?.examples.count ?? 0)
-                            : (store.catalog?.examples.filter { inferredCategory(for: $0) == cat.id }.count ?? 0))
+                        let count = cat.count ?? exampleCount(for: cat.id)
                         Text("\(count)")
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -167,7 +238,7 @@ struct ExamplesBrowserSheet: View {
                                 } label: {
                                     VStack(alignment: .leading, spacing: 0) {
                                         // Retina vector mini-schematic viewport
-                                        ZStack(alignment: .topTrailing) {
+                                        ZStack {
                                             ExampleThumbnailCanvas(
                                                 thumbnail: thumbnails[ex.id],
                                                 symbols: symbols,
@@ -177,15 +248,35 @@ struct ExamplesBrowserSheet: View {
                                             .frame(height: 118)
                                             .clipped()
 
-                                            if isCurrent {
-                                                Text("Open")
-                                                    .font(.system(size: 10, weight: .bold))
-                                                    .padding(.horizontal, 7)
-                                                    .padding(.vertical, 2.5)
-                                                    .background(palette.accent, in: Capsule())
-                                                    .foregroundStyle(.white)
-                                                    .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
-                                                    .padding(7)
+                                            VStack {
+                                                HStack {
+                                                    if let badge = IndustrialPCBExamples.complexityBadge(for: ex.id) {
+                                                        Text(badge)
+                                                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                                            .padding(.horizontal, 6.5)
+                                                            .padding(.vertical, 2.5)
+                                                            .background(
+                                                                IndustrialPCBExamples.isIndustrialExample(ex.id)
+                                                                    ? Color.orange.opacity(0.92)
+                                                                    : palette.accent.opacity(0.88),
+                                                                in: Capsule()
+                                                            )
+                                                            .foregroundStyle(.white)
+                                                            .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+                                                    }
+                                                    Spacer()
+                                                    if isCurrent {
+                                                        Text("Open")
+                                                            .font(.system(size: 10, weight: .bold))
+                                                            .padding(.horizontal, 7)
+                                                            .padding(.vertical, 2.5)
+                                                            .background(palette.accent, in: Capsule())
+                                                            .foregroundStyle(.white)
+                                                            .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
+                                                    }
+                                                }
+                                                .padding(7)
+                                                Spacer()
                                             }
                                         }
 
@@ -211,12 +302,21 @@ struct ExamplesBrowserSheet: View {
                                             Spacer(minLength: 4)
 
                                             HStack {
-                                                Text(inferredCategory(for: ex).replacingOccurrences(of: "-", with: " ").capitalized)
+                                                Text(categoryBadgeLabel(for: ex))
                                                     .font(.system(size: 9.5, weight: .semibold))
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 2)
-                                                    .background(palette.surfaceSubtle, in: Capsule())
-                                                    .foregroundStyle(.secondary)
+                                                    .background(
+                                                        IndustrialPCBExamples.isIndustrialExample(ex.id)
+                                                            ? Color.orange.opacity(0.16)
+                                                            : palette.surfaceSubtle,
+                                                        in: Capsule()
+                                                    )
+                                                    .foregroundStyle(
+                                                        IndustrialPCBExamples.isIndustrialExample(ex.id)
+                                                            ? Color.orange
+                                                            : .secondary
+                                                    )
 
                                                 Spacer()
 

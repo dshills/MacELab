@@ -2110,4 +2110,76 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(unrouted120.isEmpty, "120-part 6-Layer Mixed-SMD PCB must have 0 unrouted airwires")
         XCTAssertGreaterThanOrEqual(rep120.overallScore, 85, "120-part 6-Layer Mixed-SMD industrial PCB should score ≥ 85/100, got \(rep120.overallScore)")
     }
+
+    /// Verifies that Example Explorer exposes ALL 98 examples (95 live-simulated ELab + 3 6-layer industrial PCBs),
+    /// every example has a valid Retina vector thumbnail and authoritative category, and loading a 6-layer
+    /// industrial PCB reference works cleanly without background polling overwriting it.
+    @MainActor
+    func testExampleExplorerCompleteCatalogAndIndustrialLoading() async throws {
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        let elabExamples = store.catalog?.examples ?? []
+        let allExamples = store.allExamples
+        XCTAssertEqual(elabExamples.count, 95, "ELab backend should expose all 95 live-simulated examples")
+        XCTAssertEqual(IndustrialPCBExamples.industrialExamples.count, 3, "Should expose all 3 large-scale 6-layer industrial PCB references")
+        XCTAssertEqual(allExamples.count, 98, "Example Explorer should expose all 98 examples combined")
+        XCTAssertEqual(store.totalExampleCount, 98)
+
+        let allIDs = Set(allExamples.map(\.id))
+        XCTAssertEqual(allIDs.count, 98, "All 98 example IDs must be unique")
+
+        // Every Pro & Industrial PCB showcase example must exist in Example Explorer
+        for proID in IndustrialPCBExamples.proPCBShowcaseIDs {
+            XCTAssertTrue(allIDs.contains(proID), "Pro & Industrial PCB showcase example '\(proID)' missing from Example Explorer")
+        }
+
+        // Every starter example must exist in Example Explorer
+        for starterID in IndustrialPCBExamples.starterIDs {
+            XCTAssertTrue(allIDs.contains(starterID), "Starter example '\(starterID)' missing from Example Explorer")
+        }
+
+        // Every single one of the 98 examples must have a valid Retina vector thumbnail and authoritative category
+        let thumbnails = ExampleThumbnailStore.shared.allThumbnails()
+        let validCategories: Set<String> = [
+            "basics", "transistors", "timers", "logic", "sensors",
+            "power", "motors", "sound", "analysis", IndustrialPCBExamples.industrialCategoryID
+        ]
+        for ex in allExamples {
+            let cat = IndustrialPCBExamples.authoritativeCategory(for: ex)
+            XCTAssertTrue(validCategories.contains(cat), "Example '\(ex.id)' mapped to invalid category '\(cat)'")
+            guard let thumb = thumbnails[ex.id] else {
+                XCTFail("Missing Retina vector thumbnail for example '\(ex.id)'")
+                continue
+            }
+            XCTAssertEqual(thumb.b.count, 4, "Thumbnail bounds for '\(ex.id)' must have 4 coordinates")
+            XCTAssertFalse(thumb.parts.isEmpty, "Thumbnail for '\(ex.id)' must contain schematic parts")
+        }
+
+        // Load a 6-layer industrial PCB reference synchronously and verify Schematic + 6L PCB + poll immunity
+        store.loadIndustrialExampleNow("scale-52-controller", synchronousPCB: true)
+        XCTAssertTrue(store.isViewingLocalIndustrialPCB)
+        XCTAssertEqual(store.snapshot?.example?.info.id, "scale-52-controller")
+        XCTAssertEqual(store.pcbLayout.stackup, .sixLayer)
+        XCTAssertGreaterThanOrEqual(store.pcbLayout.placements.count, 50)
+        XCTAssertGreaterThanOrEqual(store.scene?.parts.count ?? 0, 50)
+
+        // Background poll must NOT overwrite the local industrial PCB snapshot
+        await store.pollOnce()
+        XCTAssertTrue(store.isViewingLocalIndustrialPCB)
+        XCTAssertEqual(store.snapshot?.example?.info.id, "scale-52-controller")
+
+        // Local component selection must work without hitting the backend or exiting industrial mode
+        store.selectObject("U1")
+        XCTAssertEqual(store.snapshot?.selected, "U1")
+        XCTAssertTrue(store.isViewingLocalIndustrialPCB)
+
+        // Switching back to a standard live-simulated ELab example cleanly restores normal backend mode
+        let env = await store.runCommand("example.load", params: ["id": .string("led"), "discard_changes": .bool(true)])
+        XCTAssertNotNil(env)
+        XCTAssertFalse(store.isViewingLocalIndustrialPCB)
+        XCTAssertEqual(store.snapshot?.example?.info.id, "led")
+    }
 }
