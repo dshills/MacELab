@@ -81,7 +81,7 @@ private struct InspectTabContent: View {
     var body: some View {
         if let comp = store.selectedComponent {
             VStack(alignment: .leading, spacing: 12) {
-                if store.canvasMode == .breadboard,
+                if store.isModeVisible(.breadboard),
                    let bbPl = store.breadboardLayout.placements.first(where: { $0.componentID == comp.id }) {
                     breadboardPartCard(comp: comp, placement: bbPl)
                 }

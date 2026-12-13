@@ -2411,5 +2411,34 @@ final class MacELabTests: XCTestCase {
         XCTAssertNotNil(BreadboardGuideSidebarView.pinoutTip(for: "npn"))
         XCTAssertNotNil(BreadboardGuideSidebarView.pinoutTip(for: "timer555"))
         XCTAssertNotNil(BreadboardGuideSidebarView.pinoutTip(for: "linear-regulator"))
+
+        // Verify Side-by-Side Split View pairing, anti-duplicate swap, presets, and visibility checks
+        store.setPrimaryCanvasMode(.schematic)
+        XCTAssertFalse(store.isSplitViewActive)
+        store.toggleSplitView()
+        XCTAssertTrue(store.isSplitViewActive)
+        XCTAssertEqual(store.canvasMode, .schematic)
+        XCTAssertEqual(store.splitSecondaryMode, .pcb)
+        XCTAssertTrue(store.isModeVisible(.schematic))
+        XCTAssertTrue(store.isModeVisible(.pcb))
+        XCTAssertFalse(store.isModeVisible(.pcb3D))
+
+        // Selecting the secondary mode as primary swaps cleanly (never shows two identical panes)
+        store.setPrimaryCanvasMode(.pcb)
+        XCTAssertEqual(store.canvasMode, .pcb)
+        XCTAssertEqual(store.splitSecondaryMode, .schematic)
+
+        // Open 2D PCB + Live 3D preset and swap
+        store.openSplitPreset(primary: .pcb, secondary: .pcb3D)
+        XCTAssertEqual(store.canvasMode, .pcb)
+        XCTAssertEqual(store.splitSecondaryMode, .pcb3D)
+        store.swapSplitPanes()
+        XCTAssertEqual(store.canvasMode, .pcb3D)
+        XCTAssertEqual(store.splitSecondaryMode, .pcb)
+
+        // Closing split view returns cleanly to single pane
+        store.toggleSplitView()
+        XCTAssertFalse(store.isSplitViewActive)
+        XCTAssertNil(store.splitSecondaryMode)
     }
 }

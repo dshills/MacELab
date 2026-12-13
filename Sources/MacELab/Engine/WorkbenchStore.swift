@@ -175,6 +175,8 @@ final class WorkbenchStore: ObservableObject {
         didSet { UserDefaults.standard.set(showLiveTelemetryBadges, forKey: "MacELab.showLiveTelemetryBadges") }
     }
     @Published var canvasMode: WorkspaceCanvasMode = .schematic
+    @Published var splitSecondaryMode: WorkspaceCanvasMode? = nil
+    @Published var splitPaneRatio: CGFloat = 0.50
     @Published var breadboardLayout = BreadboardLayout()
     @Published var pcbLayout = PCBLayout()
     @Published var pcbLayoutStrategy: PCBLayoutStrategy = .balanced
@@ -1736,6 +1738,74 @@ final class WorkbenchStore: ObservableObject {
         pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
         notify("Moved \(componentID) to \(side.rawValue) side")
+    }
+
+    var isSplitViewActive: Bool {
+        splitSecondaryMode != nil
+    }
+
+    func isModeVisible(_ mode: WorkspaceCanvasMode) -> Bool {
+        canvasMode == mode || splitSecondaryMode == mode
+    }
+
+    /// Switches the primary canvas mode while preventing identical duplicate split panes.
+    func setPrimaryCanvasMode(_ mode: WorkspaceCanvasMode) {
+        if mode == .pcb || mode == .pcb3D || mode == .breadboard {
+            syncPhysicalLayoutsIfNeeded()
+        }
+        if let secondary = splitSecondaryMode, secondary == mode {
+            splitSecondaryMode = canvasMode
+        }
+        canvasMode = mode
+    }
+
+    /// Opens or closes Side-by-Side Split View with an intelligent companion pane
+    /// (Schematic ↔ PCB, 2D PCB ↔ Live 3D, Breadboard ↔ Schematic).
+    func toggleSplitView() {
+        if splitSecondaryMode != nil {
+            splitSecondaryMode = nil
+            return
+        }
+        syncPhysicalLayoutsIfNeeded()
+        switch canvasMode {
+        case .schematic:
+            splitSecondaryMode = .pcb
+        case .pcb:
+            splitSecondaryMode = .pcb3D
+        case .pcb3D:
+            canvasMode = .pcb
+            splitSecondaryMode = .pcb3D
+        case .breadboard:
+            splitSecondaryMode = .schematic
+        }
+    }
+
+    func openSplitPreset(primary: WorkspaceCanvasMode, secondary: WorkspaceCanvasMode) {
+        syncPhysicalLayoutsIfNeeded()
+        canvasMode = primary
+        splitSecondaryMode = (secondary == primary) ? nil : secondary
+    }
+
+    func setSplitSecondaryMode(_ mode: WorkspaceCanvasMode?) {
+        guard let mode else {
+            splitSecondaryMode = nil
+            return
+        }
+        if mode == .pcb || mode == .pcb3D || mode == .breadboard {
+            syncPhysicalLayoutsIfNeeded()
+        }
+        if mode == canvasMode {
+            swapSplitPanes()
+            return
+        }
+        splitSecondaryMode = mode
+    }
+
+    func swapSplitPanes() {
+        guard let secondary = splitSecondaryMode else { return }
+        let prevPrimary = canvasMode
+        canvasMode = secondary
+        splitSecondaryMode = prevPrimary
     }
 
     func focusPCB(at point: PCBPointMM) {

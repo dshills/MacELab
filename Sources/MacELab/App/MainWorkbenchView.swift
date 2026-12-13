@@ -10,6 +10,7 @@ struct MainWorkbenchView: View {
     @State private var sidebarWidth: CGFloat = 248
     @State private var inspectorWidth: CGFloat = 310
     @State private var dragBaseInstrumentHeight: CGFloat?
+    @State private var dragBaseSplitRatio: CGFloat?
     @State private var headerWidth: CGFloat = 1440
     @State private var showThemePopover = false
 
@@ -109,22 +110,11 @@ struct MainWorkbenchView: View {
                     Rectangle().fill(palette.borderSubtle).frame(width: 1)
                 }
 
-                // Center: Active Workspace Canvas (Schematic | Breadboard | PCB | 3D) + Resizable Instrument Bench
+                // Center: Active Workspace Canvas (Single or Side-by-Side Split View) + Resizable Instrument Bench
                 VStack(spacing: 0) {
-                    Group {
-                        switch store.canvasMode {
-                        case .schematic:
-                            SchematicCanvasView(store: store, palette: palette)
-                        case .breadboard:
-                            BreadboardCanvasView(store: store, palette: palette)
-                        case .pcb:
-                            PCBLayoutCanvasView(store: store, palette: palette)
-                        case .pcb3D:
-                            PCB3DCanvasView(store: store, palette: palette)
-                        }
-                    }
-                    .id(tabManager?.activeTabID)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    workspaceCanvasRegion
+                        .id(tabManager?.activeTabID)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if store.showInstruments {
                         // Precision drag splitter handle
@@ -197,6 +187,155 @@ struct MainWorkbenchView: View {
         }
     }
 
+    // MARK: - Single / Side-by-Side Split Canvas Region
+
+    @ViewBuilder
+    private var workspaceCanvasRegion: some View {
+        if let secondaryMode = store.splitSecondaryMode {
+            GeometryReader { geo in
+                let dividerW: CGFloat = 7
+                let usableW = max(200, geo.size.width - dividerW)
+                let clampedRatio = min(max(store.splitPaneRatio, 0.28), 0.72)
+                let leftW = usableW * clampedRatio
+                let rightW = usableW - leftW
+
+                HStack(spacing: 0) {
+                    canvasView(for: store.canvasMode)
+                        .frame(width: leftW, height: geo.size.height)
+                        .clipped()
+
+                    // Precision draggable vertical splitter (double-click resets 50/50)
+                    ZStack {
+                        palette.sidebarBackground
+                        Capsule()
+                            .fill(Color.primary.opacity(0.22))
+                            .frame(width: 3, height: 34)
+                    }
+                    .frame(width: dividerW, height: geo.size.height)
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(palette.borderSubtle).frame(width: 1)
+                    }
+                    .overlay(alignment: .trailing) {
+                        Rectangle().fill(palette.borderSubtle).frame(width: 1)
+                    }
+                    .onHover { hovering in
+                        if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                    }
+                    .onTapGesture(count: 2) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            store.splitPaneRatio = 0.50
+                        }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 1)
+                            .onChanged { value in
+                                if dragBaseSplitRatio == nil {
+                                    dragBaseSplitRatio = store.splitPaneRatio
+                                }
+                                if let base = dragBaseSplitRatio, usableW > 0 {
+                                    let next = base + (value.translation.width / usableW)
+                                    store.splitPaneRatio = min(max(next, 0.28), 0.72)
+                                }
+                            }
+                            .onEnded { _ in
+                                dragBaseSplitRatio = nil
+                            }
+                    )
+
+                    // Right Companion Pane with compact mode header
+                    VStack(spacing: 0) {
+                        splitSecondaryHeader(activeMode: secondaryMode)
+                        canvasView(for: secondaryMode)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                    }
+                    .frame(width: rightW, height: geo.size.height)
+                }
+            }
+        } else {
+            canvasView(for: store.canvasMode)
+        }
+    }
+
+    @ViewBuilder
+    private func canvasView(for mode: WorkspaceCanvasMode) -> some View {
+        switch mode {
+        case .schematic:
+            SchematicCanvasView(store: store, palette: palette)
+        case .breadboard:
+            BreadboardCanvasView(store: store, palette: palette)
+        case .pcb:
+            PCBLayoutCanvasView(store: store, palette: palette)
+        case .pcb3D:
+            PCB3DCanvasView(store: store, palette: palette)
+        }
+    }
+
+    private func splitSecondaryHeader(activeMode: WorkspaceCanvasMode) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 2) {
+                ForEach(WorkspaceCanvasMode.allCases) { mode in
+                    let isSelected = activeMode == mode
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            store.setSplitSecondaryMode(mode)
+                        }
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: mode.iconName)
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(mode.rawValue)
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 3)
+                        .background(isSelected ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 5))
+                        .foregroundStyle(isSelected ? palette.accent : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    store.swapSplitPanes()
+                }
+            } label: {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 20)
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+            .help("Swap Left and Right Split Panes")
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    store.setSplitSecondaryMode(nil)
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+            .help("Close Split View (⌥⌘D)")
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .background(palette.windowBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(palette.borderSubtle).frame(height: 1)
+        }
+    }
+
     // MARK: - Apple Pro Studio Header Bar
 
     private var topHeaderBar: some View {
@@ -246,11 +385,8 @@ struct MainWorkbenchView: View {
                     ForEach(WorkspaceCanvasMode.allCases) { mode in
                         let active = store.canvasMode == mode
                         Button {
-                            if mode == .pcb || mode == .pcb3D || mode == .breadboard {
-                                store.syncPhysicalLayoutsIfNeeded()
-                            }
                             withAnimation(.easeInOut(duration: 0.14)) {
-                                store.canvasMode = mode
+                                store.setPrimaryCanvasMode(mode)
                             }
                         } label: {
                             HStack(spacing: 4) {
@@ -274,6 +410,25 @@ struct MainWorkbenchView: View {
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
                 .padding(.leading, compact ? 0 : 4)
+
+                // Side-by-Side Split View Toggle (Schematic ↔ PCB, 2D PCB ↔ Live 3D)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.toggleSplitView()
+                    }
+                } label: {
+                    Image(systemName: "rectangle.split.2x1")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(store.isSplitViewActive ? palette.accent : .secondary)
+                        .frame(width: 28, height: 26)
+                        .background(store.isSplitViewActive ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(store.isSplitViewActive ? palette.accent.opacity(0.6) : palette.borderSubtle, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(store.isSplitViewActive ? "Close Side-by-Side Split View (⌥⌘D)" : "Open Side-by-Side Split View (⌥⌘D)")
             }
             .fixedSize(horizontal: true, vertical: false)
 

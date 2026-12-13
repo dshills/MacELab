@@ -329,7 +329,7 @@ struct PCBLayoutCanvasView: View {
             }
         }
         .onChange(of: store.pcbFocusRequestCounter) { _, _ in
-            guard store.canvasMode == .pcb, let pt = store.focusedPCBPointMM else { return }
+            guard store.isModeVisible(.pcb), let pt = store.focusedPCBPointMM else { return }
             focusedDRCLocation = pt
             let boardCenterX = store.pcbLayout.widthMM * 0.5
             let boardCenterY = store.pcbLayout.heightMM * 0.5
@@ -339,12 +339,12 @@ struct PCBLayoutCanvasView: View {
             }
         }
         .onChange(of: store.fitRequestCounter) { _, _ in
-            if store.canvasMode == .pcb {
+            if store.isModeVisible(.pcb) {
                 resetViewport()
             }
         }
         .onChange(of: store.zoomRequestDelta) { _, delta in
-            guard store.canvasMode == .pcb, delta != 0 else { return }
+            guard store.isModeVisible(.pcb), delta != 0 else { return }
             withAnimation(.easeOut(duration: 0.14)) {
                 viewZoom = max(0.45, min(6.0, viewZoom * (delta > 0 ? 1.25 : 0.8)))
             }

@@ -326,23 +326,38 @@ private struct MacELabCommands: Commands {
 
         // Physical Layout Menu
         CommandMenu("Layout") {
-            Button("Schematic View") { store?.canvasMode = .schematic }
+            Button("Schematic View") { store?.setPrimaryCanvasMode(.schematic) }
                 .keyboardShortcut("1", modifiers: .command)
-            Button("Breadboard Studio") {
-                store?.syncPhysicalLayoutsIfNeeded()
-                store?.canvasMode = .breadboard
-            }
+            Button("Breadboard Studio") { store?.setPrimaryCanvasMode(.breadboard) }
                 .keyboardShortcut("2", modifiers: .command)
-            Button("PCB Layout Editor") {
-                store?.syncPhysicalLayoutsIfNeeded()
-                store?.canvasMode = .pcb
-            }
+            Button("PCB Layout Editor") { store?.setPrimaryCanvasMode(.pcb) }
                 .keyboardShortcut("3", modifiers: .command)
-            Button("3D Board View") {
-                store?.syncPhysicalLayoutsIfNeeded()
-                store?.canvasMode = .pcb3D
-            }
+            Button("3D Board View") { store?.setPrimaryCanvasMode(.pcb3D) }
                 .keyboardShortcut("4", modifiers: .command)
+            Divider()
+            Button(store?.isSplitViewActive == true ? "Close Split View" : "Toggle Side-by-Side Split View") {
+                store?.toggleSplitView()
+            }
+            .keyboardShortcut("d", modifiers: [.command, .option])
+            Menu("Split View Presets") {
+                Button("Schematic + PCB") {
+                    store?.openSplitPreset(primary: .schematic, secondary: .pcb)
+                }
+                Button("2D PCB + Live 3D") {
+                    store?.openSplitPreset(primary: .pcb, secondary: .pcb3D)
+                }
+                Button("Schematic + Live 3D") {
+                    store?.openSplitPreset(primary: .schematic, secondary: .pcb3D)
+                }
+                Button("Schematic + Breadboard") {
+                    store?.openSplitPreset(primary: .schematic, secondary: .breadboard)
+                }
+                Divider()
+                Button("Swap Left & Right Panes") {
+                    store?.swapSplitPanes()
+                }
+                .disabled(store?.isSplitViewActive != true)
+            }
             Divider()
             Button("Auto-Build Breadboard") {
                 store?.canvasMode = .breadboard
