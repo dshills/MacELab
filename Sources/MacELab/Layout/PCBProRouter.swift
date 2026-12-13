@@ -180,23 +180,38 @@ enum PCBAStarRouter {
             }
         }
 
+        // Order by physics priority, grouping each multi-pin net in strict Prim MST edge order so Steiner T-junctions are 100% tree-valid!
+        func edgeOrder(_ wire: PCBRatsnestLine) -> Int {
+            Int(wire.id.split(separator: "-").last ?? "0") ?? 0
+        }
+        var netFirstLen: [String: Double] = [:]
+        for w in baseAirwires {
+            let d = hypot(w.to.x - w.from.x, w.to.y - w.from.y)
+            netFirstLen[w.netID] = min(netFirstLen[w.netID] ?? .greatestFiniteMagnitude, d)
+        }
         let ordered = baseAirwires.sorted { a, b in
             let ra = priorityRank(a.netID), rb = priorityRank(b.netID)
             if ra != rb { return ra < rb }
-            return hypot(a.to.x - a.from.x, a.to.y - a.from.y) < hypot(b.to.x - b.from.x, b.to.y - b.from.y)
+            if a.netID != b.netID {
+                let la = netFirstLen[a.netID] ?? 0, lb = netFirstLen[b.netID] ?? 0
+                if abs(la - lb) > 0.1 { return la < lb }
+                return a.netID < b.netID
+            }
+            return edgeOrder(a) < edgeOrder(b)
         }
 
-        // Pass 1: Physics-priority routing with bend penalty, bus-corridor bias, EMI 3W repulsion & strong B.Cu ground-plane preservation
+        // Pass 1: Physics-priority Steiner T-junction routing (2-layer or 4-layer stackup!)
         var best = runSinglePass(layout: clean, airwires: ordered, snap: snap, netInfo: netInfo, cls: cls, topo: topo, maxExpansions: 65_000, groundPenalty: 1.15, passViaCost: viaCost)
         if best.fallbackIDs.isEmpty {
             return smoothTraces(best.layout, snapshot: snap, topo: topo)
         }
 
-        // Pass 2..4: Multi-Pass Rip-Up & Reroute — promote congested wires first & progressively relax layer/via cost
+        // Pass 2..4: Multi-Pass Rip-Up & Reroute — promote entire congested nets (preserving MST order!) & progressively relax layer/via cost
         var currentOrder = ordered
         for passIdx in 2...4 {
-            let promoted = currentOrder.filter { best.fallbackIDs.contains($0.id) }
-                + currentOrder.filter { !best.fallbackIDs.contains($0.id) }
+            let failedNets = Set(currentOrder.filter { best.fallbackIDs.contains($0.id) }.map(\.netID))
+            let promoted = currentOrder.filter { failedNets.contains($0.netID) }
+                + currentOrder.filter { !failedNets.contains($0.netID) }
             let expBudget = passIdx == 2 ? 95_000 : (passIdx == 3 ? 130_000 : 185_000)
             let gndPen: Float = passIdx == 2 ? 0.55 : (passIdx == 3 ? 0.15 : 0.0)
             let vCost: Float = passIdx == 4 ? 4.5 : viaCost
@@ -237,10 +252,23 @@ enum PCBAStarRouter {
         next.vias = []
         var fallbackIDs: Set<String> = []
 
-        let gw = max(16, min(360, Int(ceil(next.widthMM / cellMM)) + 1))
-        let gh = max(16, min(300, Int(ceil(next.heightMM / cellMM)) + 1))
+        // 2-Layer: [0: F.Cu, 1: B.Cu]
+        // 4-Layer: [0: F.Cu, 1: B.Cu, 2: In2.Cu Power] + dedicated unbroken In1.Cu Solid GND Plane!
+        let isFourLayer = (next.stackup == .fourLayer)
+        let numLayers = isFourLayer ? 3 : 2
+        let allLayerIndices = Array(0..<numLayers)
+        func pcbLayerForIndex(_ idx: Int) -> PCBLayer {
+            switch idx {
+            case 0: return .frontCopper
+            case 1: return .backCopper
+            default: return .innerPower
+            }
+        }
+
+        let gw = max(16, min(420, Int(ceil(next.widthMM / cellMM)) + 1))
+        let gh = max(16, min(320, Int(ceil(next.heightMM / cellMM)) + 1))
         let layerSize = gw * gh
-        let totalStates = layerSize * 2
+        let totalStates = layerSize * numLayers
 
         func toCell(_ pt: PCBPointMM) -> (Int, Int) {
             let gx = max(1, min(gw - 2, Int((pt.x / cellMM).rounded())))
@@ -276,10 +304,21 @@ enum PCBAStarRouter {
 
         var owner = [Int32](repeating: 0, count: totalStates)
         var wideOwner = [Int32](repeating: 0, count: totalStates)
+        var treeCopper = [Int32](repeating: 0, count: totalStates)
+        var treeBBox: [Int32: (minX: Int, maxX: Int, minY: Int, maxY: Int)] = [:]
         var emiCost = [Float](repeating: 0, count: totalStates)
         var padCenterOwner: [Int: Int32] = [:]
 
+        func expandTreeBBox(nid: Int32, gx: Int, gy: Int) {
+            if let b = treeBBox[nid] {
+                treeBBox[nid] = (min(b.minX, gx), max(b.maxX, gx), min(b.minY, gy), max(b.maxY, gy))
+            } else {
+                treeBBox[nid] = (gx, gx, gy, gy)
+            }
+        }
+
         func depositEMICost(cxMM: Double, cyMM: Double, radiusMM: Double, layer: Int, amount: Float) {
+            guard layer >= 0 && layer < numLayers else { return }
             let rCells = Int(ceil(radiusMM / cellMM))
             let (cgx, cgy) = toCell(PCBPointMM(x: cxMM, y: cyMM))
             let base = layer * layerSize
@@ -303,7 +342,7 @@ enum PCBAStarRouter {
         func markDisc(cxMM: Double, cyMM: Double, radiusMM: Double, layer: Int?, value: Int32, into grid: inout [Int32]) {
             let rCells = Int(ceil(radiusMM / cellMM))
             let (cgx, cgy) = toCell(PCBPointMM(x: cxMM, y: cyMM))
-            let layers = layer.map { [$0] } ?? [0, 1]
+            let layers = layer.map { [$0] } ?? allLayerIndices
             let r2 = radiusMM * radiusMM
             for ly in layers {
                 let base = ly * layerSize
@@ -333,7 +372,7 @@ enum PCBAStarRouter {
 
         // 1. Mark board edge keepout & M3 mounting holes as permanent obstacles (-1)
         let edgeCells = max(1, Int(ceil(max(1.0, next.designRules.edgeClearanceMM * 0.75) / cellMM)))
-        for ly in 0..<2 {
+        for ly in 0..<numLayers {
             let base = ly * layerSize
             for y in 0..<gh {
                 for x in 0..<gw {
@@ -371,7 +410,7 @@ enum PCBAStarRouter {
                 markDisc(cxMM: pt.x, cyMM: pt.y, radiusMM: baseR + widePadClearance, layer: targetLayer, value: nid, into: &wideOwner)
 
                 let (pgx, pgy) = toCell(pt)
-                for ly in (targetLayer.map { [$0] } ?? [0, 1]) {
+                for ly in (targetLayer.map { [$0] } ?? allLayerIndices) {
                     padCenterOwner[ly * layerSize + pgy * gw + pgx] = nid
                 }
             }
@@ -405,25 +444,31 @@ enum PCBAStarRouter {
         func markRoutedSegment(from a: PCBPointMM, to b: PCBPointMM, layer: Int, signalRadiusMM: Double, wideRadiusMM: Double, netID: Int32) {
             let dist = hypot(b.x - a.x, b.y - a.y)
             let steps = max(1, Int(ceil(dist / (cellMM * 0.5))))
+            let base = layer * layerSize
             for s in 0...steps {
                 let t = Double(s) / Double(steps)
                 let px = a.x + (b.x - a.x) * t
                 let py = a.y + (b.y - a.y) * t
                 markDisc(cxMM: px, cyMM: py, radiusMM: signalRadiusMM, layer: layer, value: netID, into: &owner)
                 markDisc(cxMM: px, cyMM: py, radiusMM: wideRadiusMM, layer: layer, value: netID, into: &wideOwner)
+                let (cgx, cgy) = toCell(PCBPointMM(x: px, y: py))
+                treeCopper[base + cgy * gw + cgx] = netID
+                expandTreeBBox(nid: netID, gx: cgx, gy: cgy)
             }
         }
 
-        // 3. Route each airwire via Physics-Aware 2-layer A*
+        // 3. Route each airwire via Physics-Aware 2-Layer / 4-Layer Steiner T-Junction A*
         for wire in airwires {
             let nid = netIdx(wire.netID)
             let netClass = cls.netClasses[wire.netID] ?? .signal
             let isSensitive = (netClass == .sensitiveAnalog)
             let isAggressor = (netClass == .switchingAggressor)
-            let preserveGroundPlane = next.groundPourEnabled && (netClass != .ground)
+            // On 4-layer boards, In1.Cu is a dedicated unbroken solid GND plane so B.Cu can carry long vertical signals freely!
+            let preserveGroundPlane = !isFourLayer && next.groundPourEnabled && (netClass != .ground)
             let peakI = netInfo.netPeakCurrentA[wire.netID] ?? 0
             let isSwitchNode = (topo.switchNodeNetID == wire.netID)
-            let isPower = wire.netID == netInfo.supplyNetID || wire.netID == netInfo.groundNetID || peakI >= 0.25 || isSwitchNode
+            let isPower = wire.netID == netInfo.supplyNetID || wire.netID == netInfo.groundNetID
+                || netClass == .powerRail || netClass == .highCurrent || peakI >= 0.25 || isSwitchNode
             let widthMM = max(
                 next.designRules.minTraceWidthMM,
                 max(next.defaultTraceWidthMM, isPower ? max(isSwitchNode ? 0.65 : 0.60, PCBAutoLayoutEngine.ipc2221RecommendedWidthMM(currentA: peakI)) : next.defaultTraceWidthMM)
@@ -438,21 +483,40 @@ enum PCBAStarRouter {
             let enforceIsoMoat = topo.hasIsolationBarrier && !wireCrossesMoat
             let isoHalfMoatMM = 2.2
 
-            let (sx, sy) = toCell(wire.from)
-            let (tx, ty) = toCell(wire.to)
-            if sx == tx && sy == ty { continue }
+            // Prim's MST guarantees `wire.from` is ALREADY in net `nid`'s connected tree and `wire.to` is the new leaf pad!
+            // Searching from `wire.to` -> ANY cell in `treeCopper == nid` yields a true Steiner T-junction tree!
+            let (fx, fy) = toCell(wire.from)
+            let (sx, sy) = toCell(wire.to)
+            if sx == fx && sy == fy { continue }
+
+            // Ensure `wire.from` is stamped into `treeCopper` on its accessible layers
+            for ly in 0..<numLayers {
+                let fIdx = ly * layerSize + fy * gw + fx
+                if padCenterOwner[fIdx] == nid || padCenterOwner[fIdx] == nil {
+                    treeCopper[fIdx] = nid
+                }
+            }
+            expandTreeBBox(nid: nid, gx: fx, gy: fy)
+            let bbox = treeBBox[nid] ?? (fx, fx, fy, fy)
+
+            @inline(__always)
+            func steinerHeuristic(_ gx: Int, _ gy: Int) -> Float {
+                let dx = gx < bbox.minX ? (bbox.minX - gx) : (gx > bbox.maxX ? (gx - bbox.maxX) : 0)
+                let dy = gy < bbox.minY ? (bbox.minY - gy) : (gy > bbox.maxY ? (gy - bbox.maxY) : 0)
+                return Float(hypot(Double(dx), Double(dy)))
+            }
 
             epoch += 1
             var heap = MinHeap()
 
-            // Start cleanly on both layers (THT pads exist on both F.Cu and B.Cu)
-            for startLayer in 0..<2 {
+            // Start from `wire.to` on all layers accessible at that pad (THT pads exist on all layers)
+            for startLayer in 0..<numLayers {
                 let st = startLayer * layerSize + sy * gw + sx
+                if let pOwn = padCenterOwner[st], pOwn != nid { continue }
                 visitEpoch[st] = epoch
                 gScore[st] = 0
                 cameFrom[st] = -1
-                let h = Float(hypot(Double(tx - sx), Double(ty - sy)))
-                heap.push(HeapNode(state: st, f: h))
+                heap.push(HeapNode(state: st, f: steinerHeuristic(sx, sy)))
             }
 
             var goalState: Int = -1
@@ -463,12 +527,12 @@ enum PCBAStarRouter {
                 if expansions > maxExpansions { break }
 
                 let st = current.state
-                let layer = st >= layerSize ? 1 : 0
+                let layer = st / layerSize
                 let rem = st - layer * layerSize
                 let cy = rem / gw
                 let cx = rem - cy * gw
 
-                if cx == tx && cy == ty {
+                if (cx == fx && cy == fy) || treeCopper[st] == nid {
                     goalState = st
                     break
                 }
@@ -479,7 +543,7 @@ enum PCBAStarRouter {
                 var prevDx = 0, prevDy = 0
                 let prevSt = Int(cameFrom[st])
                 if prevSt >= 0 {
-                    let prevLayer = prevSt >= layerSize ? 1 : 0
+                    let prevLayer = prevSt / layerSize
                     if prevLayer == layer {
                         let pRem = prevSt - prevLayer * layerSize
                         let py = pRem / gw
@@ -502,7 +566,7 @@ enum PCBAStarRouter {
                     let nst = layer * layerSize + ny * gw + nx
 
                     let cellOwner = useWideGrid ? wideOwner[nst] : owner[nst]
-                    let isTarget = (nx == tx && ny == ty)
+                    let isTarget = (nx == fx && ny == fy) || (treeCopper[nst] == nid)
                     if cellOwner != 0 && cellOwner != nid && !isTarget {
                         continue
                     }
@@ -522,48 +586,58 @@ enum PCBAStarRouter {
                         }
                     }
 
-                    // Direction bias + Bend penalty + Split-rail bus corridor + Ground-Plane Preservation + EMI 3W repulsion
+                    // Direction bias + Bend penalty + Split-rail bus corridor + 4-Layer Power Plane Bias + Ground-Plane Preservation + EMI 3W repulsion
                     var dirPenalty: Float = 0
                     if layer == 0 && isV { dirPenalty = 0.18 }
                     if layer == 1 && isH { dirPenalty = 0.18 }
                     let bendPenalty: Float = ((prevDx != 0 || prevDy != 0) && (dx != prevDx || dy != prevDy)) ? 0.42 : 0
-                    // Encourage +VCC along top bus corridor & -VEE along bottom bus corridor
                     var busPenalty: Float = 0
                     if isPosRail && isH && ny > topBusMaxY { busPenalty = 0.28 }
                     if isNegRail && isH && ny < botBusMinY { busPenalty = 0.28 }
-                    // Strongly prefer F.Cu so B.Cu ground reference plane stays unbroken (use B.Cu for short crossover jumps)
-                    let groundSlotPenalty: Float = (preserveGroundPlane && layer == 1) ? groundPenalty : 0
-                    // Sensitive analog traces steer ≥ 3W away from switching aggressor traces
+                    var layerPolicyPenalty: Float = 0
+                    if isFourLayer {
+                        if layer == 2 {
+                            // In2.Cu is the dedicated Power Plane: zero penalty for power/high-current rails, discourage ordinary signals!
+                            layerPolicyPenalty = isPower ? 0.0 : 2.4
+                        } else if isPower && !isSwitchNode {
+                            // Nudge power distribution rails onto In2.Cu so F.Cu & B.Cu stay clean for signals!
+                            layerPolicyPenalty = 0.42
+                        }
+                    } else if preserveGroundPlane && layer == 1 {
+                        // On 2-layer boards, strongly prefer F.Cu so B.Cu ground reference plane stays unbroken
+                        layerPolicyPenalty = groundPenalty
+                    }
                     let emiPenalty: Float = isSensitive ? emiCost[nst] : (isAggressor ? emiCost[nst] * 0.45 : 0)
 
-                    let candG = curG + stepCost + dirPenalty + bendPenalty + busPenalty + groundSlotPenalty + emiPenalty
+                    let candG = curG + stepCost + dirPenalty + bendPenalty + busPenalty + layerPolicyPenalty + emiPenalty
                     if visitEpoch[nst] != epoch || candG < gScore[nst] {
                         visitEpoch[nst] = epoch
                         gScore[nst] = candG
                         cameFrom[nst] = Int32(st)
-                        let h = Float(hypot(Double(tx - nx), Double(ty - ny)))
+                        let h = steinerHeuristic(nx, ny)
                         heap.push(HeapNode(state: nst, f: candG + h * 1.08))
                     }
                 }
 
-                // Via transition to opposite layer
-                let otherLayer = 1 - layer
-                let vst = otherLayer * layerSize + cy * gw + cx
-                let viaCellOwner = useWideGrid ? wideOwner[vst] : owner[vst]
-                if viaCellOwner == 0 || viaCellOwner == nid {
-                    let candG = curG + passViaCost
-                    if visitEpoch[vst] != epoch || candG < gScore[vst] {
-                        visitEpoch[vst] = epoch
-                        gScore[vst] = candG
-                        cameFrom[vst] = Int32(st)
-                        let h = Float(hypot(Double(tx - cx), Double(ty - cy)))
-                        heap.push(HeapNode(state: vst, f: candG + h * 1.08))
+                // Via transition to any other copper layer
+                for otherLayer in 0..<numLayers where otherLayer != layer {
+                    let vst = otherLayer * layerSize + cy * gw + cx
+                    let viaCellOwner = useWideGrid ? wideOwner[vst] : owner[vst]
+                    if viaCellOwner == 0 || viaCellOwner == nid || treeCopper[vst] == nid {
+                        let candG = curG + passViaCost
+                        if visitEpoch[vst] != epoch || candG < gScore[vst] {
+                            visitEpoch[vst] = epoch
+                            gScore[vst] = candG
+                            cameFrom[vst] = Int32(st)
+                            let h = steinerHeuristic(cx, cy)
+                            heap.push(HeapNode(state: vst, f: candG + h * 1.08))
+                        }
                     }
                 }
             }
 
             if goalState >= 0 {
-                // Reconstruct layer-split polylines + vias
+                // Reconstruct layer-split polylines + vias from `wire.to` to the Steiner target (`wire.from` or T-junction!)
                 var pathStates: [Int] = []
                 var cur = Int32(goalState)
                 while cur >= 0 {
@@ -572,19 +646,47 @@ enum PCBAStarRouter {
                 }
                 pathStates.reverse()
 
-                var runLayer = pathStates[0] >= layerSize ? 1 : 0
-                var runPts: [PCBPointMM] = [wire.from]
+                let goalLayer = goalState / layerSize
+                let goalRem = goalState - goalLayer * layerSize
+                let goalY = goalRem / gw
+                let goalX = goalRem - goalY * gw
+                var endPoint: PCBPointMM = (goalX == fx && goalY == fy) ? wire.from : toMM(goalX, goalY)
+                if !(goalX == fx && goalY == fy) {
+                    // Snap Steiner T-junction directly onto the exact closest point of the existing same-net copper trace (0.00 mm gap!)
+                    let targetPCBLayer = pcbLayerForIndex(goalLayer)
+                    var bestDist = Double.greatestFiniteMagnitude
+                    var snappedPt = endPoint
+                    for existingTr in next.traces where existingTr.netID == wire.netID && existingTr.layer == targetPCBLayer && existingTr.points.count >= 2 {
+                        for k in 0..<(existingTr.points.count - 1) {
+                            let a = existingTr.points[k], b = existingTr.points[k + 1]
+                            let vx = b.x - a.x, vy = b.y - a.y
+                            let len2 = vx * vx + vy * vy
+                            let t = len2 < 1e-9 ? 0.0 : max(0.0, min(1.0, ((endPoint.x - a.x) * vx + (endPoint.y - a.y) * vy) / len2))
+                            let proj = PCBPointMM(x: a.x + t * vx, y: a.y + t * vy)
+                            let d = hypot(endPoint.x - proj.x, endPoint.y - proj.y)
+                            if d < bestDist { bestDist = d; snappedPt = proj }
+                        }
+                    }
+                    if bestDist <= cellMM * 2.2 {
+                        endPoint = snappedPt
+                    }
+                }
+
+                var runLayer = pathStates[0] / layerSize
+                var runPts: [PCBPointMM] = [wire.to]
+                if pathStates.count == 1 && hypot(endPoint.x - wire.to.x, endPoint.y - wire.to.y) > 0.02 {
+                    runPts.append(endPoint)
+                }
 
                 func flushRun() {
                     let simplified = simplifyCollinear(runPts)
                     guard simplified.count >= 2 else { return }
-                    let pcbLayer: PCBLayer = runLayer == 0 ? .frontCopper : .backCopper
+                    let pcbLayer = pcbLayerForIndex(runLayer)
                     next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: pcbLayer, widthMM: widthMM, points: simplified))
                     traceSeq += 1
                     for i in 0..<(simplified.count - 1) {
                         markRoutedSegment(from: simplified[i], to: simplified[i + 1], layer: runLayer, signalRadiusMM: signalTraceHalo, wideRadiusMM: wideTraceHalo, netID: nid)
                         if isAggressor {
-                            // Deposit soft 3W EMI repulsion field on same layer + broadside field on opposite layer
                             let a = simplified[i], b = simplified[i + 1]
                             let dist = hypot(b.x - a.x, b.y - a.y)
                             let steps = max(1, Int(ceil(dist / (cellMM * 1.2))))
@@ -594,7 +696,9 @@ enum PCBAStarRouter {
                                 let px = a.x + (b.x - a.x) * t
                                 let py = a.y + (b.y - a.y) * t
                                 depositEMICost(cxMM: px, cyMM: py, radiusMM: r3W, layer: runLayer, amount: 3.4)
-                                depositEMICost(cxMM: px, cyMM: py, radiusMM: widthMM * 1.8, layer: 1 - runLayer, amount: 1.8)
+                                if !isFourLayer {
+                                    depositEMICost(cxMM: px, cyMM: py, radiusMM: widthMM * 1.8, layer: 1 - runLayer, amount: 1.8)
+                                }
                             }
                         }
                     }
@@ -607,11 +711,11 @@ enum PCBAStarRouter {
 
                 for idx in 1..<pathStates.count {
                     let st = pathStates[idx]
-                    let ly = st >= layerSize ? 1 : 0
+                    let ly = st / layerSize
                     let rem = st - ly * layerSize
                     let gy = rem / gw
                     let gx = rem - gy * gw
-                    let pt = (idx == pathStates.count - 1) ? wire.to : toMM(gx, gy)
+                    let pt = (idx == pathStates.count - 1) ? endPoint : toMM(gx, gy)
 
                     if ly != runLayer {
                         flushRun()
@@ -629,6 +733,8 @@ enum PCBAStarRouter {
                         let wideViaR = next.designRules.minViaOuterMM * 0.5 + maxRoutedWidthMM * 0.5 + next.designRules.minClearanceMM + cellMM * 0.55
                         markDisc(cxMM: viaPt.x, cyMM: viaPt.y, radiusMM: sigViaR, layer: nil, value: nid, into: &owner)
                         markDisc(cxMM: viaPt.x, cyMM: viaPt.y, radiusMM: wideViaR, layer: nil, value: nid, into: &wideOwner)
+                        let (vgx, vgy) = toCell(viaPt)
+                        for vly in 0..<numLayers { treeCopper[vly * layerSize + vgy * gw + vgx] = nid }
                         runLayer = ly
                         runPts = [viaPt]
                     } else {
@@ -636,8 +742,17 @@ enum PCBAStarRouter {
                     }
                 }
                 flushRun()
+
+                // Add newly connected leaf pad `wire.to` into `treeCopper` for subsequent Steiner T-junction taps
+                for ly in 0..<numLayers {
+                    let sIdx = ly * layerSize + sy * gw + sx
+                    if padCenterOwner[sIdx] == nid || padCenterOwner[sIdx] == nil {
+                        treeCopper[sIdx] = nid
+                    }
+                }
+                expandTreeBBox(nid: nid, gx: sx, gy: sy)
             } else {
-                // Record fallback so Pass 2 rip-up & reroute can promote this wire to first priority
+                // Record fallback so Pass 2..4 rip-up & reroute can promote this net to first priority
                 fallbackIDs.insert(wire.id)
                 let segs = PCB45Miter.segments(from: wire.from, to: wire.to, horizontalFirst: true)
                 next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: .frontCopper, widthMM: widthMM, points: segs))
@@ -692,6 +807,38 @@ enum PCBAStarRouter {
             let tr = result.traces[idx]
             guard tr.points.count >= 4 else { continue }
 
+            // Collect any Steiner T-junction endpoints or vias from OTHER same-net traces currently anchored along this trace!
+            // Smoothing MUST preserve every T-junction attachment so zero airwires ever detach.
+            var tAnchors: [PCBPointMM] = []
+            for otherIdx in 0..<result.traces.count where otherIdx != idx {
+                let otr = result.traces[otherIdx]
+                guard otr.netID == tr.netID && otr.layer == tr.layer, let oFirst = otr.points.first, let oLast = otr.points.last else { continue }
+                for endPt in [oFirst, oLast] {
+                    if hypot(endPt.x - tr.points.first!.x, endPt.y - tr.points.first!.y) < 0.4 { continue }
+                    if hypot(endPt.x - tr.points.last!.x, endPt.y - tr.points.last!.y) < 0.4 { continue }
+                    for k in 0..<(tr.points.count - 1) {
+                        if PCBAutoLayoutEngine.distToSegment(p: endPt, a: tr.points[k], b: tr.points[k + 1]) <= 0.75 + tr.widthMM * 0.5 {
+                            tAnchors.append(endPt)
+                            break
+                        }
+                    }
+                }
+            }
+
+            func preservesAllTAnchors(_ pts: [PCBPointMM]) -> Bool {
+                guard !tAnchors.isEmpty else { return true }
+                for anchor in tAnchors {
+                    var touched = false
+                    for k in 0..<(pts.count - 1) {
+                        if PCBAutoLayoutEngine.distToSegment(p: anchor, a: pts[k], b: pts[k + 1]) <= 0.45 + tr.widthMM * 0.5 {
+                            touched = true; break
+                        }
+                    }
+                    if !touched { return false }
+                }
+                return true
+            }
+
             // Try clean 2-segment 45° miter shortcut from start to end first (best-case pro look!)
             let start = tr.points.first!
             let end = tr.points.last!
@@ -701,6 +848,7 @@ enum PCBAStarRouter {
             for horizFirst in [true, false] {
                 let cand = PCB45Miter.segments(from: start, to: end, horizontalFirst: horizFirst)
                 if inSafeBounds(cand, protectIsoMoat: protectMoat),
+                   preservesAllTAnchors(cand),
                    !PCB45Miter.hasClearanceConflict(points: cand, layer: tr.layer, widthMM: tr.widthMM, netID: tr.netID, layout: result, snapshot: snapshot) {
                     result.traces[idx].points = simplifyCollinear(cand)
                     replaced = true
@@ -722,10 +870,14 @@ enum PCBAStarRouter {
                         if miter.count < (j - i + 1),
                            inSafeBounds(miter, protectIsoMoat: protectMoat),
                            !PCB45Miter.hasClearanceConflict(points: miter, layer: tr.layer, widthMM: tr.widthMM, netID: tr.netID, layout: result, snapshot: snapshot) {
-                            pts.replaceSubrange(i...j, with: miter)
-                            result.traces[idx].points = pts
-                            jumped = true
-                            break
+                            var trial = pts
+                            trial.replaceSubrange(i...j, with: miter)
+                            if preservesAllTAnchors(trial) {
+                                pts = trial
+                                result.traces[idx].points = pts
+                                jumped = true
+                                break
+                            }
                         }
                     }
                     if jumped { break }

@@ -340,8 +340,13 @@ enum PCBPhysicsAnalyzer {
                 let candidates = activeICs.filter { ic in
                     ic.terminals.contains { t in netInfo.terminalToNet["\(ic.id).\(t)"] == rail }
                 }
-                // Prefer an IC on the same rail with fewer bypass caps already assigned, breaking ties by schematic proximity!
+                // Prefer a regulator whose OUTPUT pin drives this rail, then an IC with fewer assigned caps, then schematic proximity!
                 if let parent = candidates.min(by: { a, b in
+                    let aOut = (a.kind == "linear-regulator" || a.kind == "ldo-regulator")
+                        && (netInfo.terminalToNet["\(a.id).out"] == rail || netInfo.terminalToNet["\(a.id).output"] == rail)
+                    let bOut = (b.kind == "linear-regulator" || b.kind == "ldo-regulator")
+                        && (netInfo.terminalToNet["\(b.id).out"] == rail || netInfo.terminalToNet["\(b.id).output"] == rail)
+                    if aOut != bOut { return aOut }
                     let ca = assignedICCount[a.id, default: 0]
                     let cb = assignedICCount[b.id, default: 0]
                     if ca != cb { return ca < cb }
@@ -698,8 +703,8 @@ enum PCBPhysicsAnalyzer {
                             ))
                         }
                     }
-                } else {
-                    // Broadside cross-layer parallel run (should cross at 90° instead!)
+                } else if layout.stackup == .twoLayer {
+                    // Broadside cross-layer parallel run (on 4-layer boards, In1.Cu & In2.Cu planes shield F.Cu from B.Cu!)
                     if let hitPt = parallelProximityHit(a.points, b.points, maxGapMM: max(a.widthMM, b.widthMM) * 1.5, minParallelMM: 5.5) {
                         crosstalkCount += 1
                         emiPenalty += 8
@@ -749,8 +754,9 @@ enum PCBPhysicsAnalyzer {
                 componentID: nil
             ))
         } else {
-            // Check for long B.Cu non-GND signal traces that slice ("slot") the ground reference plane
-            let longBackSlots = layout.traces.filter {
+            // On 2-layer boards, long B.Cu signal traces slot the ground plane.
+            // On 4-layer boards, In1.Cu is a dedicated unbroken solid GND reference plane so B.Cu signals never slot GND!
+            let longBackSlots = layout.stackup == .fourLayer ? [] : layout.traces.filter {
                 $0.layer == .backCopper && $0.netID != netInfo.groundNetID && $0.lengthMM > 28.0
             }
             if !longBackSlots.isEmpty {
@@ -1290,7 +1296,7 @@ enum PCBPhysicsAnalyzer {
         var md = "# PCB Engineering Design Review — \(title)\n\n"
         md += "## Executive Summary\n"
         md += "- **Detected Design Archetype:** \(report.archetype.rawValue)\n"
-        md += "- **Board Dimensions:** \(String(format: "%.1f", layout.widthMM)) mm × \(String(format: "%.1f", layout.heightMM)) mm (2-Layer FR-4, 1.6 mm, 1 oz Cu)\n"
+        md += "- **Board Dimensions:** \(String(format: "%.1f", layout.widthMM)) mm × \(String(format: "%.1f", layout.heightMM)) mm (\(layout.stackup.description), 1.6 mm, 1 oz Cu)\n"
         md += "- **Overall Engineering Score:** **\(report.overallScore) / 100**\n"
         md += "  - Thermal Spreading (IPC-2152): **\(report.thermalScore) / 100** (Peak ~\(Int(report.maxBoardTempC.rounded())) °C, Total Power \(EngineeringFormat.value(report.totalPowerW, unit: "W")))\n"
         md += "  - EMI / 3W Crosstalk / Loop Area (Ott): **\(report.emiScore) / 100**\n"

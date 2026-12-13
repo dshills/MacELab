@@ -123,7 +123,9 @@ enum PCBPhysicsPlacer {
             let isPowerOut = topo.powerOutputDeviceIDs.contains(comp.id)
             let isTempSens = !isTracker && (comp.kind == "thermistor" || comp.kind == "opamp" || comp.kind == "comparator"
                 || (comp.kind == "capacitor" && (comp.value ?? 0) >= 1e-6))
-            let parentIdx = cls.decouplingParents[comp.id].flatMap { idToIdx[$0] }
+            let parentID = cls.decouplingParents[comp.id]
+            let parentIdx = parentID.flatMap { idToIdx[$0] }
+            let stageX = parentID.flatMap { topo.stageXNorm[$0] } ?? (topo.stageXNorm[comp.id] ?? 0.5)
             return PartSpec(
                 id: comp.id,
                 comp: comp,
@@ -140,7 +142,7 @@ enum PCBPhysicsPlacer {
                 isSecondarySide: topo.secondarySideIDs.contains(comp.id),
                 isMagneticInductor: topo.magneticInductorIDs.contains(comp.id),
                 decouplingParentIdx: parentIdx,
-                targetStageX: topo.stageXNorm[comp.id] ?? 0.5,
+                targetStageX: stageX,
                 targetRailY: topo.railAffinityY[comp.id] ?? 0.0,
                 schematicX: comp.position.x,
                 schematicY: comp.position.y
@@ -177,7 +179,15 @@ enum PCBPhysicsPlacer {
             }
         }
 
-        // 1. Pro Board Sizing (archetype-aware aspect ratio + isolation moat clearance)
+        // 1. Pro Board Sizing (Rent's-Rule Pin-Density + Archetype Aspect + Auto 4-Layer Stackup for Complex Electronics)
+        let totalPads = parts.reduce(0) { $0 + $1.fp.pads.count }
+        let multiPinDIPCount = parts.filter { $0.fp.pads.count >= 8 }.count
+        if existing == nil || !(existing?.isUserCustomized ?? false) {
+            // Engage 4-Layer Pro Stackup (F.Cu / In1.Cu GND / In2.Cu PWR / B.Cu) automatically for complex boards!
+            let isComplexBoard = parts.count >= 26 || totalPads >= 88 || (multiPinDIPCount >= 3 && parts.count >= 18)
+            layout.stackup = isComplexBoard ? .fourLayer : .twoLayer
+        }
+
         let channelMM: Double = {
             switch strategy {
             case .compact:     return 3.5
@@ -200,14 +210,16 @@ enum PCBPhysicsPlacer {
             let extra = thermalExtra + dipBusExtra
             return acc + (p.fp.bodyWidthMM + channelMM + extra) * (p.fp.bodyHeightMM + channelMM + extra)
         }
-        let targetArea = max(strategy == .compact ? 2600.0 : 3400.0, totalPaddedArea * areaMultiplier)
+        // Rent's-Rule wire-congestion floor for high-pin-count (40..100+ part) complex boards
+        let rentsFloorArea = Double(totalPads) * (layout.stackup == .fourLayer ? 56.0 : 68.0)
+        let targetArea = max(strategy == .compact ? 2600.0 : 3400.0, max(totalPaddedArea * areaMultiplier, rentsFloorArea))
         let needsWideAspect = topo.isAudioPowerAmp || topo.hasIsolationBarrier || topo.archetype == .motorHBridge || parts.count >= 16
         let aspect: Double = needsWideAspect ? 1.62 : 1.42
         let idealW = ceil((sqrt(targetArea * aspect)) / 5.0) * 5.0
         let idealH = ceil((sqrt(targetArea / aspect)) / 5.0) * 5.0
         let minBoardW = topo.hasIsolationBarrier ? 85.0 : (strategy == .compact ? 55.0 : 65.0)
-        let boardW = max(minBoardW, min(200.0, idealW))
-        let boardH = max(strategy == .compact ? 42.0 : 50.0, min(145.0, idealH))
+        let boardW = max(minBoardW, min(240.0, idealW))
+        let boardH = max(strategy == .compact ? 42.0 : 50.0, min(175.0, idealH))
         layout.widthMM = boardW
         layout.heightMM = boardH
         layout.groundPourEnabled = true
@@ -565,9 +577,9 @@ enum PCBPhysicsPlacer {
                     // Thermal spreading between hot parts (NOTE: NEVER repel thermal tracker Q10 from hot output!)
                     let isThermalTrackPair = (pi.isThermalTracker && pj.isHot) || (pj.isThermalTracker && pi.isHot)
                     if !isThermalTrackPair {
-                        let hotSpread = strategy == .maxThermal ? 22.0 : 15.0
+                        let hotSpread = strategy == .maxThermal ? 22.0 : 16.5
                         if pi.isHot && pj.isHot && dist < hotSpread {
-                            cost += (hotSpread - dist) * 6.0 * thermalWeight
+                            cost += (hotSpread - dist) * 7.5 * thermalWeight
                         }
                         if (pi.isHot && pj.isTempSensitive) || (pj.isHot && pi.isTempSensitive) {
                             if dist < 16.0 {
@@ -601,11 +613,28 @@ enum PCBPhysicsPlacer {
             return cost
         }
 
-        // 4. Deterministic Simulated Annealing (with coupled complementary & matched-pair moves!)
+        // 4. Deterministic Hierarchical Simulated Annealing (coupled complementary, matched-pair & Macro-Module Cluster moves!)
         var horizPartner: [Int: Int] = [:]
         for (a, b) in horizPairs {
             horizPartner[a] = b; horizPartner[b] = a
         }
+
+        // Build disjoint Hierarchical Functional Module Clusters (active IC/regulator/switch + tightly bound passives/bypass caps!)
+        var clusterByAnchor: [Int: [Int]] = [:]
+        var claimedInCluster: Set<Int> = []
+        for i in 0..<parts.count {
+            if let parentIdx = parts[i].decouplingParentIdx, !claimedInCluster.contains(i) {
+                clusterByAnchor[parentIdx, default: [parentIdx]].append(i)
+                claimedInCluster.insert(parentIdx); claimedInCluster.insert(i)
+            }
+        }
+        for b in bindings where b.weight >= 7.0 {
+            if !claimedInCluster.contains(b.part) && b.part != b.anchor {
+                clusterByAnchor[b.anchor, default: [b.anchor]].append(b.part)
+                claimedInCluster.insert(b.anchor); claimedInCluster.insert(b.part)
+            }
+        }
+        let macroClusters: [[Int]] = clusterByAnchor.values.filter { $0.count >= 2 && $0.count <= 8 }
 
         // Stable 64-bit FNV-1a seed (deterministic across launches, unlike Swift's randomized String.hashValue!)
         var stableHash: UInt64 = 14695981039346656037
@@ -618,15 +647,36 @@ enum PCBPhysicsPlacer {
         var bestXS = xs, bestYS = ys, bestRots = rots
         var bestCost = currentCost
 
-        let iterations = min(2200, max(450, parts.count * 70))
+        let iterations = min(3600, max(500, parts.count * 80))
         var temp = 38.0
         let cooling = pow(0.25 / temp, 1.0 / Double(iterations))
 
         for step in 0..<iterations {
-            let moveKind = rng.nextInt(13)
+            let moveKind = rng.nextInt(15)
             let i = rng.nextInt(parts.count)
 
-            if moveKind < 2, let cp = compPartner[i] {
+            if moveKind >= 13 && !macroClusters.isEmpty {
+                // Rigid Hierarchical Macro-Module Cluster Move (slides an entire IC + bypass/feedback/snubber module as one coherent block!)
+                let cluster = macroClusters[rng.nextInt(macroClusters.count)]
+                let radius = max(2.54, (boardW * 0.18) * (1.0 - Double(step) / Double(iterations)) + 2.54)
+                let dx = (rng.nextDouble() * 2.0 - 1.0) * radius
+                let dy = (rng.nextDouble() * 2.0 - 1.0) * (radius * 0.7)
+                var saved: [(Int, Double, Double)] = []
+                saved.reserveCapacity(cluster.count)
+                for m in cluster {
+                    saved.append((m, xs[m], ys[m]))
+                    let c = clampPosition(xs[m] + dx, ys[m] + dy, idx: m, rot: rots[m])
+                    xs[m] = c.0; ys[m] = c.1
+                }
+                let newCost = totalCost()
+                let delta = newCost - currentCost
+                if delta <= 0 || rng.nextDouble() < exp(-delta / max(0.05, temp)) {
+                    currentCost = newCost
+                    if newCost < bestCost { bestCost = newCost; bestXS = xs; bestYS = ys; bestRots = rots }
+                } else {
+                    for (m, ox, oy) in saved { xs[m] = ox; ys[m] = oy }
+                }
+            } else if moveKind < 2, let cp = compPartner[i] {
                 // Mirror-coupled complementary pair move!
                 let partner = cp.partner
                 let radius = max(2.54, (boardW * 0.20) * (1.0 - Double(step) / Double(iterations)) + 2.54)
@@ -685,7 +735,7 @@ enum PCBPhysicsPlacer {
                 }
             } else if moveKind < 10 && parts.count >= 2 {
                 let j = rng.nextInt(parts.count)
-                if i != j {
+                if i != j && !ledBankIndices.contains(i) && !ledBankIndices.contains(j) {
                     let oxI = xs[i], oyI = ys[i], oxJ = xs[j], oyJ = ys[j]
                     let ci = clampPosition(oxJ, oyJ, idx: i, rot: rots[i])
                     let cj = clampPosition(oxI, oyI, idx: j, rot: rots[j])

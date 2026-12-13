@@ -1054,6 +1054,8 @@ enum ManufacturingExporter {
         }
 
         var fCu = header("Front Copper F.Cu")
+        var in1Cu = header("Inner Ground Plane In1.Cu")
+        var in2Cu = header("Inner Power Plane In2.Cu")
         var bCu = header("Back Copper B.Cu")
         var fMask = header("Front Solder Mask F.Mask")
         var bMask = header("Back Solder Mask B.Mask")
@@ -1062,17 +1064,22 @@ enum ManufacturingExporter {
         var edge = header("Board Outline Edge.Cuts")
         var cplLines = ["Designator,Val,Package,Mid X,Mid Y,Rotation,Layer"]
 
-        // Back-layer Ground Copper Pour region (Gerber G36*/G37*)
+        // Ground Copper Pour region (Gerber G36*/G37*): In1.Cu on 4-layer stackup, B.Cu on 2-layer stackup
         if layout.groundPourEnabled {
             let inset = max(0.8, layout.designRules.edgeClearanceMM)
-            bCu += "G04 Back-layer GND copper pour region*\n"
-            bCu += "G36*\n"
-            bCu += "\(fmtXY(inset, inset))D02*\n"
-            bCu += "\(fmtXY(layout.widthMM - inset, inset))D01*\n"
-            bCu += "\(fmtXY(layout.widthMM - inset, layout.heightMM - inset))D01*\n"
-            bCu += "\(fmtXY(inset, layout.heightMM - inset))D01*\n"
-            bCu += "\(fmtXY(inset, inset))D01*\n"
-            bCu += "G37*\n"
+            var pourRegion = "G04 Solid GND copper pour region*\n"
+            pourRegion += "G36*\n"
+            pourRegion += "\(fmtXY(inset, inset))D02*\n"
+            pourRegion += "\(fmtXY(layout.widthMM - inset, inset))D01*\n"
+            pourRegion += "\(fmtXY(layout.widthMM - inset, layout.heightMM - inset))D01*\n"
+            pourRegion += "\(fmtXY(inset, layout.heightMM - inset))D01*\n"
+            pourRegion += "\(fmtXY(inset, inset))D01*\n"
+            pourRegion += "G37*\n"
+            if layout.stackup == .fourLayer {
+                in1Cu += pourRegion
+            } else {
+                bCu += pourRegion
+            }
         }
         var drillTools: [(tool: Int, diaMM: Double, holes: [PCBPointMM])] = [
             (1, 0.40, []), // Vias
@@ -1150,7 +1157,12 @@ enum ManufacturingExporter {
             for pt in tr.points.dropFirst() {
                 block += "\(fmtXY(pt.x, pt.y))D01*\n"
             }
-            if tr.layer == .frontCopper { fCu += block } else { bCu += block }
+            switch tr.layer {
+            case .frontCopper: fCu += block
+            case .innerGround: in1Cu += block
+            case .innerPower:  in2Cu += block
+            case .backCopper:  bCu += block
+            }
         }
 
         // Vias
@@ -1158,10 +1170,16 @@ enum ManufacturingExporter {
             let pt = PCBPointMM(x: via.xMM, y: via.yMM)
             fCu += "D16*\n\(fmtXY(pt.x, pt.y))D03*\n"
             bCu += "D16*\n\(fmtXY(pt.x, pt.y))D03*\n"
+            if layout.stackup == .fourLayer {
+                in1Cu += "D16*\n\(fmtXY(pt.x, pt.y))D03*\n"
+                in2Cu += "D16*\n\(fmtXY(pt.x, pt.y))D03*\n"
+            }
             drillTools[0].holes.append(pt)
         }
 
         fCu += "M02*\n"
+        in1Cu += "M02*\n"
+        in2Cu += "M02*\n"
         bCu += "M02*\n"
         fMask += "M02*\n"
         bMask += "M02*\n"
@@ -1187,17 +1205,25 @@ enum ManufacturingExporter {
         let bomCSV = SmartBOMGenerator.csv(rows: bomRows)
         let cplCSV = cplLines.joined(separator: "\n") + "\n"
         let reviewMD = PCBPhysicsAnalyzer.designReviewMarkdown(title: title, layout: layout, snapshot: snapshot)
+        let innerFilesList = layout.stackup == .fourLayer
+            ? """
+              - In1_Cu.gbr        Inner Ground Plane (Dedicated Solid GND)
+              - In2_Cu.gbr        Inner Power Plane / Distribution Layer
+              """
+            : ""
         let readme = """
-        MacELab 2-Layer PCB Manufacturing Package
+        MacELab \(layout.stackup.shortLabel) PCB Manufacturing Package
         Project: \(title)
+        Stackup: \(layout.stackup.description)
         Board Size: \(String(format: "%.1f", layout.widthMM)) mm x \(String(format: "%.1f", layout.heightMM)) mm
         Solder Mask: \(layout.solderMask.rawValue)
-        Ground Pour (B.Cu): \(layout.groundPourEnabled ? "Enabled (G36/G37)" : "Disabled")
+        Ground Plane: \(layout.groundPourEnabled ? (layout.stackup == .fourLayer ? "Dedicated In1.Cu Solid Plane (G36/G37)" : "Enabled on B.Cu (G36/G37)") : "Disabled")
         Design Rules: Min Trace \(String(format: "%.2f", layout.designRules.minTraceWidthMM)) mm / Clearance \(String(format: "%.2f", layout.designRules.minClearanceMM)) mm
 
         Files Included:
         - F_Cu.gbr          Front Copper
-        - B_Cu.gbr          Back Copper (+ GND Pour Region)
+        \(innerFilesList)
+        - B_Cu.gbr          Back Copper
         - F_Mask.gbr        Front Solder Mask
         - B_Mask.gbr        Back Solder Mask
         - F_SilkS.gbr       Front Silkscreen
@@ -1209,8 +1235,14 @@ enum ManufacturingExporter {
         - DesignReview.md   IPC-2152 Thermal, EMI & DRC Engineering Sign-Off Report
         """
 
-        return GerberBundle(files: [
-            ("F_Cu.gbr", Data(fCu.utf8)),
+        var files: [(name: String, data: Data)] = [
+            ("F_Cu.gbr", Data(fCu.utf8))
+        ]
+        if layout.stackup == .fourLayer {
+            files.append(("In1_Cu.gbr", Data(in1Cu.utf8)))
+            files.append(("In2_Cu.gbr", Data(in2Cu.utf8)))
+        }
+        files.append(contentsOf: [
             ("B_Cu.gbr", Data(bCu.utf8)),
             ("F_Mask.gbr", Data(fMask.utf8)),
             ("B_Mask.gbr", Data(bMask.utf8)),
@@ -1223,6 +1255,7 @@ enum ManufacturingExporter {
             ("DesignReview.md", Data(reviewMD.utf8)),
             ("README.txt", Data(readme.utf8))
         ])
+        return GerberBundle(files: files)
     }
 
     /// Packages the Gerber + Drill + BOM files into a valid standard ZIP archive (pure Swift, zero external dependencies).
@@ -1265,9 +1298,15 @@ enum ManufacturingExporter {
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
         for tr in layout.traces where tr.points.count >= 2 {
-            ctx.setStrokeColor(tr.layer == .frontCopper
-                ? CGColor(red: 0.80, green: 0.18, blue: 0.16, alpha: 0.9)
-                : CGColor(red: 0.14, green: 0.42, blue: 0.82, alpha: 0.9))
+            let color: CGColor = {
+                switch tr.layer {
+                case .frontCopper: return CGColor(red: 0.80, green: 0.18, blue: 0.16, alpha: 0.9)
+                case .innerPower:  return CGColor(red: 0.85, green: 0.56, blue: 0.10, alpha: 0.85)
+                case .innerGround: return CGColor(red: 0.16, green: 0.62, blue: 0.48, alpha: 0.85)
+                case .backCopper:  return CGColor(red: 0.14, green: 0.42, blue: 0.82, alpha: 0.9)
+                }
+            }()
+            ctx.setStrokeColor(color)
             ctx.setLineWidth(max(0.8, CGFloat(tr.widthMM) * ptPerMM))
             ctx.move(to: map(tr.points[0]))
             for pt in tr.points.dropFirst() { ctx.addLine(to: map(pt)) }

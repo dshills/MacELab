@@ -647,15 +647,45 @@ enum PCBSignalFlowAnalyzer {
             }
         }
 
-        // 9c. Linear / LDO Regulator Input & Output Filter Capacitor Bindings
-        for reg in physical where reg.kind == "linear-regulator" || reg.kind == "ldo-regulator" {
+        // 9c. Linear / LDO Regulator Cascade Ordering + Input & Output Filter Capacitor Bindings
+        let regulators = physical.filter { $0.kind == "linear-regulator" || $0.kind == "ldo-regulator" }.sorted { $0.id < $1.id }
+        var regulatorRank: [String: Int] = [:]
+        for reg in regulators { regulatorRank[reg.id] = 0 }
+        // Topological pass: if regA.out feeds regB.in, regB comes strictly after regA!
+        for _ in 0..<regulators.count {
+            for regA in regulators {
+                guard let outA = netOf(regA.id, "out") ?? netOf(regA.id, "output") else { continue }
+                for regB in regulators where regB.id != regA.id {
+                    let inB = netOf(regB.id, "in") ?? netOf(regB.id, "input")
+                    if inB == outA {
+                        regulatorRank[regB.id] = max(regulatorRank[regB.id, default: 0], regulatorRank[regA.id, default: 0] + 1)
+                    }
+                }
+            }
+        }
+        let maxRegRank = max(1, regulatorRank.values.max() ?? 1)
+        var regOutputPartAnchor: [String: String] = [:]
+        for reg in regulators {
             powerOutputDeviceIDs.insert(reg.id)
+            let outNet = netOf(reg.id, "out") ?? netOf(reg.id, "output")
             for n in allNetsOf(reg) where n != gndNet {
+                let isOut = (n == outNet)
                 for cap in peerComponents(on: n, excluding: reg.id) where cap.kind == "capacitor" {
-                    tightBindings.append(PCBTightBinding(
-                        partID: cap.id, anchorID: reg.id, maxDistMM: 12.0, weight: 8.5,
-                        reason: "Regulator stability capacitor right beside pin"
-                    ))
+                    // Prefer binding output capacitors strongly to the regulator whose OUTPUT drives that rail!
+                    if isOut || regOutputPartAnchor[cap.id] == nil {
+                        regOutputPartAnchor[cap.id] = reg.id
+                        tightBindings.append(PCBTightBinding(
+                            partID: cap.id, anchorID: reg.id, maxDistMM: 11.5, weight: isOut ? 9.5 : 7.5,
+                            reason: "Regulator stability capacitor right beside pin"
+                        ))
+                    }
+                }
+                if isOut {
+                    for peer in peerComponents(on: n, excluding: reg.id) where ["resistor", "led", "switch"].contains(peer.kind) {
+                        if regOutputPartAnchor[peer.id] == nil {
+                            regOutputPartAnchor[peer.id] = reg.id
+                        }
+                    }
                 }
             }
         }
@@ -801,18 +831,25 @@ enum PCBSignalFlowAnalyzer {
                     stageX[id] = isSrc ? 0.12 : 0.29
                     stageKind[id] = .input
                 } else {
-                    let isLoad = ["led", "electronic-load", "speaker", "dc-motor"].contains(comp.kind)
-                    let isReg = regulatorKinds.contains(comp.kind)
-                    stageX[id] = isLoad ? 0.90 : (isReg ? 0.74 : 0.72)
-                    stageKind[id] = isLoad ? .loadPower : .powerOutput
+                    if let rRank = regulatorRank[id] {
+                        let frac = regulators.count > 1 ? Double(rRank) / Double(maxRegRank) : 0.35
+                        stageX[id] = 0.68 + frac * 0.16
+                        stageKind[id] = .powerOutput
+                    } else if let anchorReg = regOutputPartAnchor[id], let rRank = regulatorRank[anchorReg] {
+                        let frac = regulators.count > 1 ? Double(rRank) / Double(maxRegRank) : 0.35
+                        stageX[id] = min(0.93, 0.72 + frac * 0.17)
+                        stageKind[id] = .loadPower
+                    } else {
+                        let isLoad = ["led", "electronic-load", "speaker", "dc-motor"].contains(comp.kind)
+                        stageX[id] = isLoad ? 0.90 : 0.64
+                        stageKind[id] = isLoad ? .loadPower : .powerOutput
+                    }
                 }
             } else if archetype == .motorHBridge && hBridgeLegs.count >= 2 {
-                // Literal symmetric "H" topology: Controls Left | Leg 1 (0.38) | Load Center (0.56) | Leg 2 (0.74) | PSU Right
-                if hBridgeLegs[0].highID == id || hBridgeLegs[0].lowID == id {
-                    stageX[id] = 0.38
-                    stageKind[id] = .powerOutput
-                } else if hBridgeLegs[1].highID == id || hBridgeLegs[1].lowID == id {
-                    stageX[id] = 0.74
+                // Literal symmetric "H" topology supporting single (2-leg) OR dual/multi-axis (4+ leg) H-bridges!
+                if let legIdx = hBridgeLegs.firstIndex(where: { $0.highID == id || $0.lowID == id }) {
+                    let frac = Double(legIdx) / Double(max(1, hBridgeLegs.count - 1))
+                    stageX[id] = 0.34 + frac * 0.44
                     stageKind[id] = .powerOutput
                 } else if hBridgeLoadIDs.contains(id) {
                     stageX[id] = 0.56

@@ -1255,8 +1255,9 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(noPourReport.findings.contains(where: { $0.code == "gnd-plane-disabled" }))
         XCTAssertLessThan(noPourReport.groundIntegrityScore, abReport.groundIntegrityScore)
 
-        // Long B.Cu trace slotting ground plane -> must trigger gnd-plane-slot
+        // Long B.Cu trace slotting 2-layer ground plane -> must trigger gnd-plane-slot
         var slottedLayout = store.pcbLayout
+        slottedLayout.stackup = .twoLayer
         slottedLayout.traces.append(PCBTrace(
             id: "T_SLOT", netID: "SIG_TEST", layer: .backCopper, widthMM: 0.35,
             points: [PCBPointMM(x: 10, y: 20), PCBPointMM(x: 60, y: 20)]
@@ -1264,9 +1265,9 @@ final class MacELabTests: XCTestCase {
         let slotReport = PCBPhysicsAnalyzer.analyze(layout: slottedLayout, snapshot: store.snapshot)
         XCTAssertTrue(slotReport.findings.contains(where: { $0.code == "gnd-plane-slot" }))
 
-        // 4. Verify 12-file Gerber + Drill + CPL + DesignReview.md ZIP builds cleanly for the 39-part Full Class-AB Amp!
+        // 4. Verify 14-file 4-Layer Gerber + Drill + CPL + DesignReview.md ZIP builds cleanly for the 39-part Full Class-AB Amp!
         let abBundle = ManufacturingExporter.generateGerbers(title: "FullClassAB", layout: store.pcbLayout, snapshot: store.snapshot)
-        XCTAssertEqual(abBundle.files.count, 12)
+        XCTAssertEqual(abBundle.files.count, store.pcbLayout.stackup == .fourLayer ? 14 : 12)
         let reviewText = String(decoding: try XCTUnwrap(abBundle.files.first(where: { $0.name == "DesignReview.md" })?.data), as: UTF8.self)
         XCTAssertTrue(reviewText.contains("# PCB Engineering Design Review"))
         XCTAssertTrue(reviewText.contains("## Matched Analog Pairs"))
@@ -1732,5 +1733,190 @@ final class MacELabTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// Complex Electronics Scalability Benchmark:
+    ///   - Verifies automatic 4-Layer Stackup engagement (`F.Cu / In1.Cu GND / In2.Cu PWR / B.Cu`) on complex boards
+    ///   - Verifies 14-file 4-Layer Gerber export (`In1_Cu.gbr`, `In2_Cu.gbr`)
+    ///   - Verifies 2-Layer <-> 4-Layer stackup toggle routes cleanly with 0 hard DRC errors on both
+    ///   - Stress-tests a 52-part multi-stage mixed-signal system (dual regulators + 2 op-amps + 555 + counter + decoder + 7-seg + 8-LED bar)
+    @MainActor
+    func testComplexElectronics4LayerSteinerAnd52PartScale() async throws {
+        let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-4layer52-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        // 1. Verify automatic 4-Layer Stackup + In2.Cu power routing + 14-file Gerber ZIP on 31-part `pro-digital-telemetry`
+        _ = await store.runCommand("example.load", params: ["id": .string("pro-digital-telemetry"), "discard_changes": .bool(true)])
+        store.autoOptimizePCB(strategy: .balanced)
+        XCTAssertEqual(store.pcbLayout.stackup, .fourLayer, "Complex 31-part board must auto-engage 4-Layer stackup")
+        let innerPwrTraces = store.pcbLayout.traces.filter { $0.layer == .innerPower }
+        XCTAssertFalse(innerPwrTraces.isEmpty, "4-Layer stackup must route power distribution on In2.Cu")
+        let bundle4L = ManufacturingExporter.generateGerbers(title: "Telemetry4L", layout: store.pcbLayout, snapshot: store.snapshot)
+        let names4L = Set(bundle4L.files.map(\.name))
+        XCTAssertTrue(names4L.contains("In1_Cu.gbr"), "4-Layer Gerber bundle must include In1_Cu.gbr")
+        XCTAssertTrue(names4L.contains("In2_Cu.gbr"), "4-Layer Gerber bundle must include In2_Cu.gbr")
+        XCTAssertEqual(bundle4L.files.count, 14, "4-Layer Gerber package should contain 14 files")
+
+        // 2. Verify switching back to 2-Layer routes cleanly with 0 hard DRC errors too!
+        store.mutatePCBLayout { $0.stackup = .twoLayer }
+        store.autoRoutePCB()
+        let drc2L = PCBDrcEngine.runDRC(layout: store.pcbLayout, snapshot: store.snapshot).filter { $0.severity == "error" }
+        XCTAssertTrue(drc2L.isEmpty, "2-Layer manual override on pro-digital-telemetry must still have 0 hard DRC errors, got: \(drc2L.map(\.title))")
+        let bundle2L = ManufacturingExporter.generateGerbers(title: "Telemetry2L", layout: store.pcbLayout, snapshot: store.snapshot)
+        XCTAssertEqual(bundle2L.files.count, 12, "2-Layer Gerber package should contain 12 files")
+
+        // 3. Synthetic 52-Part Multi-Stage Mixed-Signal Board Scale Benchmark
+        //    Tests Rent's-Rule sizing, hierarchical macro-module clustering, 4-layer stackup & Steiner T-junction routing at 50+ parts!
+        var comps: [ComponentModel] = []
+        var wires: [WireModel] = []
+        var wSeq = 1
+        func addPart(_ id: String, _ kind: String, _ terms: [String], _ val: Double? = nil, x: Double, y: Double) {
+            comps.append(ComponentModel(
+                id: id, kind: kind, name: id, terminals: terms,
+                position: ELabPoint(x: x, y: y),
+                value: val, unit: kind == "resistor" ? "Ω" : (kind == "capacitor" ? "F" : nil),
+                model: nil, rotation: 0, label: nil, sheet: nil,
+                switchClosed: nil, wiperPosition: nil, temperatureC: nil, illuminanceLux: nil,
+                initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+                block: nil, thermal: nil, device: nil, power: nil
+            ))
+        }
+        func wire(_ a: String, _ b: String) {
+            wires.append(WireModel(id: "W\(wSeq)", from: a, to: b, connected: true, port: nil))
+            wSeq += 1
+        }
+
+        // Ground & 12V -> 5V -> 3.3V Cascaded Power Tree (10 parts)
+        addPart("GND", "ground", ["reference"], x: 0, y: 0)
+        addPart("VIN", "dc-source", ["positive", "negative"], 12, x: -600, y: 0)
+        wire("VIN.negative", "GND.reference")
+        addPart("CIN", "capacitor", ["1", "2"], 100e-6, x: -480, y: 0)
+        wire("VIN.positive", "CIN.1"); wire("CIN.2", "GND.reference")
+        addPart("U1", "linear-regulator", ["in", "out", "gnd"], 5, x: -360, y: 0)
+        wire("VIN.positive", "U1.in"); wire("U1.gnd", "GND.reference")
+        addPart("C5V", "capacitor", ["1", "2"], 100e-6, x: -240, y: 0)
+        wire("U1.out", "C5V.1"); wire("C5V.2", "GND.reference")
+        addPart("U2", "ldo-regulator", ["in", "out", "gnd"], 3.3, x: -120, y: 0)
+        wire("U1.out", "U2.in"); wire("U2.gnd", "GND.reference")
+        addPart("C3V", "capacitor", ["1", "2"], 47e-6, x: 0, y: 0)
+        wire("U2.out", "C3V.1"); wire("C3V.2", "GND.reference")
+
+        // Analog Sensor + Dual Op-Amp Conditioning Chain (12 parts)
+        addPart("PD1", "photodiode", ["anode", "cathode"], x: -400, y: 300)
+        wire("PD1.anode", "GND.reference")
+        addPart("U3", "opamp", ["noninverting", "inverting", "out", "vplus", "vminus"], x: -200, y: 300)
+        wire("U3.vplus", "U1.out"); wire("U3.vminus", "GND.reference"); wire("U3.noninverting", "GND.reference")
+        wire("PD1.cathode", "U3.inverting")
+        addPart("RF1", "resistor", ["1", "2"], 100_000, x: -200, y: 200)
+        addPart("CF1", "capacitor", ["1", "2"], 100e-12, x: -200, y: 120)
+        wire("RF1.1", "U3.inverting"); wire("RF1.2", "U3.out")
+        wire("CF1.1", "U3.inverting"); wire("CF1.2", "U3.out")
+        addPart("CB3", "capacitor", ["1", "2"], 100e-9, x: -200, y: 400)
+        wire("CB3.1", "U1.out"); wire("CB3.2", "GND.reference")
+
+        addPart("R10", "resistor", ["1", "2"], 10_000, x: 0, y: 300)
+        wire("U3.out", "R10.1")
+        addPart("U4", "opamp", ["noninverting", "inverting", "out", "vplus", "vminus"], x: 160, y: 300)
+        wire("U4.vplus", "U1.out"); wire("U4.vminus", "GND.reference"); wire("U4.noninverting", "GND.reference")
+        wire("R10.2", "U4.inverting")
+        addPart("RF2", "resistor", ["1", "2"], 47_000, x: 160, y: 200)
+        addPart("CF2", "capacitor", ["1", "2"], 1e-9, x: 160, y: 120)
+        wire("RF2.1", "U4.inverting"); wire("RF2.2", "U4.out")
+        wire("CF2.1", "U4.inverting"); wire("CF2.2", "U4.out")
+        addPart("CB4", "capacitor", ["1", "2"], 100e-9, x: 160, y: 400)
+        wire("CB4.1", "U1.out"); wire("CB4.2", "GND.reference")
+
+        // Digital 555 + Counter + Decoder + 7-Seg + 8-LED Bar + 2 Switches (31 parts -> 52 physical parts total!)
+        addPart("U5", "timer555", ["gnd", "trigger", "out", "reset", "control", "threshold", "discharge", "vcc"], x: 350, y: 0)
+        wire("U5.vcc", "U1.out"); wire("U5.gnd", "GND.reference"); wire("U5.reset", "U1.out")
+        addPart("RA", "resistor", ["1", "2"], 10_000, x: 260, y: -120)
+        addPart("RB", "resistor", ["1", "2"], 10_000, x: 260, y: -40)
+        addPart("CT", "capacitor", ["1", "2"], 10e-6, x: 260, y: 80)
+        wire("U1.out", "RA.1"); wire("RA.2", "U5.discharge"); wire("RA.2", "RB.1")
+        wire("RB.2", "U5.threshold"); wire("U5.threshold", "U5.trigger"); wire("U5.trigger", "CT.1"); wire("CT.2", "GND.reference")
+        addPart("CB5", "capacitor", ["1", "2"], 100e-9, x: 350, y: 120)
+        wire("CB5.1", "U1.out"); wire("CB5.2", "GND.reference")
+
+        addPart("U6", "decade-counter", ["clk", "reset", "enable", "q0", "q1", "q2", "q3", "vcc", "gnd"], x: 560, y: 0)
+        wire("U6.vcc", "U1.out"); wire("U6.gnd", "GND.reference"); wire("U5.out", "U6.clk")
+        addPart("CB6", "capacitor", ["1", "2"], 100e-9, x: 560, y: 140)
+        wire("CB6.1", "U1.out"); wire("CB6.2", "GND.reference")
+
+        addPart("SW1", "switch", ["1", "2"], x: 460, y: -160)
+        addPart("RSW1", "resistor", ["1", "2"], 10_000, x: 460, y: -80)
+        wire("U1.out", "SW1.1"); wire("SW1.2", "U6.enable"); wire("SW1.2", "RSW1.1"); wire("RSW1.2", "GND.reference")
+        addPart("SW2", "switch", ["1", "2"], x: 560, y: -160)
+        addPart("RSW2", "resistor", ["1", "2"], 10_000, x: 560, y: -80)
+        wire("U1.out", "SW2.1"); wire("SW2.2", "U6.reset"); wire("SW2.2", "RSW2.1"); wire("RSW2.2", "GND.reference")
+
+        addPart("U7", "bcd-decoder", ["b0", "b1", "b2", "b3", "a", "b", "c", "d", "e", "f", "g", "vcc", "gnd"], x: 780, y: 0)
+        wire("U7.vcc", "U1.out"); wire("U7.gnd", "GND.reference")
+        for bit in 0..<4 { wire("U6.q\(bit)", "U7.b\(bit)") }
+        addPart("DS1", "seven-segment", ["a", "b", "c", "d", "e", "f", "g", "common"], x: 1080, y: 0)
+        wire("DS1.common", "GND.reference")
+        for (idx, seg) in ["a", "b", "c", "d", "e", "f", "g"].enumerated() {
+            addPart("RS\(idx+1)", "resistor", ["1", "2"], 1000, x: 940, y: Double(idx) * 40 - 120)
+            wire("U7.\(seg)", "RS\(idx+1).1"); wire("RS\(idx+1).2", "DS1.\(seg)")
+        }
+
+        // 8-LED Front-Panel Telemetry Bank (4 on U6.q0..q3 + 4 on 3.3V/5V/Analog status)
+        for k in 0..<4 {
+            addPart("RLB\(k)", "resistor", ["1", "2"], 1000, x: 450 + Double(k) * 70, y: 320)
+            addPart("DL\(k)", "led", ["anode", "cathode"], x: 450 + Double(k) * 70, y: 420)
+            wire("U6.q\(k)", "RLB\(k).1"); wire("RLB\(k).2", "DL\(k).anode"); wire("DL\(k).cathode", "GND.reference")
+        }
+        addPart("RLB4", "resistor", ["1", "2"], 1000, x: 730, y: 320)
+        addPart("DL4", "led", ["anode", "cathode"], x: 730, y: 420)
+        wire("U1.out", "RLB4.1"); wire("RLB4.2", "DL4.anode"); wire("DL4.cathode", "GND.reference")
+        addPart("RLB5", "resistor", ["1", "2"], 1000, x: 800, y: 320)
+        addPart("DL5", "led", ["anode", "cathode"], x: 800, y: 420)
+        wire("U2.out", "RLB5.1"); wire("RLB5.2", "DL5.anode"); wire("DL5.cathode", "GND.reference")
+        addPart("RLB6", "resistor", ["1", "2"], 1000, x: 870, y: 320)
+        addPart("DL6", "led", ["anode", "cathode"], x: 870, y: 420)
+        wire("U4.out", "RLB6.1"); wire("RLB6.2", "DL6.anode"); wire("DL6.cathode", "GND.reference")
+        addPart("RLB7", "resistor", ["1", "2"], 1000, x: 940, y: 320)
+        addPart("DL7", "led", ["anode", "cathode"], x: 940, y: 420)
+        wire("U5.out", "RLB7.1"); wire("RLB7.2", "DL7.anode"); wire("DL7.cathode", "GND.reference")
+
+        var syntheticSnap = try XCTUnwrap(store.snapshot)
+        syntheticSnap.components = comps
+        syntheticSnap.wires = wires
+        syntheticSnap.nets = nil
+        syntheticSnap.mixed = nil
+
+        let pcb52 = PCBAutoLayoutEngine.autoOptimize(from: syntheticSnap, existing: nil, strategy: .balanced)
+        let drc52 = PCBDrcEngine.runDRC(layout: pcb52, snapshot: syntheticSnap)
+        let hardErr52 = drc52.filter { $0.severity == "error" }
+        let unrouted52 = PCBAutoLayoutEngine.computeRatsnest(layout: pcb52, snapshot: syntheticSnap)
+        let rep52 = PCBPhysicsAnalyzer.analyze(layout: pcb52, snapshot: syntheticSnap)
+        let sigVias52 = pcb52.vias.filter { $0.purpose == .signal }.count
+        let cu52 = pcb52.traces.reduce(0.0) { $0 + $1.lengthMM }
+        print(String(
+            format: "[SCALE-52 BENCHMARK] %@ | %d parts | %.0fx%.0f mm | Score %d/100 (T:%d EMI:%d GND:%d Flow:%d DRC:%d) | %d traces (%.0f mm Cu) | %d sig vias | In2.Cu traces: %d | Findings: %@",
+            pcb52.stackup.shortLabel, pcb52.placements.count, pcb52.widthMM, pcb52.heightMM,
+            rep52.overallScore, rep52.thermalScore, rep52.emiScore, rep52.groundIntegrityScore, rep52.signalFlowScore, rep52.manufacturabilityScore,
+            pcb52.traces.count, cu52, sigVias52, pcb52.traces.filter { $0.layer == .innerPower }.count,
+            rep52.findings.map(\.code).joined(separator: ",")
+        ))
+
+        XCTAssertGreaterThanOrEqual(pcb52.placements.count, 50, "Synthetic stress circuit must have ≥ 50 physical parts")
+        XCTAssertEqual(pcb52.stackup, .fourLayer, "50+ part complex system must automatically use 4-Layer stackup")
+        XCTAssertTrue(hardErr52.isEmpty, "52-part mixed-signal PCB must have 0 hard DRC errors, got: \(hardErr52.map(\.title))")
+        XCTAssertTrue(unrouted52.isEmpty, "52-part mixed-signal PCB must have 0 unrouted airwires")
+        XCTAssertGreaterThanOrEqual(rep52.overallScore, 85, "52-part mixed-signal PCB should score ≥ 85/100, got \(rep52.overallScore)")
     }
 }

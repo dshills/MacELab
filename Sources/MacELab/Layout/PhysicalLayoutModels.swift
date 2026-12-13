@@ -524,14 +524,37 @@ struct BreadboardIssue: Identifiable, Equatable, Sendable {
     let highlightComponentID: String?
 }
 
-// MARK: - 2-Layer PCB Models
+// MARK: - 2-Layer & 4-Layer Pro PCB Models
+
+enum PCBStackup: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case twoLayer = 2
+    case fourLayer = 4
+
+    var id: Int { rawValue }
+    var shortLabel: String { self == .fourLayer ? "4-Layer" : "2-Layer" }
+    var description: String {
+        self == .fourLayer
+            ? "4-Layer FR-4 (F.Cu / In1.Cu GND / In2.Cu PWR / B.Cu)"
+            : "2-Layer FR-4 (F.Cu / B.Cu + GND Pour)"
+    }
+}
 
 enum PCBLayer: String, Codable, CaseIterable, Identifiable, Sendable {
     case frontCopper = "F.Cu"
+    case innerGround = "In1.Cu"
+    case innerPower = "In2.Cu"
     case backCopper = "B.Cu"
 
     var id: String { rawValue }
-    var displayName: String { self == .frontCopper ? "Front Copper (F.Cu)" : "Back Copper (B.Cu)" }
+    var displayName: String {
+        switch self {
+        case .frontCopper: return "Front Copper (F.Cu)"
+        case .innerGround: return "Inner Ground Plane (In1.Cu)"
+        case .innerPower:  return "Inner Power Plane (In2.Cu)"
+        case .backCopper:  return "Back Copper (B.Cu)"
+        }
+    }
+    var isOuter: Bool { self == .frontCopper || self == .backCopper }
 }
 
 enum SolderMaskFinish: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -579,6 +602,7 @@ struct PCBDesignRules: Codable, Equatable, Sendable {
 
 struct PCBLayerVisibility: Equatable, Sendable {
     var frontCopper = true
+    var innerPower = true
     var backCopper = true
     var frontSilk = true
     var backSilk = true
@@ -706,11 +730,12 @@ struct PCBVia: Codable, Identifiable, Equatable, Sendable {
 struct PCBLayout: Codable, Equatable, Sendable {
     /// Incremented whenever the automated PCB placement/routing engine advances so stale auto-generated
     /// layouts saved by older builds upgrade automatically while preserving user-customized boards.
-    static let currentEngineVersion: Int = 3
+    static let currentEngineVersion: Int = 4
 
     var widthMM: Double = 80.0
     var heightMM: Double = 55.0
     var cornerRadiusMM: Double = 3.0
+    var stackup: PCBStackup = .twoLayer
     var mountingHoles: Bool = true
     var groundPourEnabled: Bool = true
     var solderMask: SolderMaskFinish = .apolloTeal
@@ -731,6 +756,7 @@ struct PCBLayout: Codable, Equatable, Sendable {
         widthMM = try c.decodeIfPresent(Double.self, forKey: .widthMM) ?? 80.0
         heightMM = try c.decodeIfPresent(Double.self, forKey: .heightMM) ?? 55.0
         cornerRadiusMM = try c.decodeIfPresent(Double.self, forKey: .cornerRadiusMM) ?? 3.0
+        stackup = try c.decodeIfPresent(PCBStackup.self, forKey: .stackup) ?? .twoLayer
         mountingHoles = try c.decodeIfPresent(Bool.self, forKey: .mountingHoles) ?? true
         groundPourEnabled = try c.decodeIfPresent(Bool.self, forKey: .groundPourEnabled) ?? true
         solderMask = try c.decodeIfPresent(SolderMaskFinish.self, forKey: .solderMask) ?? .apolloTeal

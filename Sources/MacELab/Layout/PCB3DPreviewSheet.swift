@@ -462,7 +462,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             // Raised Copper Traces
             let topZ = thickness * 0.5 + 0.006
             let botZ = -(thickness * 0.5 + 0.006)
-            for tr in layout.traces where tr.points.count >= 2 {
+            for tr in layout.traces where tr.points.count >= 2 && tr.layer.isOuter {
                 let z = tr.layer == .frontCopper ? topZ : botZ
                 let mat = tr.layer == .frontCopper ? copperTopMat : copperBotMat
                 let w = max(0.022, CGFloat(tr.widthMM) * s)

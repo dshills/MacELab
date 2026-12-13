@@ -152,6 +152,9 @@ struct PCBLayoutCanvasView: View {
                         if visibility.backCopper {
                             drawCopperLayer(.backCopper, in: &context, geom: geom, netInfo: currentNetInfo)
                         }
+                        if store.pcbLayout.stackup == .fourLayer && visibility.innerPower {
+                            drawCopperLayer(.innerPower, in: &context, geom: geom, netInfo: currentNetInfo)
+                        }
                         if visibility.frontCopper {
                             drawCopperLayer(.frontCopper, in: &context, geom: geom, netInfo: currentNetInfo)
                         }
@@ -387,9 +390,12 @@ struct PCBLayoutCanvasView: View {
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
-                // Active Copper Layer toggle (F.Cu red / B.Cu blue)
+                // Active Copper Layer toggle (F.Cu red / In2.Cu amber on 4L / B.Cu blue)
                 HStack(spacing: 2) {
                     layerChip(.frontCopper, dot: Color(red: 0.92, green: 0.30, blue: 0.28))
+                    if store.pcbLayout.stackup == .fourLayer {
+                        layerChip(.innerPower, dot: Color(red: 0.96, green: 0.68, blue: 0.20))
+                    }
                     layerChip(.backCopper, dot: Color(red: 0.28, green: 0.62, blue: 0.98))
                 }
                 .padding(2)
@@ -654,8 +660,11 @@ struct PCBLayoutCanvasView: View {
             layerToggleRow("B.Cu — Back Copper", swatch: Color(red: 0.26, green: 0.64, blue: 0.98), isOn: $visibility.backCopper)
             layerToggleRow("F.SilkS — Front Silkscreen", swatch: Color.white.opacity(0.92), isOn: $visibility.frontSilk)
             layerToggleRow("B.SilkS — Back Silkscreen", swatch: Color(red: 0.42, green: 0.90, blue: 0.88), isOn: $visibility.backSilk)
+            if store.pcbLayout.stackup == .fourLayer {
+                layerToggleRow("In2.Cu — Inner Power Layer", swatch: Color(red: 0.96, green: 0.68, blue: 0.20), isOn: $visibility.innerPower)
+            }
             layerToggleRow("Courtyards & Outlines", swatch: Color.gray.opacity(0.75), isOn: $visibility.courtyards)
-            layerToggleRow("GND Copper Pour + Thermals", swatch: Color(red: 0.22, green: 0.56, blue: 0.92), isOn: $visibility.groundPour)
+            layerToggleRow(store.pcbLayout.stackup == .fourLayer ? "In1.Cu Solid GND Plane" : "GND Copper Pour + Thermals", swatch: Color(red: 0.22, green: 0.56, blue: 0.92), isOn: $visibility.groundPour)
             layerToggleRow("Ratsnest Airwires", swatch: Color(red: 0.98, green: 0.86, blue: 0.34), isOn: $visibility.ratsnest)
             layerToggleRow("Pad Pin Labels (Zoomed)", swatch: Color(red: 0.88, green: 0.72, blue: 0.30), isOn: $visibility.padLabels)
 
@@ -689,13 +698,34 @@ struct PCBLayoutCanvasView: View {
             Text("Board & Fab Design Rules")
                 .font(.system(size: 14, weight: .bold))
 
+            VStack(alignment: .leading, spacing: 5) {
+                Text("PCB Layer Stackup")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Picker("Stackup", selection: Binding(
+                    get: { store.pcbLayout.stackup },
+                    set: { nextStack in
+                        store.mutatePCBLayout { $0.stackup = nextStack }
+                        if nextStack == .twoLayer && activeLayer == .innerPower {
+                            activeLayer = .frontCopper
+                        }
+                        store.autoRoutePCB()
+                    }
+                )) {
+                    Text("2-Layer (F/B)").tag(PCBStackup.twoLayer)
+                    Text("4-Layer (F/GND/PWR/B)").tag(PCBStackup.fourLayer)
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+            }
+
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Width (mm)").font(.system(size: 11)).foregroundStyle(.secondary)
                     Stepper(value: Binding(
                         get: { store.pcbLayout.widthMM },
-                        set: { v in store.mutatePCBLayout { $0.widthMM = max(30, min(220, v)) } }
-                    ), in: 30...220, step: 5) {
+                        set: { v in store.mutatePCBLayout { $0.widthMM = max(30, min(240, v)) } }
+                    ), in: 30...240, step: 5) {
                         Text("\(Int(store.pcbLayout.widthMM)) mm").font(.system(size: 12, design: .monospaced))
                     }
                 }
@@ -1567,9 +1597,12 @@ struct PCBLayoutCanvasView: View {
                     ? Color(red: min(1, c.r + 0.16), green: min(1, c.g + 0.20), blue: min(1, c.b + 0.16))
                     : Color(red: min(1, c.r + 0.08), green: min(1, c.g + 0.10), blue: min(1, c.b + 0.08)).opacity(0.55)
             }
-            return layer == .frontCopper
-                ? Color(red: 0.94, green: 0.32, blue: 0.28)
-                : Color(red: 0.26, green: 0.64, blue: 0.98)
+            switch layer {
+            case .frontCopper: return Color(red: 0.94, green: 0.32, blue: 0.28)
+            case .innerPower:  return Color(red: 0.96, green: 0.68, blue: 0.20)
+            case .innerGround: return Color(red: 0.24, green: 0.84, blue: 0.62)
+            case .backCopper:  return Color(red: 0.26, green: 0.64, blue: 0.98)
+            }
         }()
 
         let layerDim: Double = (!realisticPreview && visibility.dimInactiveLayer && layer != activeLayer) ? 0.32 : 1.0
@@ -1988,6 +2021,15 @@ struct PCBLayoutCanvasView: View {
                     .padding(.vertical, 1.5)
                     .background(palette.accentSoft, in: Capsule())
                     .foregroundStyle(palette.accent)
+                Text(store.pcbLayout.stackup == .fourLayer ? "4L" : "2L")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        (store.pcbLayout.stackup == .fourLayer ? Color(red: 0.96, green: 0.68, blue: 0.20) : Color.secondary).opacity(0.18),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(store.pcbLayout.stackup == .fourLayer ? Color(red: 0.96, green: 0.68, blue: 0.20) : .secondary)
                 Text("· T \(report.thermalScore) · EMI \(report.emiScore) · GND \(report.groundIntegrityScore)")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
