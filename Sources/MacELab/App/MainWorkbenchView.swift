@@ -95,8 +95,17 @@ struct MainWorkbenchView: View {
             } else {
             HStack(spacing: 0) {
                 if store.showSidebar {
-                    PartsSidebarView(store: store, palette: palette)
-                        .frame(width: sidebarWidth)
+                    Group {
+                        switch store.canvasMode {
+                        case .schematic:
+                            PartsSidebarView(store: store, palette: palette)
+                        case .breadboard:
+                            BreadboardGuideSidebarView(store: store, palette: palette)
+                        case .pcb, .pcb3D:
+                            PCBNavigatorSidebarView(store: store, palette: palette)
+                        }
+                    }
+                    .frame(width: sidebarWidth)
                     Rectangle().fill(palette.borderSubtle).frame(width: 1)
                 }
 
@@ -171,8 +180,15 @@ struct MainWorkbenchView: View {
 
                 if store.showInspector {
                     Rectangle().fill(palette.borderSubtle).frame(width: 1)
-                    InspectorView(store: store, palette: palette)
-                        .frame(width: inspectorWidth)
+                    Group {
+                        switch store.canvasMode {
+                        case .pcb, .pcb3D:
+                            PCBInspectorView(store: store, palette: palette)
+                        case .schematic, .breadboard:
+                            InspectorView(store: store, palette: palette)
+                        }
+                    }
+                    .frame(width: inspectorWidth)
                 }
             }
             }

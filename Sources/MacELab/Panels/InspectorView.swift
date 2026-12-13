@@ -80,17 +80,102 @@ private struct InspectTabContent: View {
 
     var body: some View {
         if let comp = store.selectedComponent {
-            componentInspector(comp)
-                .onAppear { syncFields(for: comp) }
-                .onChange(of: comp.id) { _, _ in syncFields(for: comp) }
-                .onChange(of: comp.value) { _, _ in
-                    if syncedComponentID == comp.id { syncFields(for: comp) }
+            VStack(alignment: .leading, spacing: 12) {
+                if store.canvasMode == .breadboard,
+                   let bbPl = store.breadboardLayout.placements.first(where: { $0.componentID == comp.id }) {
+                    breadboardPartCard(comp: comp, placement: bbPl)
                 }
+                componentInspector(comp)
+            }
+            .onAppear { syncFields(for: comp) }
+            .onChange(of: comp.id) { _, _ in syncFields(for: comp) }
+            .onChange(of: comp.value) { _, _ in
+                if syncedComponentID == comp.id { syncFields(for: comp) }
+            }
         } else if let wire = store.selectedWire {
             wireInspector(wire)
         } else {
             circuitOverviewInspector
         }
+    }
+
+    @ViewBuilder
+    private func breadboardPartCard(comp: ComponentModel, placement: BreadboardPlacement) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("BREADBOARD PLACEMENT")
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(0.6)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("Col \(placement.anchorCol) · \(placement.isLowerHalf ? "Lower" : "Upper")")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.accent)
+            }
+
+            if comp.kind == "resistor", let ohms = comp.value {
+                let bands = ResistorColorBands.bands(forOhms: ohms)
+                HStack(spacing: 5) {
+                    Text("Color Bands")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    ForEach(Array(bands.enumerated()), id: \.offset) { _, band in
+                        RoundedRectangle(cornerRadius: 2.5)
+                            .fill(Color(red: band.red, green: band.green, blue: band.blue))
+                            .frame(width: 14, height: 10)
+                            .overlay(RoundedRectangle(cornerRadius: 2.5).stroke(Color.black.opacity(0.25), lineWidth: 0.6))
+                            .help(band.name)
+                    }
+                }
+            }
+
+            let sortedPins = placement.pinHoles.keys.sorted()
+            ForEach(sortedPins, id: \.self) { pin in
+                if let hole = placement.pinHoles[pin] {
+                    HStack {
+                        Text(pin)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(hole.label)
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    }
+                }
+            }
+
+            if let tip = BreadboardGuideSidebarView.pinoutTip(for: comp.kind) {
+                Text(tip)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    store.moveBreadboardPart(componentID: comp.id, toCol: max(1, placement.anchorCol - 1), isLowerHalf: placement.isLowerHalf)
+                } label: {
+                    Label("Left", systemImage: "arrow.left")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    store.moveBreadboardPart(componentID: comp.id, toCol: min(store.breadboardLayout.size.columns, placement.anchorCol + 1), isLowerHalf: placement.isLowerHalf)
+                } label: {
+                    Label("Right", systemImage: "arrow.right")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.accent.opacity(0.40), lineWidth: 1))
     }
 
     private func syncFields(for comp: ComponentModel) {

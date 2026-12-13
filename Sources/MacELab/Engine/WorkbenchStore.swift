@@ -200,6 +200,11 @@ final class WorkbenchStore: ObservableObject {
     @Published var zoomRequestDelta: Double = 0
     @Published var focusTargetPoint: ELabPoint?
 
+    // Cross-panel PCB / 3D Navigator & Inspector state
+    @Published var highlightedNetID: String?
+    @Published var focusedPCBPointMM: PCBPointMM?
+    @Published var pcbFocusRequestCounter: Int = 0
+
     // Cross-panel hover linking (Canvas <-> Scope)
     @Published var hoveredScopeProbeID: String?
     @Published var hoveredCanvasObjectID: String?
@@ -1709,6 +1714,55 @@ final class WorkbenchStore: ObservableObject {
         pcbLayout.isUserCustomized = true
         pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
+    }
+
+    func setPCBPartRotation(componentID: String, rotationDeg: Int) {
+        guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
+        let normalized = ((rotationDeg % 360) + 360) % 360
+        guard pcbLayout.placements[idx].rotationDeg != normalized else { return }
+        pushPCBUndo()
+        pcbLayout.placements[idx].rotationDeg = normalized
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+    }
+
+    func setPCBPartSide(componentID: String, side: PCBBoardSide) {
+        guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
+        guard pcbLayout.placements[idx].side != side else { return }
+        pushPCBUndo()
+        pcbLayout.placements[idx].side = side
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+        notify("Moved \(componentID) to \(side.rawValue) side")
+    }
+
+    func focusPCB(at point: PCBPointMM) {
+        focusedPCBPointMM = point
+        pcbFocusRequestCounter += 1
+    }
+
+    func focusPCBPart(_ componentID: String) {
+        selectObject(componentID)
+        if let pl = pcbLayout.placements.first(where: { $0.componentID == componentID }) {
+            focusPCB(at: PCBPointMM(x: pl.xMM, y: pl.yMM))
+        }
+    }
+
+    func setPCBStackup(_ nextStack: PCBStackup) {
+        guard pcbLayout.stackup != nextStack else { return }
+        mutatePCBLayout { $0.stackup = nextStack }
+        autoRoutePCB()
+    }
+
+    func setPCBAssemblyMode(_ nextMode: PCBAssemblyMode) {
+        guard pcbLayout.assemblyMode != nextMode else { return }
+        mutatePCBLayout {
+            $0.assemblyMode = nextMode
+            $0.isUserCustomized = false
+        }
+        autoOptimizePCB(strategy: pcbLayoutStrategy)
     }
 
     func flipPCBSide(componentID: String) {

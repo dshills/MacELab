@@ -315,6 +315,29 @@ struct PCBLayoutCanvasView: View {
             }
             .clipped()
         }
+        .onAppear {
+            highlightedNetID = store.highlightedNetID
+        }
+        .onChange(of: store.highlightedNetID) { _, nextNet in
+            if highlightedNetID != nextNet {
+                highlightedNetID = nextNet
+            }
+        }
+        .onChange(of: highlightedNetID) { _, nextNet in
+            if store.highlightedNetID != nextNet {
+                store.highlightedNetID = nextNet
+            }
+        }
+        .onChange(of: store.pcbFocusRequestCounter) { _, _ in
+            guard store.canvasMode == .pcb, let pt = store.focusedPCBPointMM else { return }
+            focusedDRCLocation = pt
+            let boardCenterX = store.pcbLayout.widthMM * 0.5
+            let boardCenterY = store.pcbLayout.heightMM * 0.5
+            withAnimation(.easeInOut(duration: 0.22)) {
+                viewZoom = max(viewZoom, 1.35)
+                viewPanMM = PCBPointMM(x: boardCenterX - pt.x, y: boardCenterY - pt.y)
+            }
+        }
         .onChange(of: store.fitRequestCounter) { _, _ in
             if store.canvasMode == .pcb {
                 resetViewport()

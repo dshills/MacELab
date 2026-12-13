@@ -2367,4 +2367,49 @@ final class MacELabTests: XCTestCase {
         XCTAssertFalse(StudioPalette.resolve(.system, systemScheme: .light).isDark)
         XCTAssertTrue(StudioPalette.resolve(.system, systemScheme: .dark).isDark)
     }
+
+    @MainActor
+    func testModeAwarePCBInspectorAndBreadboardGuideActions() async throws {
+        let enginePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/MacELab.app/Contents/Resources/elab-engine").path
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-panels-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore(persistCookie: false)
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        _ = await store.runCommand("example.load", params: ["id": .string("led"), "discard_changes": .bool(true)])
+        store.syncPhysicalLayoutsIfNeeded()
+
+        let firstPart = try XCTUnwrap(store.pcbLayout.placements.first)
+        let prevFocusCount = store.pcbFocusRequestCounter
+        store.focusPCBPart(firstPart.componentID)
+        XCTAssertEqual(store.pcbFocusRequestCounter, prevFocusCount + 1)
+        XCTAssertEqual(store.focusedPCBPointMM, PCBPointMM(x: firstPart.xMM, y: firstPart.yMM))
+
+        store.setPCBPartRotation(componentID: firstPart.componentID, rotationDeg: 180)
+        XCTAssertEqual(store.pcbLayout.placements.first(where: { $0.componentID == firstPart.componentID })?.rotationDeg, 180)
+
+        store.setPCBPartSide(componentID: firstPart.componentID, side: .back)
+        XCTAssertEqual(store.pcbLayout.placements.first(where: { $0.componentID == firstPart.componentID })?.side, .back)
+
+        store.highlightedNetID = "GND"
+        XCTAssertEqual(store.highlightedNetID, "GND")
+
+        // Verify plain-language breadboard pinout hints exist for core learner parts
+        XCTAssertNotNil(BreadboardGuideSidebarView.pinoutTip(for: "led"))
+        XCTAssertNotNil(BreadboardGuideSidebarView.pinoutTip(for: "npn"))
+        XCTAssertNotNil(BreadboardGuideSidebarView.pinoutTip(for: "timer555"))
+        XCTAssertNotNil(BreadboardGuideSidebarView.pinoutTip(for: "linear-regulator"))
+    }
 }
