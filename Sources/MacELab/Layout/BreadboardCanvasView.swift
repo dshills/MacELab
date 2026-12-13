@@ -264,47 +264,69 @@ struct BreadboardCanvasView: View {
 
                 Divider().frame(height: 18)
 
-                // View Angle Presets: Top (0°) | Bench (28°) | Low (48°) + Fine Tilt/Yaw Popover
-                HStack(spacing: 2) {
-                    ForEach(ViewAnglePreset.allCases) { preset in
-                        let active = abs(tiltDeg - preset.tiltDeg) < 6 && abs(yawDeg) < 6
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                tiltDeg = preset.tiltDeg
-                                yawDeg = 0
+                // Unified 3D View & Visual Overlays menu (replaces 8 separate angle/aid/size controls)
+                Menu {
+                    Section("3D Viewing Angle") {
+                        ForEach(ViewAnglePreset.allCases) { preset in
+                            let active = abs(tiltDeg - preset.tiltDeg) < 6 && abs(yawDeg) < 6
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    tiltDeg = preset.tiltDeg
+                                    yawDeg = 0
+                                }
+                            } label: {
+                                Label("\(preset.rawValue) (\(Int(preset.tiltDeg))°)", systemImage: active ? "checkmark.circle.fill" : "view.3d")
                             }
-                        } label: {
-                            Text(preset.rawValue)
-                                .font(.system(size: 11, weight: active ? .semibold : .regular))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 5))
-                                .foregroundStyle(active ? palette.accent : .primary)
                         }
-                        .buttonStyle(.plain)
-                        .help("\(preset.rawValue) viewing angle (\(Int(preset.tiltDeg))° tilt)")
+                        Button { showCameraPopover = true } label: {
+                            Label("Fine Tilt & Yaw Sliders…", systemImage: "angle")
+                        }
                     }
-                    Button { showCameraPopover.toggle() } label: {
-                        Image(systemName: "angle")
-                            .font(.system(size: 11, weight: .semibold))
-                            .frame(width: 24, height: 22)
-                            .background(showCameraPopover ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 5))
-                            .foregroundStyle(showCameraPopover ? palette.accent : .secondary)
+                    Divider()
+                    Section("Visual Overlays") {
+                        Button { showPartValues.toggle() } label: {
+                            Label("Component Values", systemImage: showPartValues ? "checkmark.circle.fill" : "circle")
+                        }
+                        Button { showPinLabels.toggle() } label: {
+                            Label("Polarity & Pinout Labels", systemImage: showPinLabels ? "checkmark.circle.fill" : "circle")
+                        }
+                        Button { showInternalClips.toggle() } label: {
+                            Label("X-Ray Metal Spring Strips", systemImage: showInternalClips ? "checkmark.circle.fill" : "circle")
+                        }
+                        Button { showLiveStripVoltages.toggle() } label: {
+                            Label("Live Strip Voltage Glow", systemImage: showLiveStripVoltages ? "checkmark.circle.fill" : "circle")
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .help("Adjust 3D Tilt & Yaw angle")
-                    .popover(isPresented: $showCameraPopover, arrowEdge: .bottom) {
-                        cameraAnglePopover
+                    Divider()
+                    Section("Breadboard Size") {
+                        ForEach(BreadboardSize.allCases) { sz in
+                            Button {
+                                store.setBreadboardSize(sz)
+                            } label: {
+                                Label(sz.rawValue, systemImage: store.breadboardLayout.size == sz ? "checkmark.circle.fill" : "circle")
+                            }
+                        }
                     }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "view.3d")
+                            .font(.system(size: 11))
+                        Text("View")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
                 }
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(2.5)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
-
-                Divider().frame(height: 18)
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .popover(isPresented: $showCameraPopover, arrowEdge: .bottom) {
+                    cameraAnglePopover
+                }
 
                 // Guided Step-by-Step Build Mode toggle
                 Button {
@@ -323,39 +345,14 @@ struct BreadboardCanvasView: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4.5)
-                    .background(store.breadboardGuideMode ? palette.positive.opacity(0.22) : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(store.breadboardGuideMode ? palette.positive.opacity(0.75) : palette.borderSubtle, lineWidth: 1))
-                    .foregroundStyle(store.breadboardGuideMode ? palette.positive : .primary)
+                    .background(store.breadboardGuideMode ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(store.breadboardGuideMode ? palette.accent : palette.borderSubtle, lineWidth: 1))
+                    .foregroundStyle(store.breadboardGuideMode ? palette.accent : .primary)
                 }
                 .buttonStyle(.plain)
-                .help("Step-by-step physical assembly spotlight: highlights one part or wire at a time with exact hole callouts")
+                .help("Step-by-step physical assembly spotlight with exact hole callouts")
 
-                // Visual Aid Toggles (Values, Pinouts, X-Ray Metal Clips, Live Voltages)
-                HStack(spacing: 2) {
-                    aidIconButton("tag.fill", active: showPartValues, help: "Show component values (e.g. 1 kΩ, 10 µF)") { showPartValues.toggle() }
-                    aidIconButton("pin.fill", active: showPinLabels, help: "Show polarity & pinout markers (+, −, B/C/E, Pin 1)") { showPinLabels.toggle() }
-                    aidIconButton("square.split.1x2.fill", active: showInternalClips, help: "X-Ray internal metal breadboard spring strips") { showInternalClips.toggle() }
-                    aidIconButton("bolt.circle.fill", active: showLiveStripVoltages, help: "Show live strip voltage glow") { showLiveStripVoltages.toggle() }
-                }
-                .padding(2.5)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
-
-                Divider().frame(height: 18)
-
-                // Board Size & Auto-Build
-                Picker("Board Size", selection: Binding(
-                    get: { store.breadboardLayout.size },
-                    set: { store.setBreadboardSize($0) }
-                )) {
-                    ForEach(BreadboardSize.allCases) { sz in
-                        Text(sz.rawValue).tag(sz)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 126)
-                .controlSize(.small)
-
+                // Single Primary Accent CTA: Auto-Build
                 Button {
                     store.autoBuildBreadboard()
                     wireStartHole = nil
@@ -371,8 +368,10 @@ struct BreadboardCanvasView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .help("Automatically place parts with shared-strip chaining and color-coded jumper wires")
 
-                Button { store.activeModal = .smartBOM } label: {
-                    Label("BOM", systemImage: "list.bullet.rectangle.portrait")
+                // Calm Play/Pause & Export/More menu
+                Button { store.togglePlayPause() } label: {
+                    let isPaused = store.snapshot?.paused ?? false
+                    Label(isPaused ? "Run" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
                 }
@@ -380,37 +379,29 @@ struct BreadboardCanvasView: View {
                 .controlSize(.small)
                 .fixedSize(horizontal: true, vertical: false)
 
-                Button { store.exportBreadboardBuildBookletPDF() } label: {
-                    Label("1:1 PDF", systemImage: "printer.fill")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-                .help("Export printable 1:1 scale Benchtop Build Booklet PDF with wire-cutting ruler, resistor color bands & checklist")
-
-                // Live simulation controls
-                HStack(spacing: 5) {
+                Menu {
+                    Button { store.exportBreadboardBuildBookletPDF() } label: {
+                        Label("Export 1:1 Build Booklet PDF…", systemImage: "printer.fill")
+                    }
+                    Button { store.activeModal = .smartBOM } label: {
+                        Label("Smart BOM & Parts List…", systemImage: "list.bullet.rectangle.portrait")
+                    }
+                    Divider()
                     Button { store.stepSimulation() } label: {
-                        Image(systemName: "forward.frame")
-                            .font(.system(size: 11))
+                        Label("Step Simulation Forward", systemImage: "forward.frame")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Step simulation")
-
-                    Button { store.togglePlayPause() } label: {
-                        let isPaused = store.snapshot?.paused ?? false
-                        Label(isPaused ? "Run" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .lineLimit(1)
+                    Button { store.openSplitPreset(primary: .breadboard, secondary: .schematic) } label: {
+                        Label("Compare Side-by-Side with Schematic", systemImage: "rectangle.split.2x1")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint((store.snapshot?.paused ?? false) ? palette.positive : palette.warning)
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 12.5))
+                        .frame(width: 26, height: 24)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("1:1 Printable Build Booklet PDF, Smart BOM & Split View")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6.5)

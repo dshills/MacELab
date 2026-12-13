@@ -239,13 +239,10 @@ struct PCBLayoutCanvasView: View {
                     .allowsHitTesting(false)
 
                     // Overlay HUDs (inset below top/left millimeter rulers)
-                    // Score and DRC are stacked vertically on the top-left so score changes NEVER shift or bounce DRC.
+                    // Single compact, non-bouncing status capsule on top-left (Score + Stackup | DRC).
                     VStack {
                         HStack(alignment: .top, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                engineeringScorePill(report: currentPhysics)
-                                drcStatusBanner(issues: currentViolations)
-                            }
+                            unifiedPCBStatusPill(report: currentPhysics, issues: currentViolations)
                             Spacer()
                             VStack(alignment: .trailing, spacing: 6) {
                                 if let selID = store.snapshot?.selected,
@@ -445,8 +442,23 @@ struct PCBLayoutCanvasView: View {
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
-                // 2. Unified Active Copper Layer & Trace Width menu
+                // 2. Unified Active Layer, Trace Width & Physics Lens menu
                 Menu {
+                    Section("Visualization Lens") {
+                        ForEach(PCBViewMode.allCases) { mode in
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    viewMode = mode
+                                }
+                            } label: {
+                                Label(
+                                    mode.rawValue,
+                                    systemImage: viewMode == mode ? "checkmark.circle.fill" : viewModeIcon(mode)
+                                )
+                            }
+                        }
+                    }
+                    Divider()
                     Section("Active Copper Layer") {
                         ForEach(availableRoutingLayers, id: \.self) { layer in
                             Button {
@@ -492,55 +504,24 @@ struct PCBLayoutCanvasView: View {
                             .lineLimit(1)
                         Text("·")
                             .foregroundStyle(.tertiary)
-                        Text(String(format: "%.2fmm", store.pcbLayout.defaultTraceWidthMM))
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                        Text(shortViewModeLabel(viewMode))
+                            .font(.system(size: 10.5, weight: viewMode == .cad ? .medium : .semibold))
+                            .foregroundStyle(viewMode == .cad ? AnyShapeStyle(.secondary) : AnyShapeStyle(palette.accent))
                             .lineLimit(1)
                     }
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(viewMode == .cad ? palette.borderSubtle : palette.accent.opacity(0.45), lineWidth: 1))
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help("Choose active copper layer and trace width")
+                .help("Active copper layer, trace width (\(String(format: "%.2f mm", store.pcbLayout.defaultTraceWidthMM))) & visualization lens (CAD, Thermal, EMI, Preview)")
 
                 Divider().frame(height: 18)
 
-                // 3. Compact 4-Mode Physics Visualization Lens: CAD | Thermal | EMI | Preview
-                HStack(spacing: 2) {
-                    ForEach(PCBViewMode.allCases) { mode in
-                        let active = viewMode == mode
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.14)) {
-                                viewMode = mode
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: viewModeIcon(mode)).font(.system(size: 9.5))
-                                Text(shortViewModeLabel(mode))
-                                    .font(.system(size: 10.5, weight: active ? .semibold : .regular))
-                                    .lineLimit(1)
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 3.5)
-                            .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 5))
-                            .foregroundStyle(active ? palette.accent : .secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(mode.rawValue)
-                    }
-                }
-                .padding(2)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
-
-                Divider().frame(height: 18)
-
-                // 4. Split Auto-Layout Button + Strategy / Stages Dropdown
+                // 3. Split Auto-Layout Button + Strategy / Stages Dropdown
                 HStack(spacing: 0) {
                     Button {
                         store.autoOptimizePCB()
@@ -605,25 +586,7 @@ struct PCBLayoutCanvasView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .background(palette.accent, in: RoundedRectangle(cornerRadius: 6.5))
 
-                // 5. Assemble SMD Guide Toggle + Unified Board Popover + Export Menu
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        store.smdAssemblyMode.toggle()
-                        if !store.smdAssemblyMode {
-                            store.smdAssemblyHighlightedIDs.removeAll()
-                        }
-                    }
-                } label: {
-                    Label(compactTools ? "iBOM" : "Assemble", systemImage: "wrench.and.screwdriver.fill")
-                        .font(.system(size: 11, weight: store.smdAssemblyMode ? .bold : .medium))
-                        .lineLimit(1)
-                }
-                .buttonStyle(.bordered)
-                .tint(store.smdAssemblyMode ? palette.accent : nil)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-                .help("Interactive SMD Assembly Guide (iBOM): top markings, soldering order & multi-pad highlight")
-
+                // 4. Unified Board Popover + Fab & Assembly Menu
                 Button {
                     showBoardSetupPopover = true
                 } label: {
@@ -641,11 +604,29 @@ struct PCBLayoutCanvasView: View {
 
                 Menu {
                     Button {
-                        store.activeModal = .smartBOM
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            store.smdAssemblyMode.toggle()
+                            if !store.smdAssemblyMode {
+                                store.smdAssemblyHighlightedIDs.removeAll()
+                            }
+                        }
                     } label: {
-                        Label("Smart BOM & Parts List…", systemImage: "list.bullet.rectangle")
+                        Label(
+                            store.smdAssemblyMode ? "Exit SMD Assembly Guide (iBOM)" : "SMD Assembly Guide (iBOM)",
+                            systemImage: store.smdAssemblyMode ? "checkmark.circle.fill" : "wrench.and.screwdriver"
+                        )
+                    }
+                    Button {
+                        Task { _ = await store.autoAssignRealParts(preferSMD: true) }
+                    } label: {
+                        Label("Auto-Assign Real SMD Parts", systemImage: "cpu.fill")
                     }
                     Divider()
+                    Button {
+                        store.activeModal = .smartBOM
+                    } label: {
+                        Label("Smart BOM & JLCPCB Export…", systemImage: "list.bullet.rectangle")
+                    }
                     Button {
                         store.exportGerberZip()
                     } label: {
@@ -657,21 +638,22 @@ struct PCBLayoutCanvasView: View {
                         Label("Export 1:1 Printable PDF…", systemImage: "printer")
                     }
                     Divider()
-                    Button {
+                    Button(role: .destructive) {
                         store.clearPCBTraces()
                         selectedTraceID = nil
                     } label: {
                         Label("Clear All Traces & Vias", systemImage: "trash")
                     }
                 } label: {
-                    Label("Export", systemImage: "arrow.down.doc")
-                        .font(.system(size: 11, weight: .semibold))
+                    Label(store.smdAssemblyMode ? "iBOM Active" : "Fab", systemImage: store.smdAssemblyMode ? "wrench.and.screwdriver.fill" : "shippingbox")
+                        .font(.system(size: 11, weight: store.smdAssemblyMode ? .bold : .medium))
                         .lineLimit(1)
                 }
                 .menuStyle(.borderedButton)
+                .tint(store.smdAssemblyMode ? palette.accent : nil)
                 .controlSize(.small)
                 .fixedSize()
-                .help("Smart BOM, Gerber fab package & 1:1 printable PDF")
+                .help("SMD Assembly Guide (iBOM), Smart BOM, Gerber ZIP & 1:1 PDF")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -1119,41 +1101,89 @@ struct PCBLayoutCanvasView: View {
         .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
     }
 
-    // MARK: - Live Simulation-Aware DRC Banner (with Click-to-Zoom Markers)
+    // MARK: - Unified Compact Score + DRC Status Pill
 
-    @ViewBuilder
-    private func drcStatusBanner(issues: [PCBDrcViolation]) -> some View {
-        if issues.isEmpty {
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.seal.fill").foregroundStyle(palette.positive)
-                Text("DRC Clean · 0 unrouted · Ready for Gerbers & CPL")
-                    .font(.system(size: 11.5, weight: .semibold))
+    private func unifiedPCBStatusPill(report: PCBPhysicsReport, issues: [PCBDrcViolation]) -> some View {
+        let scoreColor = scoreTone(report.overallScore)
+        let errCount = issues.filter { $0.severity == "error" }.count
+        let warnCount = issues.count - errCount
+        let drcTone: Color = issues.isEmpty ? palette.positive : (errCount > 0 ? palette.danger : palette.warning)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    showPhysicsAdvisorPopover = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "shield.checkered")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(scoreColor)
+                        Text("\(report.overallScore)/100")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(scoreColor)
+                            .frame(minWidth: 44, alignment: .leading)
+                        Text(store.pcbLayout.stackup.badgeLabel)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(palette.surfaceSubtle, in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Open Thermal, EMI & Ground-Return Physics Audit (\(report.archetype.shortLabel))")
+                .popover(isPresented: $showPhysicsAdvisorPopover, arrowEdge: .bottom) {
+                    physicsAdvisorPopover(report: report)
+                }
+
+                Rectangle()
+                    .fill(palette.borderSubtle)
+                    .frame(width: 1, height: 13)
+
+                if issues.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.positive)
+                        Text("0 DRC")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                    }
+                    .help("DRC Clean · Ready for Gerbers & CPL")
+                } else {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            showDRCEndpoints.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: errCount > 0 ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(drcTone)
+                            Text(errCount > 0
+                                 ? "\(errCount) err" + (warnCount > 0 ? " · \(warnCount) warn" : "")
+                                 : "\(warnCount) warn")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(drcTone)
+                            Image(systemName: showDRCEndpoints ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Inspect \(issues.count) DRC issue\(issues.count == 1 ? "" : "s")")
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(palette.positive.opacity(0.45), lineWidth: 1))
-        } else {
-            let errCount = issues.filter { $0.severity == "error" }.count
-            let warnCount = issues.count - errCount
-            let tone = errCount > 0 ? palette.danger : palette.warning
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 7) {
-                    Image(systemName: errCount > 0 ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(tone)
-                    Text("DRC: \(errCount) error\(errCount == 1 ? "" : "s") · \(warnCount) warning\(warnCount == 1 ? "" : "s")")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Spacer(minLength: 8)
-                    Button {
-                        showDRCEndpoints.toggle()
-                    } label: {
-                        Image(systemName: showDRCEndpoints ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
-                    }
-                    .buttonStyle(.plain)
-                }
+            .overlay(Capsule().stroke((issues.isEmpty ? palette.borderSubtle : drcTone.opacity(0.45)), lineWidth: 1))
 
-                if showDRCEndpoints {
+            if showDRCEndpoints && !issues.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 5) {
                             ForEach(issues.prefix(12)) { v in
@@ -1181,7 +1211,7 @@ struct PCBLayoutCanvasView: View {
                                                 .foregroundStyle(palette.accent)
                                         }
                                     }
-                                    .padding(5)
+                                    .padding(6)
                                     .background(palette.surfaceSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
                                 }
                                 .buttonStyle(.plain)
@@ -1189,22 +1219,12 @@ struct PCBLayoutCanvasView: View {
                         }
                     }
                     .frame(maxHeight: 200)
-                } else if let first = issues.first {
-                    Button {
-                        jumpToDRCViolation(first)
-                    } label: {
-                        Text(first.title)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
                 }
+                .padding(8)
+                .frame(maxWidth: 370, alignment: .leading)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(drcTone.opacity(0.45), lineWidth: 1))
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .frame(maxWidth: 410, alignment: .leading)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(tone.opacity(0.5), lineWidth: 1))
         }
     }
 
@@ -2177,57 +2197,6 @@ struct PCBLayoutCanvasView: View {
         if score >= 85 { return palette.positive }
         if score >= 65 { return palette.warning }
         return palette.danger
-    }
-
-    private func engineeringScorePill(report: PCBPhysicsReport) -> some View {
-        let tone = scoreTone(report.overallScore)
-        return Button {
-            showPhysicsAdvisorPopover = true
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "shield.checkered")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(tone)
-                Text("Score \(report.overallScore)")
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(tone)
-                Text(report.archetype.shortLabel)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(palette.accentSoft, in: Capsule())
-                    .foregroundStyle(palette.accent)
-                Text(store.pcbLayout.stackup.badgeLabel)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        (store.pcbLayout.stackup == .sixLayer
-                            ? Color(red: 0.72, green: 0.44, blue: 0.98)
-                            : (store.pcbLayout.stackup == .fourLayer ? Color(red: 0.96, green: 0.68, blue: 0.20) : Color.secondary)).opacity(0.18),
-                        in: Capsule()
-                    )
-                    .foregroundStyle(
-                        store.pcbLayout.stackup == .sixLayer
-                            ? Color(red: 0.72, green: 0.44, blue: 0.98)
-                            : (store.pcbLayout.stackup == .fourLayer ? Color(red: 0.96, green: 0.68, blue: 0.20) : .secondary)
-                    )
-                Text("· T \(report.thermalScore) · EMI \(report.emiScore) · GND \(report.groundIntegrityScore)")
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(tone.opacity(0.5), lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .help("Open Thermal, EMI & Ground-Return Physics Advisor")
-        .popover(isPresented: $showPhysicsAdvisorPopover, arrowEdge: .bottom) {
-            physicsAdvisorPopover(report: report)
-        }
     }
 
     private func physicsAdvisorPopover(report: PCBPhysicsReport) -> some View {

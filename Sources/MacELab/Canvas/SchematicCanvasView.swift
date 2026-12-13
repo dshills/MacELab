@@ -302,49 +302,54 @@ struct SchematicCanvasView: View {
 
             Divider().frame(height: 18)
 
-            // Quick Live Visual Cues (Voltage Colors + Animated Current Flow)
-            if let prefs = store.snapshot?.display?.preferences {
-                HStack(spacing: 3) {
+            // Unified View & Overlays menu (replaces 4 separate toolbar toggles + Sheets)
+            Menu {
+                if let prefs = store.snapshot?.display?.preferences {
                     Button {
                         store.toggleVoltageColor()
                     } label: {
-                        Image(systemName: "paintpalette.fill")
-                            .font(.system(size: 11.5))
-                            .frame(width: 26, height: 22)
-                            .background(prefs.voltageColor ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 5))
-                            .foregroundStyle(prefs.voltageColor ? palette.accent : .secondary)
+                        Label("Voltage Wire Colors", systemImage: prefs.voltageColor ? "checkmark.circle.fill" : "circle")
                     }
-                    .buttonStyle(.plain)
-                    .help(prefs.voltageColor ? "Hide wire voltage colors" : "Color wires by live voltage")
-
                     Button {
                         store.toggleCurrentFlow()
                     } label: {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 11.5))
-                            .frame(width: 26, height: 22)
-                            .background(prefs.currentCues ? palette.currentCue.opacity(0.22) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                            .foregroundStyle(prefs.currentCues ? palette.currentCue : .secondary)
+                        Label("Animated Current Flow", systemImage: prefs.currentCues ? "checkmark.circle.fill" : "circle")
                     }
-                    .buttonStyle(.plain)
-                    .help(prefs.currentCues ? "Hide animated current flow" : "Show animated current flow along wires")
-
                     Button {
                         store.showLiveTelemetryBadges.toggle()
                     } label: {
-                        Image(systemName: "gauge.with.dots.needle.67percent")
-                            .font(.system(size: 11.5))
-                            .frame(width: 26, height: 22)
-                            .background(store.showLiveTelemetryBadges ? palette.positive.opacity(0.20) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                            .foregroundStyle(store.showLiveTelemetryBadges ? palette.positive : .secondary)
+                        Label("Live Telemetry Badges (mA / V / mW)", systemImage: store.showLiveTelemetryBadges ? "checkmark.circle.fill" : "circle")
                     }
-                    .buttonStyle(.plain)
-                    .help(store.showLiveTelemetryBadges ? "Hide live telemetry badges on components" : "Show live telemetry badges (mA, V, mW) next to components")
+                    Divider()
                 }
-                .padding(2)
+                Button {
+                    fitToCircuit(size: canvasSize)
+                } label: {
+                    Label("Fit Circuit to View (F)", systemImage: "viewfinder")
+                }
+                Button {
+                    store.activeModal = .manageSheets
+                } label: {
+                    Label("Manage Sheets…", systemImage: "rectangle.stack")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "eye")
+                        .font(.system(size: 11.5))
+                    Text("View")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
             }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Voltage colors, current animation, telemetry badges, fit & sheets")
 
             if case .place(let kind) = store.activeTool {
                 let name = store.armedRealPart.map { "\($0.mpn) (\($0.packageCode.rawValue))" }
@@ -363,6 +368,7 @@ struct SchematicCanvasView: View {
                         .font(.system(size: 11, weight: .medium))
                     Button {
                         store.activeTool = .select
+                        store.armedRealPart = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
@@ -376,22 +382,13 @@ struct SchematicCanvasView: View {
 
             Divider().frame(height: 18)
 
-            // Simulation transport cluster
-            HStack(spacing: 6) {
-                Button {
-                    fitToCircuit(size: canvasSize)
-                } label: {
-                    Label("Fit", systemImage: "viewfinder")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Fit circuit to view (F)")
-
+            // Simulation transport cluster (Play/Pause is the single primary accent CTA)
+            HStack(spacing: 5) {
                 Button {
                     store.restartSimulation()
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 11.5))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -400,8 +397,8 @@ struct SchematicCanvasView: View {
                 Button {
                     store.stepSimulation()
                 } label: {
-                    Label("Step", systemImage: "forward.frame")
-                        .font(.system(size: 12, weight: .medium))
+                    Image(systemName: "forward.frame")
+                        .font(.system(size: 11.5))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -414,7 +411,7 @@ struct SchematicCanvasView: View {
                     Label(isPaused ? "Resume" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
-                        .frame(minWidth: 74)
+                        .frame(minWidth: 72)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(isPaused ? palette.accent : palette.warning)
