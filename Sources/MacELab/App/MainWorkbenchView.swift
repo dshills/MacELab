@@ -9,6 +9,7 @@ struct MainWorkbenchView: View {
     @State private var sidebarWidth: CGFloat = 248
     @State private var inspectorWidth: CGFloat = 310
     @State private var dragBaseInstrumentHeight: CGFloat?
+    @State private var headerWidth: CGFloat = 1440
 
     private var palette: StudioPalette {
         StudioPalette.resolve(store.appearance, systemScheme: systemScheme)
@@ -172,9 +173,12 @@ struct MainWorkbenchView: View {
     // MARK: - Apple Pro Studio Header Bar
 
     private var topHeaderBar: some View {
-        HStack(spacing: 12) {
-            // Left: Brand + Sidebar toggle
-            HStack(spacing: 10) {
+        let compact = headerWidth < 1340
+        let hideWordmark = headerWidth < 1220
+
+        return HStack(spacing: compact ? 8 : 12) {
+            // Left: Sidebar toggle + Brand + Workspace Mode Switcher
+            HStack(spacing: compact ? 6 : 10) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) { store.showSidebar.toggle() }
                 } label: {
@@ -201,11 +205,16 @@ struct MainWorkbenchView: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(palette.isDark ? Color.black.opacity(0.85) : Color.white)
                     }
-                    Text("MacELab")
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                    if !hideWordmark {
+                        Text("MacELab")
+                            .font(.system(size: 14, weight: .bold, design: .rounded))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
+                .fixedSize(horizontal: true, vertical: false)
 
-                // Workspace Mode Switcher: Schematic | Breadboard | PCB
+                // Workspace Mode Switcher: Schematic | Breadboard | PCB | 3D
                 HStack(spacing: 2) {
                     ForEach(WorkspaceCanvasMode.allCases) { mode in
                         let active = store.canvasMode == mode
@@ -222,8 +231,10 @@ struct MainWorkbenchView: View {
                                     .font(.system(size: 10.5, weight: .semibold))
                                 Text(mode.rawValue)
                                     .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                                    .lineLimit(1)
                             }
-                            .padding(.horizontal, 8)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, compact ? 6.5 : 8)
                             .padding(.vertical, 4)
                             .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
                             .foregroundStyle(active ? palette.accent : .secondary)
@@ -231,20 +242,23 @@ struct MainWorkbenchView: View {
                         .buttonStyle(.plain)
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(2)
                 .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
-                .padding(.leading, 4)
+                .padding(.leading, compact ? 0 : 4)
             }
+            .fixedSize(horizontal: true, vertical: false)
 
-            Spacer()
+            Spacer(minLength: 6)
 
-            // Center: Document Title & Autosave status
+            // Center: Document Title & Autosave status (shrinks/truncates cleanly before squeezing controls)
             VStack(spacing: 1) {
                 HStack(spacing: 6) {
                     Text(store.documentTitle)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     if store.isDirty {
                         Circle()
                             .fill(palette.accent)
@@ -256,18 +270,20 @@ struct MainWorkbenchView: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(store.workspace.error != nil ? palette.danger : .secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .frame(maxWidth: 340)
+            .frame(minWidth: 90, maxWidth: 320)
+            .layoutPriority(-1)
 
-            Spacer()
+            Spacer(minLength: 6)
 
-            // Right: Workspace actions
+            // Right: Workspace actions (auto-compact to icon pills on narrow windows)
             HStack(spacing: 6) {
-                headerButton("Projects", icon: "folder") {
+                headerButton("Projects", icon: "folder", iconOnly: compact) {
                     store.activeModal = .projects
                 }
 
-                headerButton("Agent", icon: "cpu", dotColor: store.agent.enabled ? palette.positive : nil) {
+                headerButton("Agent", icon: "cpu", dotColor: store.agent.enabled ? palette.positive : nil, iconOnly: compact) {
                     store.activeModal = .agentConnection
                 }
 
@@ -277,21 +293,27 @@ struct MainWorkbenchView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 11.5))
-                        Text("Commands")
-                            .font(.system(size: 12, weight: .medium))
+                        if !compact {
+                            Text("Commands")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
                         Text("⌘K")
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 4))
                     }
-                    .padding(.horizontal, 9)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, compact ? 7 : 9)
                     .padding(.vertical, 5)
                     .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 7))
                     .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .help("Command Palette (⌘K)")
 
                 // Native macOS Share & New Window menu
                 Menu {
@@ -350,16 +372,20 @@ struct MainWorkbenchView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
 
                 Button {
                     store.saveCurrentProject()
                 } label: {
                     Label("Save", systemImage: "square.and.arrow.down")
                         .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(palette.accent)
                 .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) { store.showInspector.toggle() }
@@ -372,30 +398,51 @@ struct MainWorkbenchView: View {
                 .foregroundStyle(store.showInspector ? palette.accent : .secondary)
                 .help("Toggle Inspector")
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(palette.sidebarBackground)
+        .frame(height: 46)
+        .background(
+            GeometryReader { geo in
+                palette.sidebarBackground
+                    .onAppear { headerWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, w in headerWidth = w }
+            }
+        )
         .overlay(alignment: .bottom) {
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
         }
     }
 
-    private func headerButton(_ title: String, icon: String, dotColor: Color? = nil, action: @escaping () -> Void) -> some View {
+    private func headerButton(_ title: String, icon: String, dotColor: Color? = nil, iconOnly: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 if let dotColor {
-                    Circle().fill(dotColor).frame(width: 6, height: 6)
+                    if iconOnly {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: icon).font(.system(size: 12))
+                            Circle().fill(dotColor).frame(width: 6, height: 6).offset(x: 2, y: -2)
+                        }
+                    } else {
+                        Circle().fill(dotColor).frame(width: 6, height: 6)
+                    }
                 } else {
-                    Image(systemName: icon).font(.system(size: 11.5))
+                    Image(systemName: icon).font(.system(size: iconOnly ? 12 : 11.5))
                 }
-                Text(title).font(.system(size: 12, weight: .medium))
+                if !iconOnly {
+                    Text(title)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: iconOnly ? 28 : nil, minHeight: 26)
+            .padding(.horizontal, iconOnly ? 0 : 8)
             .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
+        .help(title)
     }
 
     // MARK: - Bottom Status Bar
@@ -445,6 +492,7 @@ struct MainWorkbenchView: View {
             .buttonStyle(.plain)
             .help("Engine Info & Diagnostic Report")
         }
+        .lineLimit(1)
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
         .background(palette.sidebarBackground)

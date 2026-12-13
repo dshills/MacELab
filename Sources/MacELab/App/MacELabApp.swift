@@ -98,7 +98,7 @@ private struct WorkbenchWindowHostView: View {
 
     var body: some View {
         MainWorkbenchView(store: store)
-            .frame(minWidth: 1080, minHeight: 680)
+            .frame(minWidth: 1120, minHeight: 700)
             .navigationTitle(store.isDirty ? "\(store.documentTitle) — Edited" : store.documentTitle)
             .focusedSceneValue(\.activeWorkbenchStore, store)
             .onAppear {
@@ -368,6 +368,7 @@ struct MacELabApp: App {
             WorkbenchWindowHostView()
         })
         .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
         .defaultSize(width: 1440, height: 900)
         .commands {
             MacELabCommands()

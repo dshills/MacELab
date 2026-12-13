@@ -109,21 +109,23 @@ struct BreadboardCanvasView: View {
     // MARK: - Top Toolbar
 
     private var breadboardToolbar: some View {
-        HStack(spacing: 10) {
-            // Mode pills
-            HStack(spacing: 2) {
-                bbToolButton("Move", icon: "cursorarrow", active: !wireMode) {
-                    wireMode = false
-                    wireStartHole = nil
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                // Mode pills
+                HStack(spacing: 2) {
+                    bbToolButton("Move", icon: "cursorarrow", active: !wireMode) {
+                        wireMode = false
+                        wireStartHole = nil
+                    }
+                    bbToolButton("Jumper Wire", icon: "point.topleft.down.to.point.bottomright.curvepath", active: wireMode) {
+                        wireMode = true
+                        wireStartHole = nil
+                    }
                 }
-                bbToolButton("Jumper Wire", icon: "point.topleft.down.to.point.bottomright.curvepath", active: wireMode) {
-                    wireMode = true
-                    wireStartHole = nil
-                }
-            }
-            .padding(3)
-            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(3)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
             if wireMode {
                 HStack(spacing: 4) {
@@ -186,16 +188,18 @@ struct BreadboardCanvasView: View {
             .buttonStyle(.plain)
             .help("Toggle live voltage indicators on breadboard strips")
 
-            Spacer()
+            Divider().frame(height: 18)
 
             Button {
                 store.activeModal = .smartBOM
             } label: {
                 Label("Smart BOM", systemImage: "list.bullet.rectangle.portrait")
                     .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
 
             // Live simulation controls right on the breadboard
             HStack(spacing: 6) {
@@ -214,14 +218,17 @@ struct BreadboardCanvasView: View {
                     let isPaused = store.snapshot?.paused ?? false
                     Label(isPaused ? "Run" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
                         .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint((store.snapshot?.paused ?? false) ? palette.positive : palette.warning)
                 .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
+        }
         .background(palette.sidebarBackground)
         .overlay(alignment: .bottom) {
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
@@ -232,8 +239,11 @@ struct BreadboardCanvasView: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 11))
-                Text(title).font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                Text(title)
+                    .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                    .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))

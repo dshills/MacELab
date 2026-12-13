@@ -254,25 +254,27 @@ struct SchematicCanvasView: View {
     // MARK: - Top Toolbars
 
     private var canvasToolbar: some View {
-        HStack(spacing: 10) {
-            // Mode segmented pills
-            HStack(spacing: 2) {
-                toolButton(label: "Select", icon: "cursorarrow", active: store.activeTool == .select, shortcut: "V") {
-                    store.activeTool = .select
-                    store.wireStartPin = nil
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                // Mode segmented pills
+                HStack(spacing: 2) {
+                    toolButton(label: "Select", icon: "cursorarrow", active: store.activeTool == .select, shortcut: "V") {
+                        store.activeTool = .select
+                        store.wireStartPin = nil
+                    }
+                    toolButton(label: "Wire", icon: "point.topleft.down.to.point.bottomright.curvepath", active: store.activeTool == .wire, shortcut: "W") {
+                        store.activeTool = .wire
+                        store.wireStartPin = nil
+                    }
+                    toolButton(label: "Pan", icon: "hand.raised", active: store.activeTool == .pan, shortcut: "H") {
+                        store.activeTool = .pan
+                        store.wireStartPin = nil
+                    }
                 }
-                toolButton(label: "Wire", icon: "point.topleft.down.to.point.bottomright.curvepath", active: store.activeTool == .wire, shortcut: "W") {
-                    store.activeTool = .wire
-                    store.wireStartPin = nil
-                }
-                toolButton(label: "Pan", icon: "hand.raised", active: store.activeTool == .pan, shortcut: "H") {
-                    store.activeTool = .pan
-                    store.wireStartPin = nil
-                }
-            }
-            .padding(3)
-            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(3)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
             Divider().frame(height: 18)
 
@@ -358,7 +360,7 @@ struct SchematicCanvasView: View {
                 .background(palette.accentSoft, in: Capsule())
             }
 
-            Spacer()
+            Divider().frame(height: 18)
 
             // Simulation transport cluster
             HStack(spacing: 6) {
@@ -397,16 +399,20 @@ struct SchematicCanvasView: View {
                 } label: {
                     Label(isPaused ? "Resume" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
                         .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
                         .frame(minWidth: 74)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(isPaused ? palette.accent : palette.warning)
                 .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
                 .help("Pause or resume simulation (Space)")
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
+        }
         .background(palette.sidebarBackground)
         .overlay(alignment: .bottom) {
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
@@ -441,17 +447,21 @@ struct SchematicCanvasView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(-1)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             Button {
                 store.activeModal = .manageSheets
             } label: {
                 Label("Sheets", systemImage: "rectangle.stack.badge.plus")
                     .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(.secondary)
 
             Button {
@@ -459,8 +469,10 @@ struct SchematicCanvasView: View {
             } label: {
                 Label("Find", systemImage: "magnifyingglass")
                     .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12)
@@ -584,7 +596,9 @@ struct SchematicCanvasView: View {
                     .font(.system(size: 11.5, weight: .medium))
                 Text(label)
                     .font(.system(size: 12, weight: active ? .semibold : .regular))
+                    .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))

@@ -539,8 +539,11 @@ struct PCBLayoutCanvasView: View {
                         } label: {
                             HStack(spacing: 3) {
                                 Image(systemName: viewModeIcon(mode)).font(.system(size: 9.5))
-                                Text(mode.rawValue).font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                                Text(mode.rawValue)
+                                    .font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                                    .lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 3.5)
                             .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 5))
@@ -627,8 +630,11 @@ struct PCBLayoutCanvasView: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 10.5))
-                Text(title).font(.system(size: 11, weight: active ? .semibold : .regular))
+                Text(title)
+                    .font(.system(size: 11, weight: active ? .semibold : .regular))
+                    .lineLimit(1)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 7)
             .padding(.vertical, 4)
             .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))

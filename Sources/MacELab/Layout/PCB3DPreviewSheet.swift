@@ -165,134 +165,155 @@ struct PCB3DCanvasView: View {
     }
 
     private var toolbar3D: some View {
-        HStack(spacing: 10) {
-            // Camera view presets (triggers smooth animated glide without destroying scene)
-            HStack(spacing: 2) {
-                ForEach(CameraPreset.allCases) { preset in
-                    let active = cameraPreset == preset
-                    Button {
-                        cameraPreset = preset
-                        cameraRequestToken += 1
-                    } label: {
-                        Text(preset.rawValue)
-                            .font(.system(size: 11.5, weight: active ? .semibold : .regular))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
-                            .foregroundStyle(active ? palette.accent : .primary)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                // Camera view presets (triggers smooth animated glide without destroying scene)
+                HStack(spacing: 2) {
+                    ForEach(CameraPreset.allCases) { preset in
+                        let active = cameraPreset == preset
+                        Button {
+                            cameraPreset = preset
+                            cameraRequestToken += 1
+                        } label: {
+                            Text(preset.rawValue)
+                                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
+                                .foregroundStyle(active ? palette.accent : .primary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
-            }
-            .padding(3)
-            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(3)
+                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
-            Divider().frame(height: 18)
+                Divider().frame(height: 18)
 
-            // Solder mask live swatches (updates FR-4 material in place without camera reset)
-            HStack(spacing: 6) {
-                Text("Mask")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                ForEach(SolderMaskFinish.allCases) { finish in
-                    Button {
-                        store.pcbLayout.solderMask = finish
-                        store.savePhysicalLayouts()
-                    } label: {
-                        Circle()
-                            .fill(finish.color)
-                            .frame(width: 17, height: 17)
-                            .overlay(
-                                Circle().stroke(
-                                    store.pcbLayout.solderMask == finish ? Color.white : Color.white.opacity(0.25),
-                                    lineWidth: store.pcbLayout.solderMask == finish ? 2 : 1
+                // Solder mask live swatches (updates FR-4 material in place without camera reset)
+                HStack(spacing: 6) {
+                    Text("Mask")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    ForEach(SolderMaskFinish.allCases) { finish in
+                        Button {
+                            store.pcbLayout.solderMask = finish
+                            store.savePhysicalLayouts()
+                        } label: {
+                            Circle()
+                                .fill(finish.color)
+                                .frame(width: 17, height: 17)
+                                .overlay(
+                                    Circle().stroke(
+                                        store.pcbLayout.solderMask == finish ? Color.white : Color.white.opacity(0.25),
+                                        lineWidth: store.pcbLayout.solderMask == finish ? 2 : 1
+                                    )
                                 )
-                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help(finish.rawValue)
                     }
-                    .buttonStyle(.plain)
-                    .help(finish.rawValue)
                 }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(palette.surfaceSubtle, in: Capsule())
-            .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(palette.surfaceSubtle, in: Capsule())
+                .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
 
-            Toggle("Turntable Spin", isOn: $autoSpin)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11.5, weight: .medium))
-
-            Button {
-                thermalMode.toggle()
-                if thermalMode { xRayMode = false }
-            } label: {
-                Label(thermalMode ? "Thermal IR: ON" : "Thermal IR", systemImage: "flame.fill")
-                    .font(.system(size: 11.5, weight: .semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(thermalMode ? Color(red: 0.94, green: 0.38, blue: 0.12) : palette.surfaceSubtle)
-            .foregroundStyle(thermalMode ? .white : .primary)
-            .controlSize(.small)
-            .help("Toggle 3D Infrared Thermal Camera heatmap on the FR-4 board")
-
-            Button {
-                xRayMode.toggle()
-                if xRayMode { thermalMode = false }
-            } label: {
-                Label(xRayMode ? "X-Ray: ON" : "X-Ray", systemImage: "square.stack.3d.up.fill")
-                    .font(.system(size: 11.5, weight: .semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(xRayMode ? Color(red: 0.42, green: 0.60, blue: 0.98) : palette.surfaceSubtle)
-            .foregroundStyle(xRayMode ? .white : .primary)
-            .controlSize(.small)
-            .help("See through the FR-4 core to inspect internal 4-Layer & 6-Layer copper planes and traces")
-
-            Spacer()
-
-            Button {
-                store.canvasMode = .pcb
-            } label: {
-                Label("Edit 2D PCB", systemImage: "cpu")
+                Toggle("Turntable Spin", isOn: $autoSpin)
+                    .toggleStyle(.checkbox)
                     .font(.system(size: 11.5, weight: .medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
-            Button {
-                store.activeModal = .smartBOM
-            } label: {
-                Label("BOM", systemImage: "list.bullet.rectangle")
-                    .font(.system(size: 11.5, weight: .medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+                Button {
+                    thermalMode.toggle()
+                    if thermalMode { xRayMode = false }
+                } label: {
+                    Label(thermalMode ? "Thermal IR: ON" : "Thermal IR", systemImage: "flame.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(thermalMode ? Color(red: 0.94, green: 0.38, blue: 0.12) : palette.surfaceSubtle)
+                .foregroundStyle(thermalMode ? .white : .primary)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+                .help("Toggle 3D Infrared Thermal Camera heatmap on the FR-4 board")
 
-            Button {
-                store.exportGerberZip()
-            } label: {
-                Label("Export Gerbers…", systemImage: "shippingbox")
-                    .font(.system(size: 11.5, weight: .semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(palette.accent)
-            .controlSize(.small)
+                Button {
+                    xRayMode.toggle()
+                    if xRayMode { thermalMode = false }
+                } label: {
+                    Label(xRayMode ? "X-Ray: ON" : "X-Ray", systemImage: "square.stack.3d.up.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(xRayMode ? Color(red: 0.42, green: 0.60, blue: 0.98) : palette.surfaceSubtle)
+                .foregroundStyle(xRayMode ? .white : .primary)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+                .help("See through the FR-4 core to inspect internal 4-Layer & 6-Layer copper planes and traces")
 
-            // Live simulation Run / Pause right on the 3D bench
-            Button {
-                store.togglePlayPause()
-            } label: {
-                let isPaused = store.snapshot?.paused ?? false
-                Label(isPaused ? "Run" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
-                    .font(.system(size: 11.5, weight: .semibold))
+                Divider().frame(height: 18)
+
+                Button {
+                    store.canvasMode = .pcb
+                } label: {
+                    Label("Edit 2D PCB", systemImage: "cpu")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+
+                Button {
+                    store.activeModal = .smartBOM
+                } label: {
+                    Label("BOM", systemImage: "list.bullet.rectangle")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+
+                Button {
+                    store.exportGerberZip()
+                } label: {
+                    Label("Export Gerbers…", systemImage: "shippingbox")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+
+                // Live simulation Run / Pause right on the 3D bench
+                Button {
+                    store.togglePlayPause()
+                } label: {
+                    let isPaused = store.snapshot?.paused ?? false
+                    Label(isPaused ? "Run" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint((store.snapshot?.paused ?? false) ? palette.positive : palette.warning)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .buttonStyle(.borderedProminent)
-            .tint((store.snapshot?.paused ?? false) ? palette.positive : palette.warning)
-            .controlSize(.small)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
         .background(palette.sidebarBackground)
         .overlay(alignment: .bottom) {
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
