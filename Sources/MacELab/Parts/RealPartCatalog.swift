@@ -1243,6 +1243,25 @@ final class PartsBinStore: ObservableObject {
         saveBin()
     }
 
+    /// Exports all user-created custom parts as pretty-printed JSON for backup or sharing.
+    func exportCustomPartsJSON() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(customParts)
+    }
+
+    /// Imports custom parts from a MacELab JSON library file (merges by part ID) and returns the count imported.
+    @discardableResult
+    func importCustomPartsJSON(_ data: Data) throws -> Int {
+        let decoded = try JSONDecoder().decode([RealPartSpec].self, from: data)
+        for part in decoded {
+            customParts.removeAll(where: { $0.id == part.id })
+            customParts.append(part)
+        }
+        saveCustomParts()
+        return decoded.count
+    }
+
     // MARK: - Persistence
 
     private func loadFromDisk() {

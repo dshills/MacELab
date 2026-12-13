@@ -15,6 +15,7 @@ struct PartsBinManagerSheet: View {
     @State private var selectedCategory: RealPartCategory? = nil
     @State private var filterInBinOnly = false
     @State private var filterLowStockOnly = false
+    @State private var filterCustomOnly = false
     @State private var filterSMDOnly = true
     @State private var selectedPartID: String? = nil
     @State private var showStarterKits = false
@@ -35,6 +36,7 @@ struct PartsBinManagerSheet: View {
             base = binStore.allParts.filter { part in
                 if let cat = selectedCategory, part.category != cat { return false }
                 if filterSMDOnly && !part.isSMD { return false }
+                if filterCustomOnly && part.source != .custom { return false }
                 if filterLowStockOnly && !binStore.isLowStock(partID: part.id) { return false }
                 if filterInBinOnly && !binStore.isInBin(partID: part.id) { return false }
                 return true
@@ -106,9 +108,16 @@ struct PartsBinManagerSheet: View {
                 .buttonStyle(.bordered)
                 .help("Create a custom real part by pasting a datasheet/LCSC snippet, using the visual editor, or importing a SPICE .model card")
                 .sheet(isPresented: $showCustomCreator) {
-                    CustomPartCreatorSheet(binStore: binStore) { saved in
+                    CustomPartCreatorSheet(binStore: binStore, assignTargetLabel: targetComponent?.id) { saved in
                         selectedPartID = saved.id
-                        store.notify("Saved custom part \(saved.mpn) to library")
+                        if let comp = targetComponent {
+                            Task {
+                                await store.assignRealPart(saved, toComponentID: comp.id)
+                                dismiss()
+                            }
+                        } else {
+                            store.notify("Saved custom part \(saved.mpn) to library")
+                        }
                     }
                 }
                 .sheet(item: $editingCustomPart) { part in
@@ -118,9 +127,16 @@ struct PartsBinManagerSheet: View {
                     }
                 }
                 .sheet(item: $duplicatingTemplatePart) { part in
-                    CustomPartCreatorSheet(binStore: binStore, editingPart: part, isDuplicateTemplate: true) { saved in
+                    CustomPartCreatorSheet(binStore: binStore, editingPart: part, isDuplicateTemplate: true, assignTargetLabel: targetComponent?.id) { saved in
                         selectedPartID = saved.id
-                        store.notify("Created custom variant \(saved.mpn)")
+                        if let comp = targetComponent {
+                            Task {
+                                await store.assignRealPart(saved, toComponentID: comp.id)
+                                dismiss()
+                            }
+                        } else {
+                            store.notify("Created custom variant \(saved.mpn)")
+                        }
                     }
                 }
 
@@ -135,8 +151,20 @@ struct PartsBinManagerSheet: View {
                     } label: {
                         Label("Export My Parts Bin Backup CSV…", systemImage: "square.and.arrow.up")
                     }
+                    Divider()
+                    Button {
+                        importCustomJSONPanel()
+                    } label: {
+                        Label("Import Custom Parts Library JSON…", systemImage: "tray.and.arrow.down")
+                    }
+                    Button {
+                        exportCustomJSONPanel()
+                    } label: {
+                        Label("Export Custom Parts Library JSON…", systemImage: "tray.and.arrow.up")
+                    }
+                    .disabled(binStore.customParts.isEmpty)
                 } label: {
-                    Label("CSV", systemImage: "tablecells")
+                    Label("Import / Export", systemImage: "tablecells")
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .menuStyle(.borderedButton)
@@ -209,6 +237,22 @@ struct PartsBinManagerSheet: View {
                                     .padding(.vertical, 1)
                                     .background(Color.orange.opacity(0.22), in: Capsule())
                                     .foregroundStyle(Color.orange)
+                            }
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+
+                    Toggle(isOn: $filterCustomOnly) {
+                        HStack(spacing: 3) {
+                            Text("Custom")
+                                .font(.system(size: 12, weight: .medium))
+                            if !binStore.customParts.isEmpty {
+                                Text("\(binStore.customParts.count)")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor.opacity(0.20), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
                             }
                         }
                     }
@@ -553,13 +597,22 @@ struct PartsBinManagerSheet: View {
                     }
                 }
 
-                // Physical Pinout Mapping
-                if !part.pinout.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("PHYSICAL PINOUT (\(part.packageCode.rawValue))")
-                            .font(.system(size: 10, weight: .bold))
-                            .tracking(0.5)
-                            .foregroundStyle(.secondary)
+                // Physical Footprint Visual Preview & Pinout Mapping
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("PHYSICAL FOOTPRINT & PINOUT (\(part.packageCode.rawValue))")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(0.5)
+                        .foregroundStyle(.secondary)
+
+                    PackagePinoutPreviewView(
+                        packageCode: part.packageCode,
+                        mpn: part.mpn,
+                        category: part.category,
+                        pinout: part.pinout,
+                        height: 112
+                    )
+
+                    if !part.pinout.isEmpty {
                         ForEach(part.pinout) { pin in
                             HStack {
                                 Text("Pin \(pin.pinNumber)")
@@ -749,6 +802,35 @@ struct PartsBinManagerSheet: View {
             store.notify("Exported My Parts Bin (\(binStore.totalBinPartTypes) part types)")
         } catch {
             store.notify("Could not export Parts Bin CSV: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func exportCustomJSONPanel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "MacELab-Custom-Parts.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try binStore.exportCustomPartsJSON().write(to: url, options: .atomic)
+            store.notify("Exported \(binStore.customParts.count) custom parts to JSON")
+        } catch {
+            store.notify("Could not export Custom Parts JSON: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func importCustomJSONPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            let count = try binStore.importCustomPartsJSON(data)
+            store.notify("Imported \(count) custom part(s) from \(url.lastPathComponent)")
+        } catch {
+            store.notify("Could not import Custom Parts JSON: \(error.localizedDescription)", isError: true)
         }
     }
 }

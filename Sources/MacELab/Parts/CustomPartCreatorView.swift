@@ -1,4 +1,7 @@
 import SwiftUI
+import AppKit
+import PDFKit
+import UniformTypeIdentifiers
 
 // MARK: - Smart Offline Datasheet & Vendor Text Spec Extractor (LCSC / DigiKey / Mouser / PDF Snippets)
 
@@ -41,25 +44,108 @@ struct ExtractedPartDraft: Equatable, Sendable {
 
 enum DatasheetSpecExtractor {
 
-    private static let knownManufacturers: [(needle: String, canonical: String)] = [
-        ("texas instruments", "Texas Instruments"), ("ti ", "Texas Instruments"),
-        ("yageo", "Yageo"), ("samsung", "Samsung Electro-Mechanics"),
-        ("vishay", "Vishay"), ("onsemi", "onsemi"), ("on semiconductor", "onsemi"),
-        ("nexperia", "Nexperia"), ("diodes inc", "Diodes Incorporated"), ("diodes incorporated", "Diodes Incorporated"),
-        ("murata", "Murata"), ("tdk", "TDK"), ("stmicroelectronics", "STMicroelectronics"),
-        ("microchip", "Microchip"), ("analog devices", "Analog Devices"),
-        ("alpha & omega", "Alpha & Omega"), ("alpha and omega", "Alpha & Omega"), ("aos", "Alpha & Omega"),
-        ("infineon", "Infineon"), ("rohm", "ROHM"), ("panasonic", "Panasonic"),
-        ("kemet", "KEMET"), ("bourns", "Bourns"), ("littelfuse", "Littelfuse"),
-        ("uni-royal", "UNI-ROYAL"), ("uniroyal", "UNI-ROYAL"), ("kingbright", "Kingbright"),
-        ("cree", "Cree"), ("wurth", "Würth Elektronik"), ("toshiba", "Toshiba"),
-        ("nxp", "NXP"), ("fairchild", "onsemi"), ("toshiba", "Toshiba"),
-        ("cj", "Jiangsu Changjing (CJ)"), ("changjing", "Jiangsu Changjing (CJ)"),
-        ("ams", "AMS"), ("torexc", "Torex"), ("torex", "Torex")
+    /// Manufacturers matched via full phrase or strict word-boundary token (avoids false positives like "anti " -> TI or "params" -> AMS).
+    private static let knownManufacturers: [(pattern: String, canonical: String)] = [
+        (#"texas instruments|\bti\b"#, "Texas Instruments"),
+        (#"yageo"#, "Yageo"),
+        (#"samsung"#, "Samsung Electro-Mechanics"),
+        (#"vishay"#, "Vishay"),
+        (#"onsemi|on semiconductor|fairchild"#, "onsemi"),
+        (#"nexperia"#, "Nexperia"),
+        (#"diodes inc(?:orporated)?"#, "Diodes Incorporated"),
+        (#"murata"#, "Murata"),
+        (#"\btdk\b"#, "TDK"),
+        (#"stmicroelectronics|\bstm\b"#, "STMicroelectronics"),
+        (#"microchip"#, "Microchip"),
+        (#"analog devices|\badi\b"#, "Analog Devices"),
+        (#"alpha\s*(?:&|and)\s*omega|\baos\b"#, "Alpha & Omega"),
+        (#"infineon"#, "Infineon"),
+        (#"rohm"#, "ROHM"),
+        (#"panasonic"#, "Panasonic"),
+        (#"kemet"#, "KEMET"),
+        (#"bourns"#, "Bourns"),
+        (#"littelfuse"#, "Littelfuse"),
+        (#"uni-?royal"#, "UNI-ROYAL"),
+        (#"kingbright"#, "Kingbright"),
+        (#"\bcree\b"#, "Cree"),
+        (#"w[uü]rth"#, "Würth Elektronik"),
+        (#"toshiba"#, "Toshiba"),
+        (#"\bnxp\b"#, "NXP"),
+        (#"changjing|\bcj\b"#, "Jiangsu Changjing (CJ)"),
+        (#"advanced monolithic|\bams\b"#, "AMS"),
+        (#"torex"#, "Torex"),
+        (#"taiyo yuden"#, "Taiyo Yuden"),
+        (#"coilcraft"#, "Coilcraft"),
+        (#"nichicon"#, "Nichicon")
     ]
 
+    /// Maps a UI-selected ELab function ID to the exact `compatibleKinds` array recognized by `RealPartCatalog` & ELab's engine.
+    static func compatibleKinds(forElabKind kind: String, category: RealPartCategory) -> [String] {
+        switch kind {
+        case "schottky":
+            return ["schottky", "diode"]
+        case "diode":
+            return ["diode"]
+        case "zener":
+            return ["zener"]
+        case "led":
+            return ["led", "red-led", "green-led", "blue-led", "yellow-led", "white-led"]
+        case "ldo-regulator", "regulator":
+            return ["ldo-regulator", "linear-regulator"]
+        case "linear-regulator":
+            return ["linear-regulator", "ldo-regulator"]
+        case "timer555", "555-timer":
+            return ["timer555"]
+        case "logic-gate", "and-gate":
+            return ["logic-nand", "logic-and", "logic-or", "logic-nor", "logic-xor", "logic-xnor", "logic-not"]
+        case "counter":
+            return ["decade-counter", "binary-counter"]
+        case "flipflop":
+            return ["d-flipflop", "jk-flipflop", "t-flipflop"]
+        default:
+            if category == .regulator { return ["ldo-regulator", "linear-regulator"] }
+            return [kind]
+        }
+    }
+
+    /// Normalizes a saved `compatibleKinds` list back to the picker's primary function key.
+    static func primaryKindKey(from compatibleKinds: [String], category: RealPartCategory) -> String {
+        guard let first = compatibleKinds.first else {
+            return category == .regulator ? "ldo-regulator" : "resistor"
+        }
+        switch first {
+        case "regulator": return "ldo-regulator"
+        case "555-timer": return "timer555"
+        case "logic-nand", "logic-and", "logic-or", "logic-nor", "logic-xor", "logic-xnor", "logic-not", "and-gate":
+            return "logic-gate"
+        case "decade-counter", "binary-counter":
+            return "counter"
+        case "d-flipflop", "jk-flipflop", "t-flipflop":
+            return "flipflop"
+        case "red-led", "green-led", "blue-led", "yellow-led", "white-led":
+            return "led"
+        default:
+            return first
+        }
+    }
+
+    /// Extracts plain text from the first `maxPages` pages of an offline PDF datasheet via macOS `PDFKit`.
+    static func extractTextFromPDF(url: URL, maxPages: Int = 3) -> String? {
+        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { return nil }
+        let limit = min(doc.pageCount, max(1, maxPages))
+        var chunks: [String] = []
+        for idx in 0..<limit {
+            if let pageText = doc.page(at: idx)?.string {
+                let trimmed = pageText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { chunks.append(trimmed) }
+            }
+        }
+        let joined = chunks.joined(separator: "\n")
+        return joined.isEmpty ? nil : joined
+    }
+
     /// Extracts MPN, LCSC code, manufacturer, category, package, nominal value, max V/I/P/RthJA ratings,
-    /// and live ELab solver parameters from pasted DigiKey / LCSC / Mouser / datasheet text.
+    /// and live ELab solver parameters from pasted DigiKey / LCSC / Mouser / PDF datasheet text.
     static func extract(from rawText: String) -> ExtractedPartDraft {
         var draft = ExtractedPartDraft()
         let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,9 +158,9 @@ enum DatasheetSpecExtractor {
             draft.extractedHighlights.append("LCSC: \(draft.lcscCode)")
         }
 
-        // 2. Manufacturer
-        for (needle, canonical) in knownManufacturers {
-            if lower.contains(needle) {
+        // 2. Manufacturer (word-boundary matched)
+        for (pat, canonical) in knownManufacturers {
+            if firstCapture(pat, in: cleaned, caseInsensitive: true) != nil {
                 draft.manufacturer = canonical
                 draft.extractedHighlights.append("Mfg: \(canonical)")
                 break
@@ -122,6 +208,12 @@ enum DatasheetSpecExtractor {
                 draft.fixedValueText = String(format: "%g V", vout)
                 draft.fixedUnit = "V"
                 draft.extractedHighlights.append("Vout: \(draft.fixedValueText)")
+            }
+        case .diode where kind == "zener":
+            if let vz = extractZenerVoltage(in: cleaned) {
+                draft.fixedValueText = String(format: "%g V", vz)
+                draft.fixedUnit = "V"
+                draft.extractedHighlights.append("Vz: \(draft.fixedValueText)")
             }
         default:
             break
@@ -196,6 +288,8 @@ enum DatasheetSpecExtractor {
             ], in: cleaned) {
                 draft.diodeVfV = min(6.0, max(0.15, vf))
                 draft.extractedHighlights.append(String(format: "Vf: %.2f V", draft.diodeVfV!))
+            } else if kind == "schottky" {
+                draft.diodeVfV = 0.42
             }
 
         case .opampAnalog:
@@ -252,7 +346,7 @@ enum DatasheetSpecExtractor {
                 RealPartPinMapping(pinNumber: 1, terminalName: "a", label: "1"),
                 RealPartPinMapping(pinNumber: 2, terminalName: "b", label: "2")
             ]
-        case "diode", "zener", "led":
+        case "diode", "schottky", "zener", "led":
             return [
                 RealPartPinMapping(pinNumber: 1, terminalName: "cathode", label: "K (bar)"),
                 RealPartPinMapping(pinNumber: 2, terminalName: "anode", label: "A (+)")
@@ -290,8 +384,8 @@ enum DatasheetSpecExtractor {
                 RealPartPinMapping(pinNumber: 2, terminalName: "source", label: "S"),
                 RealPartPinMapping(pinNumber: 3, terminalName: "drain", label: "D")
             ]
-        case "regulator":
-            if package == .sot223 || package == .dpak {
+        case "ldo-regulator", "linear-regulator", "regulator":
+            if package == .sot223 || package == .dpak || package == .d2pak {
                 return [
                     RealPartPinMapping(pinNumber: 1, terminalName: "ground", label: "GND/ADJ"),
                     RealPartPinMapping(pinNumber: 2, terminalName: "output", label: "VOUT (Tab)"),
@@ -310,6 +404,17 @@ enum DatasheetSpecExtractor {
                 RealPartPinMapping(pinNumber: 3, terminalName: "noninverting", label: "IN+"),
                 RealPartPinMapping(pinNumber: 4, terminalName: "vss", label: "V−"),
                 RealPartPinMapping(pinNumber: 8, terminalName: "vdd", label: "V+")
+            ]
+        case "timer555", "555-timer":
+            return [
+                RealPartPinMapping(pinNumber: 1, terminalName: "gnd", label: "GND"),
+                RealPartPinMapping(pinNumber: 2, terminalName: "trig", label: "TRIG"),
+                RealPartPinMapping(pinNumber: 3, terminalName: "out", label: "OUT"),
+                RealPartPinMapping(pinNumber: 4, terminalName: "reset", label: "RST"),
+                RealPartPinMapping(pinNumber: 5, terminalName: "ctrl", label: "CTRL"),
+                RealPartPinMapping(pinNumber: 6, terminalName: "thresh", label: "THRS"),
+                RealPartPinMapping(pinNumber: 7, terminalName: "disch", label: "DISC"),
+                RealPartPinMapping(pinNumber: 8, terminalName: "vcc", label: "VCC")
             ]
         default:
             return []
@@ -416,7 +521,7 @@ enum DatasheetSpecExtractor {
             return (.opampAnalog, "comparator", "")
         }
         if lower.contains("ldo") || lower.contains("voltage regulator") || lower.contains("linear regulator") || lower.contains("dropout") {
-            return (.regulator, "regulator", "V")
+            return (.regulator, "ldo-regulator", "V")
         }
         if lower.contains("pnp") {
             return (.bjt, "pnp", "")
@@ -427,10 +532,13 @@ enum DatasheetSpecExtractor {
         if lower.contains("zener") {
             return (.diode, "zener", "V")
         }
+        if lower.contains("schottky") {
+            return (.diode, "schottky", "")
+        }
         if lower.contains("led") || lower.contains("light emitting") {
             return (.led, "led", "")
         }
-        if lower.contains("diode") || lower.contains("schottky") || lower.contains("rectifier") {
+        if lower.contains("diode") || lower.contains("rectifier") {
             return (.diode, "diode", "")
         }
         if lower.contains("inductor") || lower.contains("choke") || firstCapture(#"\d+(?:\.\d+)?\s*(?:µh|uh|mh|nh)\b"#, in: lower) != nil {
@@ -439,26 +547,36 @@ enum DatasheetSpecExtractor {
         if lower.contains("capacitor") || lower.contains("mlcc") || lower.contains("x7r") || lower.contains("x5r") || lower.contains("c0g") || lower.contains("np0") || firstCapture(#"\d+(?:\.\d+)?\s*(?:µf|uf|nf|pf)\b"#, in: lower) != nil {
             return (.capacitor, "capacitor", "F")
         }
-        if lower.contains("555") || lower.contains("timer") || lower.contains("flip-flop") || lower.contains("counter") || lower.contains("logic") {
-            return (.logicTimer, "555-timer", "")
+        if lower.contains("555") || lower.contains("timer") {
+            return (.logicTimer, "timer555", "")
         }
-        if lower.contains("resistor") || lower.contains("ohm") || lower.contains("Ω") || pkg == .r0805 || pkg == .r0603 || pkg == .r1206 || pkg == .r0402 {
+        if lower.contains("shift register") {
+            return (.logicTimer, "shift-register", "")
+        }
+        if lower.contains("counter") {
+            return (.logicTimer, "counter", "")
+        }
+        if lower.contains("flip-flop") || lower.contains("flip flop") {
+            return (.logicTimer, "flipflop", "")
+        }
+        if lower.contains("logic") || lower.contains("nand") || lower.contains("schmitt") {
+            return (.logicTimer, "logic-gate", "")
+        }
+        if lower.contains("resistor") || lower.contains("ohm") || lower.contains("Ω") || pkg == .r0805 || pkg == .r0603 || pkg == .r1206 || pkg == .r0402 || pkg == .r2512 {
             return (.resistor, "resistor", "Ω")
         }
         return (.bjt, "npn", "")
     }
 
     private static func detectMPN(in text: String, lcsc: String) -> String? {
-        // Explicit labeled MPN field (common in DigiKey/LCSC/Mouser copied tables)
         let explicitPatterns = [
-            #"(?:mfr\.?\s*part\s*#?|manufacturer\s*part\s*(?:number|no\.?)|mpn|part\s*number)\s*[:\t ]+([A-Za-z0-9][A-Za-z0-9\-/\._]{2,26})"#,
+            #"(?:mfr\.?\s*part\s*#?|manufacturer\s*part\s*(?:number|no\.?)|mpn|part\s*number)\s*[:\t ]+([A-Za-z0-9][A-Za-z0-9\-/\._]{2,26})"#
         ]
         for pat in explicitPatterns {
             if let hit = firstCapture(pat, in: text, caseInsensitive: true), hit.uppercased() != lcsc.uppercased() {
                 return hit
             }
         }
-        // Fallback: first plausible semiconductor/passive MPN token (mix of letters & digits, >= 4 chars, not a package/unit/LCSC)
         let ignored: Set<String> = [
             "0402", "0603", "0805", "1206", "2512", "SOT23", "SOT-23", "SOT-223", "SOIC-8", "SOIC8",
             "SOD-123", "SOD-323", "TO-92", "TO-220", "TO-252", "DIP-8", "X7R", "X5R", "C0G", "NP0", "ROHS", "SMD", "THT"
@@ -470,7 +588,6 @@ enum DatasheetSpecExtractor {
             let up = trimmed.uppercased()
             if up == lcsc.uppercased() || ignored.contains(up) { continue }
             if up.hasPrefix("C") && up.dropFirst().allSatisfy(\.isNumber) { continue }
-            // Skip plain engineering values like 100nF, 4.7k, 50V, 200mA, 10kOhm, 0.125W
             if firstCapture(#"^\d+(?:\.\d+)?(?:[kKmMuUµnNpP]?[vVaAwWhHfFΩ]|[kKmM]?[oO][hH][mM]s?|[kKmM][hH][zZ]|%)$"#, in: trimmed) != nil {
                 continue
             }
@@ -483,15 +600,24 @@ enum DatasheetSpecExtractor {
         return nil
     }
 
+    /// Case-aware resistance parser: `MΩ`/`Mohm` = 1e6, `mΩ`/`mohm` = 1e-3 (milliohm current-sense resistors!), `kΩ`/`kohm` = 1e3.
     private static func extractResistanceOhms(in text: String) -> Double? {
-        if let m = regexMatches(#"(\d+(?:\.\d+)?)\s*(m|k|r)?\s*(?:ohm|ohms|Ω)"#, in: text, caseInsensitive: true).first, m.count >= 3 {
-            if let v = Double(m[1]) {
-                let p = m[2].lowercased()
-                let mult = p == "m" ? 1e6 : (p == "k" ? 1e3 : 1.0)
-                return v * mult
+        // Explicit "megohm" first
+        if let m = regexMatches(#"(\d+(?:\.\d+)?)\s*meg\s*(?:ohm|ohms|Ω)"#, in: text, caseInsensitive: true).first, m.count >= 2,
+           let v = Double(m[1]) {
+            return v * 1e6
+        }
+        // Case-sensitive SI prefix before ohm/Ω so "50 mOhm" = 0.05 Ω and "10 MOhm" = 10e6 Ω
+        if let m = regexMatches(#"(\d+(?:\.\d+)?)\s*([mMkKrR])?\s*(?:[oO][hH][mM][sS]?|Ω)"#, in: text, caseInsensitive: false).first, m.count >= 3,
+           let v = Double(m[1]) {
+            switch m[2] {
+            case "M": return v * 1e6
+            case "m": return v * 1e-3
+            case "k", "K": return v * 1e3
+            default: return v
             }
         }
-        // Shorthand like 4.7k, 10k, 4K7, 100R, 4R7
+        // Shorthand like 4K7, 4R7, 100R, 4.7k
         if let m = regexMatches(#"\b(\d+)[kK](\d+)\b"#, in: text).first, m.count >= 3,
            let a = Double(m[1]), let b = Double("0.\(m[2])") {
             return (a + b) * 1e3
@@ -500,7 +626,7 @@ enum DatasheetSpecExtractor {
            let a = Double(m[1]), let b = Double("0.\(m[2])") {
             return a + b
         }
-        if let m = regexMatches(#"\b(\d+(?:\.\d+)?)\s*([kKmM]|R)\b"#, in: text).first, m.count >= 3,
+        if let m = regexMatches(#"\b(\d+(?:\.\d+)?)\s*([kKM]|R)\b"#, in: text).first, m.count >= 3,
            let v = Double(m[1]) {
             let u = m[2]
             if u == "k" || u == "K" { return v * 1e3 }
@@ -540,15 +666,38 @@ enum DatasheetSpecExtractor {
         return extractTaggedNumber(patterns: [#"(?:vout|output\s*voltage)\s*[:=~]?\s*(\d+(?:\.\d+)?)\s*v"#], in: text)
     }
 
-    private static func extractMaxVoltage(in text: String, category: RealPartCategory) -> Double? {
-        let labeled: [String] = [
-            #"(?:vds|vdss|vceo|vcbo|vrrm|vr|vbr|vin\s*max|rated\s*voltage|voltage\s*rating)\s*[:=~]?\s*(\d+(?:\.\d+)?)\s*v"#,
-            #"\b(\d+(?:\.\d+)?)\s*v(?:dc|ds|ceo|rrm)?\b"#
+    private static func extractZenerVoltage(in text: String) -> Double? {
+        let pats = [
+            #"(?:vz|v_z|zener\s*voltage)\s*[:=~]?\s*(\d+(?:\.\d+)?)\s*v"#,
+            #"\b(\d+(?:\.\d+)?)\s*v\s*zener\b"#
         ]
-        for pat in labeled {
-            if let v = extractTaggedNumber(patterns: [pat], in: text), v >= 1.5, v <= 2000 {
+        for pat in pats {
+            if let v = extractTaggedNumber(patterns: [pat], in: text), v >= 1.8 && v <= 200 {
                 return v
             }
+        }
+        return nil
+    }
+
+    private static func extractMaxVoltage(in text: String, category: RealPartCategory) -> Double? {
+        // 1. Explicitly labeled max voltage ratings first
+        let explicit = #"(?:vds|vdss|vceo|vcbo|vrrm|vr|vbr|vin\s*max|rated\s*voltage|voltage\s*rating|supply\s*voltage)\s*[:=~]?\s*(\d+(?:\.\d+)?)\s*v"#
+        if let v = extractTaggedNumber(patterns: [explicit], in: text), v >= 1.5, v <= 2000 {
+            return v
+        }
+        // 2. Strip test-condition voltages ("@ 4.5V", "Vgs(th)=1.05V", "Vf=0.45V") before scanning bare "<num>V" tokens
+        let sanitized = stripRegex(
+            #"@\s*\d+(?:\.\d+)?\s*v|vgs\s*\(\s*th\s*\)\s*[:=~]?\s*\d+(?:\.\d+)?\s*v|vf\s*[:=~]?\s*\d+(?:\.\d+)?\s*v"#,
+            in: text
+        )
+        let matches = regexMatches(#"\b(\d+(?:\.\d+)?)\s*v(?:dc|ds|ceo|rrm)?\b"#, in: sanitized, caseInsensitive: true)
+        // Prefer the largest plausible voltage rating (e.g., for "±18V (36V)" pick 36V over 18V)
+        let candidates = matches.compactMap { m -> Double? in
+            guard m.count >= 2, let v = Double(m[1]), v >= 1.5, v <= 2000 else { return nil }
+            return v
+        }
+        if let best = candidates.max() {
+            return best
         }
         return category == .resistor ? 50.0 : nil
     }
@@ -654,6 +803,12 @@ enum DatasheetSpecExtractor {
         return nil
     }
 
+    private static func stripRegex(_ pattern: String, in text: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return re.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
+    }
+
     private static func firstCapture(_ pattern: String, in text: String, caseInsensitive: Bool = false) -> String? {
         guard let match = regexMatches(pattern, in: text, caseInsensitive: caseInsensitive).first else { return nil }
         return match.count > 1 ? match[1] : match.first
@@ -673,29 +828,257 @@ enum DatasheetSpecExtractor {
     }
 }
 
+// MARK: - Live 2D Physical Footprint & Pinout Visual Preview (SMD & THT)
+
+/// Renders a crisp, top-down physical footprint diagram with gold SMD pads / plated THT holes,
+/// Pin-1 dot or diode cathode bar, body silkscreen, MPN laser mark, and pin labels.
+struct PackagePinoutPreviewView: View {
+    let packageCode: SMDPackageCode
+    let mpn: String
+    let category: RealPartCategory
+    let pinout: [RealPartPinMapping]
+    var height: CGFloat = 128
+
+    private struct PreviewPad {
+        let pinNumber: Int
+        let nx: CGFloat // Normalized -1...1 relative to body
+        let ny: CGFloat
+        let nw: CGFloat
+        let nh: CGFloat
+        let isTHT: Bool
+        let labelOffset: CGPoint
+    }
+
+    private var labelByPin: [Int: String] {
+        var map: [Int: String] = [:]
+        for p in pinout {
+            map[p.pinNumber] = p.label.isEmpty ? p.terminalName : p.label
+        }
+        return map
+    }
+
+    private var isPolarizedTwoPin: Bool {
+        category == .diode || category == .led || packageCode == .smdElec6x5 || packageCode == .smdElec8x10 || packageCode == .radialCap
+    }
+
+    private var previewPads: [PreviewPad] {
+        switch packageCode {
+        case .sot23:
+            return [
+                PreviewPad(pinNumber: 1, nx: -0.34, ny: 0.56, nw: 0.22, nh: 0.26, isTHT: false, labelOffset: CGPoint(x: 0, y: 16)),
+                PreviewPad(pinNumber: 2, nx: 0.34, ny: 0.56, nw: 0.22, nh: 0.26, isTHT: false, labelOffset: CGPoint(x: 0, y: 16)),
+                PreviewPad(pinNumber: 3, nx: 0.0, ny: -0.56, nw: 0.22, nh: 0.26, isTHT: false, labelOffset: CGPoint(x: 0, y: -15))
+            ]
+        case .sot23_5:
+            return [
+                PreviewPad(pinNumber: 1, nx: -0.36, ny: 0.56, nw: 0.17, nh: 0.24, isTHT: false, labelOffset: CGPoint(x: 0, y: 15)),
+                PreviewPad(pinNumber: 2, nx: 0.0, ny: 0.56, nw: 0.17, nh: 0.24, isTHT: false, labelOffset: CGPoint(x: 0, y: 15)),
+                PreviewPad(pinNumber: 3, nx: 0.36, ny: 0.56, nw: 0.17, nh: 0.24, isTHT: false, labelOffset: CGPoint(x: 0, y: 15)),
+                PreviewPad(pinNumber: 4, nx: 0.36, ny: -0.56, nw: 0.17, nh: 0.24, isTHT: false, labelOffset: CGPoint(x: 0, y: -15)),
+                PreviewPad(pinNumber: 5, nx: -0.36, ny: -0.56, nw: 0.17, nh: 0.24, isTHT: false, labelOffset: CGPoint(x: 0, y: -15))
+            ]
+        case .sot223, .dpak, .d2pak:
+            return [
+                PreviewPad(pinNumber: 1, nx: -0.34, ny: 0.56, nw: 0.18, nh: 0.28, isTHT: false, labelOffset: CGPoint(x: 0, y: 16)),
+                PreviewPad(pinNumber: 2, nx: 0.0, ny: -0.54, nw: 0.62, nh: 0.32, isTHT: false, labelOffset: CGPoint(x: 0, y: -16)),
+                PreviewPad(pinNumber: 3, nx: 0.34, ny: 0.56, nw: 0.18, nh: 0.28, isTHT: false, labelOffset: CGPoint(x: 0, y: 16))
+            ]
+        case .to92, .to220:
+            return [
+                PreviewPad(pinNumber: 1, nx: -0.38, ny: 0.0, nw: 0.20, nh: 0.36, isTHT: true, labelOffset: CGPoint(x: 0, y: 20)),
+                PreviewPad(pinNumber: 2, nx: 0.0, ny: 0.0, nw: 0.20, nh: 0.36, isTHT: true, labelOffset: CGPoint(x: 0, y: 20)),
+                PreviewPad(pinNumber: 3, nx: 0.38, ny: 0.0, nw: 0.20, nh: 0.36, isTHT: true, labelOffset: CGPoint(x: 0, y: 20))
+            ]
+        case .soic8, .tssop8, .dip8, .soic14, .dip14, .soic16, .dip16:
+            let totalPins: Int = {
+                switch packageCode {
+                case .soic16, .dip16: return 16
+                case .soic14, .dip14: return 14
+                default: return 8
+                }
+            }()
+            let perSide = totalPins / 2
+            let isTHT = !packageCode.isSMD
+            var pads: [PreviewPad] = []
+            for i in 0..<perSide {
+                let t = perSide > 1 ? CGFloat(i) / CGFloat(perSide - 1) : 0.5
+                let ny = -0.38 + t * 0.76
+                let ph = min(0.14, 0.55 / CGFloat(perSide))
+                // Left column: 1..perSide top-to-bottom
+                pads.append(PreviewPad(pinNumber: i + 1, nx: -0.56, ny: ny, nw: 0.22, nh: ph, isTHT: isTHT, labelOffset: CGPoint(x: -24, y: 0)))
+                // Right column: perSide+1..totalPins bottom-to-top
+                let rightPin = totalPins - i
+                pads.append(PreviewPad(pinNumber: rightPin, nx: 0.56, ny: ny, nw: 0.22, nh: ph, isTHT: isTHT, labelOffset: CGPoint(x: 24, y: 0)))
+            }
+            return pads
+        default:
+            let isTHT = !packageCode.isSMD
+            return [
+                PreviewPad(pinNumber: 1, nx: -0.50, ny: 0.0, nw: 0.26, nh: 0.56, isTHT: isTHT, labelOffset: CGPoint(x: -22, y: 0)),
+                PreviewPad(pinNumber: 2, nx: 0.50, ny: 0.0, nw: 0.26, nh: 0.56, isTHT: isTHT, labelOffset: CGPoint(x: 22, y: 0))
+            ]
+        }
+    }
+
+    var body: some View {
+        let dims = packageCode.bodyDimensionsMM
+        VStack(alignment: .leading, spacing: 4) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color(nsColor: NSColor(calibratedRed: 0.09, green: 0.18, blue: 0.13, alpha: 1.0)))
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.primary.opacity(0.15), lineWidth: 1)
+
+                Canvas { ctx, size in
+                    let cx = size.width * 0.5
+                    let cy = size.height * 0.5
+                    let isIC = [.soic8, .tssop8, .soic14, .soic16, .dip8, .dip14, .dip16].contains(packageCode)
+                    let bodyW: CGFloat = isIC ? min(size.width * 0.34, 86) : min(size.width * 0.42, 108)
+                    let bodyH: CGFloat = isIC ? min(size.height * 0.76, 94) : min(size.height * 0.46, 56)
+
+                    // Subtle PCB courtyard grid
+                    let gridStep: CGFloat = 12
+                    var gridPath = Path()
+                    var gx = gridStep
+                    while gx < size.width {
+                        gridPath.move(to: CGPoint(x: gx, y: 0))
+                        gridPath.addLine(to: CGPoint(x: gx, y: size.height))
+                        gx += gridStep
+                    }
+                    var gy = gridStep
+                    while gy < size.height {
+                        gridPath.move(to: CGPoint(x: 0, y: gy))
+                        gridPath.addLine(to: CGPoint(x: size.width, y: gy))
+                        gy += gridStep
+                    }
+                    ctx.stroke(gridPath, with: .color(.white.opacity(0.05)), lineWidth: 0.5)
+
+                    // Draw pads underneath body
+                    let goldColor = Color(red: 0.88, green: 0.72, blue: 0.36)
+                    let padBorder = Color(red: 0.62, green: 0.48, blue: 0.20)
+                    for pad in previewPads {
+                        let px = cx + pad.nx * bodyW
+                        let py = cy + pad.ny * bodyH
+                        let pw = max(10, pad.nw * bodyW)
+                        let ph = max(8, pad.nh * bodyH)
+                        if pad.isTHT {
+                            let d = min(pw, ph)
+                            let outer = CGRect(x: px - d * 0.5, y: py - d * 0.5, width: d, height: d)
+                            let path = pad.pinNumber == 1
+                                ? Path(roundedRect: outer, cornerRadius: 2)
+                                : Path(ellipseIn: outer)
+                            ctx.fill(path, with: .color(goldColor))
+                            ctx.stroke(path, with: .color(padBorder), lineWidth: 1)
+                            let hole = outer.insetBy(dx: d * 0.27, dy: d * 0.27)
+                            ctx.fill(Path(ellipseIn: hole), with: .color(Color(red: 0.05, green: 0.08, blue: 0.06)))
+                        } else {
+                            let rect = CGRect(x: px - pw * 0.5, y: py - ph * 0.5, width: pw, height: ph)
+                            let path = Path(roundedRect: rect, cornerRadius: 2)
+                            ctx.fill(path, with: .color(goldColor))
+                            ctx.stroke(path, with: .color(padBorder), lineWidth: 0.8)
+                        }
+                    }
+
+                    // Package Body (Dark Molded Epoxy / Ceramic)
+                    let bodyRect = CGRect(x: cx - bodyW * 0.5, y: cy - bodyH * 0.5, width: bodyW, height: bodyH)
+                    let bodyPath = Path(roundedRect: bodyRect, cornerRadius: isIC ? 3 : 4)
+                    let bodyFill: Color = {
+                        switch category {
+                        case .capacitor: return Color(red: 0.52, green: 0.38, blue: 0.24)
+                        case .resistor:  return Color(red: 0.14, green: 0.15, blue: 0.18)
+                        case .led:       return Color(red: 0.88, green: 0.86, blue: 0.78)
+                        default:         return Color(red: 0.16, green: 0.17, blue: 0.20)
+                        }
+                    }()
+                    ctx.fill(bodyPath, with: .color(bodyFill))
+                    ctx.stroke(bodyPath, with: .color(.white.opacity(0.65)), lineWidth: 1.0)
+
+                    // Pin-1 Dot or Cathode Polarity Band
+                    if isPolarizedTwoPin {
+                        let band = CGRect(x: bodyRect.minX + 3, y: bodyRect.minY + 1.5, width: 5, height: bodyRect.height - 3)
+                        ctx.fill(Path(band), with: .color(Color.white.opacity(0.85)))
+                    } else if isIC {
+                        let notch = CGRect(x: cx - 5, y: bodyRect.minY - 4, width: 10, height: 8)
+                        ctx.stroke(Path(ellipseIn: notch), with: .color(.white.opacity(0.7)), lineWidth: 1.0)
+                        let dot = CGRect(x: bodyRect.minX + 5, y: bodyRect.minY + 5, width: 4.5, height: 4.5)
+                        ctx.fill(Path(ellipseIn: dot), with: .color(.white.opacity(0.9)))
+                    } else if previewPads.count >= 3 {
+                        if let p1 = previewPads.first(where: { $0.pinNumber == 1 }) {
+                            let dotX = cx + p1.nx * bodyW * 0.72
+                            let dotY = cy + (p1.ny == 0 ? -bodyH * 0.25 : p1.ny * bodyH * 0.55)
+                            ctx.fill(Path(ellipseIn: CGRect(x: dotX - 2.2, y: dotY - 2.2, width: 4.4, height: 4.4)), with: .color(.white.opacity(0.9)))
+                        }
+                    }
+
+                    // Laser-etched MPN marking on body
+                    let displayMark = mpn.trimmingCharacters(in: .whitespaces).isEmpty ? packageCode.rawValue : String(mpn.prefix(11))
+                    let markText = Text(displayMark)
+                        .font(.system(size: isIC ? 8.5 : 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(category == .led ? .black.opacity(0.75) : .white.opacity(0.88))
+                    ctx.draw(markText, at: CGPoint(x: cx, y: cy))
+
+                    // Pin number & label callouts
+                    for pad in previewPads {
+                        let px = cx + pad.nx * bodyW
+                        let py = cy + pad.ny * bodyH
+                        let shortLbl = labelByPin[pad.pinNumber]
+                        let caption: String = {
+                            if let l = shortLbl, !l.isEmpty {
+                                let clean = l.replacingOccurrences(of: " (Tab)", with: "").replacingOccurrences(of: " (bar)", with: "")
+                                return "\(pad.pinNumber):\(clean)"
+                            }
+                            return "\(pad.pinNumber)"
+                        }()
+                        let tx = min(max(px + pad.labelOffset.x, 22), size.width - 22)
+                        let ty = min(max(py + pad.labelOffset.y, 9), size.height - 9)
+                        let lbl = Text(caption)
+                            .font(.system(size: isIC && previewPads.count > 8 ? 7.5 : 8.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(pad.pinNumber == 1 ? Color(red: 1.0, green: 0.88, blue: 0.45) : .white.opacity(0.92))
+                        ctx.draw(lbl, at: CGPoint(x: tx, y: ty))
+                    }
+                }
+            }
+            .frame(height: height)
+
+            HStack {
+                Text("\(packageCode.rawValue) · \(packageCode.isSMD ? "SMD" : "THT")")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format: "%.1f × %.1f × %.2f mm", dims.w, dims.h, dims.z))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+}
+
 // MARK: - Visual Custom Real Part Creator, Datasheet Extractor & SPICE Importer Sheet
 
 struct CustomPartCreatorSheet: View {
     @ObservedObject var binStore: PartsBinStore = .shared
     var editingPart: RealPartSpec? = nil
     var isDuplicateTemplate: Bool = false
+    var assignTargetLabel: String? = nil
     var onSaved: ((RealPartSpec) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
-    private enum Mode: String, CaseIterable, Identifiable {
-        case extract = "Paste Datasheet / Vendor"
+    enum Mode: String, CaseIterable, Identifiable {
+        case extract = "Paste Datasheet / PDF"
         case editor = "Visual Part Editor"
         case spice = "Import SPICE .model"
         var id: String { rawValue }
     }
 
     @State private var mode: Mode = .extract
+    @State private var isHydrating = false
 
-    // Datasheet Extractor State
+    // Tab 1: Datasheet / Vendor Paste
     @State private var pasteText: String = ""
     @State private var lastDraft: ExtractedPartDraft? = nil
+    @State private var pdfImportStatus: String? = nil
 
-    // Visual Part Editor State
+    // Tab 2: Visual Part Editor Fields
     @State private var partID: String = ""
     @State private var mpn: String = ""
     @State private var manufacturer: String = "Custom"
@@ -706,15 +1089,14 @@ struct CustomPartCreatorSheet: View {
     @State private var fixedValueText: String = ""
     @State private var summary: String = ""
 
-    // Ratings
     @State private var maxVText: String = "30"
-    @State private var maxIText: String = "5.8"
+    @State private var maxIText: String = "4.0"
     @State private var maxPText: String = "1.4"
     @State private var rthJAText: String = "90"
     @State private var maxTjText: String = "150"
     @State private var tolText: String = ""
 
-    // Live Solver Physics
+    // Solver physics
     @State private var enableSolverSync: Bool = true
     @State private var bjtBetaText: String = "200"
     @State private var bjtEarlyVText: String = "80"
@@ -728,24 +1110,27 @@ struct CustomPartCreatorSheet: View {
     @State private var regIlimText: String = "1.0"
     @State private var passiveESRText: String = "0.05"
 
-    // Pinout
     @State private var pinout: [RealPartPinMapping] = DatasheetSpecExtractor.defaultPinout(for: "nmos", package: .sot23)
-
-    // Bin Stocking
     @State private var binQty: Int = 20
     @State private var binLocation: String = "Custom SMD Drawer"
 
-    // SPICE .model State
+    // Tab 3: SPICE .model
     @State private var spiceText: String = """
     .model BC847C NPN(IS=1.822E-14 BF=480 VAF=80 IKF=0.15
     + BR=4.2 CJE=11.5p CJC=3.8p TF=0.4n)
     """
+    @State private var selectedSpiceIndex: Int = 0
     @State private var spicePackage: SMDPackageCode = .sot23
     @State private var spiceMfg: String = "Nexperia"
     @State private var spiceLCSC: String = ""
 
+    private var parsedSpiceModels: [ParsedSpiceModel] {
+        SpiceModelParser.parseAll(spiceText)
+    }
+
     private var parsedSpice: ParsedSpiceModel? {
-        SpiceModelParser.parse(spiceText)
+        guard !parsedSpiceModels.isEmpty else { return nil }
+        return parsedSpiceModels[min(selectedSpiceIndex, parsedSpiceModels.count - 1)]
     }
 
     private var compatibleKindsForCategory: [(id: String, label: String)] {
@@ -753,14 +1138,43 @@ struct CustomPartCreatorSheet: View {
         case .resistor:    return [("resistor", "Resistor"), ("potentiometer", "Potentiometer")]
         case .capacitor:   return [("capacitor", "Capacitor")]
         case .inductor:    return [("inductor", "Inductor")]
-        case .diode:       return [("diode", "Silicon / Schottky Diode"), ("zener", "Zener Diode")]
+        case .diode:       return [("diode", "Silicon Rectifier / Signal Diode"), ("schottky", "Schottky Barrier Diode"), ("zener", "Zener Diode")]
         case .led:         return [("led", "LED")]
         case .bjt:         return [("npn", "NPN Transistor"), ("pnp", "PNP Transistor")]
         case .mosfetJfet:  return [("nmos", "N-Channel MOSFET"), ("pmos", "P-Channel MOSFET"), ("njfet", "N-Channel JFET"), ("pjfet", "P-Channel JFET")]
         case .opampAnalog: return [("opamp", "Op-Amp"), ("comparator", "Comparator")]
-        case .regulator:   return [("regulator", "Linear LDO Regulator")]
-        case .logicTimer:  return [("555-timer", "555 Timer"), ("and-gate", "Logic Gate"), ("counter", "Counter")]
+        case .regulator:   return [("ldo-regulator", "LDO Linear Regulator"), ("linear-regulator", "Standard Linear Regulator")]
+        case .logicTimer:  return [("timer555", "555 Timer"), ("logic-gate", "Logic Gate"), ("counter", "Counter"), ("flipflop", "Flip-Flop"), ("shift-register", "Shift Register")]
         }
+    }
+
+    private var validationWarnings: [String] {
+        var warnings: [String] = []
+        let cleanMPN = mpn.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanMPN.isEmpty {
+            warnings.append("Enter a Manufacturer Part Number (MPN) to save.")
+        } else if partID.isEmpty, binStore.customParts.contains(where: { $0.mpn.caseInsensitiveCompare(cleanMPN) == .orderedSame }) {
+            warnings.append("A custom part named \(cleanMPN) already exists — saving will add a separate entry.")
+        }
+        if (category == .resistor || category == .capacitor || category == .inductor) && !fixedValueText.trimmingCharacters(in: .whitespaces).isEmpty {
+            if Self.parseEngineeringValueWithUnits(fixedValueText) == nil {
+                warnings.append("Could not parse nominal value \"\(fixedValueText)\" (try e.g. 4.7 kΩ, 100 nF, 10 µH).")
+            }
+        }
+        if !maxVText.isEmpty && Double(maxVText) == nil { warnings.append("Max Voltage must be a valid number.") }
+        if !maxIText.isEmpty && Double(maxIText) == nil { warnings.append("Max Current must be a valid number.") }
+        if !maxPText.isEmpty && Double(maxPText) == nil { warnings.append("Max Power must be a valid number.") }
+        return warnings
+    }
+
+    private var saveButtonTitle: String {
+        if let target = assignTargetLabel, editingPart == nil || isDuplicateTemplate {
+            return "Save & Assign to \(target)"
+        }
+        if editingPart != nil && !isDuplicateTemplate {
+            return "Save Changes"
+        }
+        return "Save Part & Add to Bin"
     }
 
     var body: some View {
@@ -807,7 +1221,7 @@ struct CustomPartCreatorSheet: View {
             // Footer CTA
             HStack {
                 if mode == .extract {
-                    Text("Paste any LCSC, DigiKey, Mouser or datasheet snippet to pre-fill all specs.")
+                    Text("Paste text or load a PDF datasheet to auto-fill ratings, pinout & solver physics.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -823,17 +1237,26 @@ struct CustomPartCreatorSheet: View {
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button(editingPart != nil && !isDuplicateTemplate ? "Save Changes" : "Save Part & Add to Bin") {
+                    Button(saveButtonTitle) {
                         saveVisualPart()
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(mpn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } else {
-                    Text(parsedSpice != nil ? "Ready to import \(parsedSpice!.modelName) (\(parsedSpice!.spiceType))" : "Paste a valid .model card")
+                    Text(parsedSpice != nil ? "Ready: \(parsedSpice!.modelName) (\(parsedSpice!.spiceType))" : "Paste or load a valid .model card")
                         .font(.system(size: 11))
                         .foregroundStyle(parsedSpice != nil ? .green : .secondary)
                     Spacer()
-                    Button("Import SPICE Part & Add to Bin") {
+                    Button("Review in Visual Editor →") {
+                        if let parsed = parsedSpice {
+                            loadSpiceIntoVisualEditor(parsed)
+                            mode = .editor
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(parsedSpice == nil)
+
+                    Button(assignTargetLabel != nil ? "Import & Assign to \(assignTargetLabel!)" : "Import SPICE Part") {
                         saveSpicePart()
                     }
                     .buttonStyle(.borderedProminent)
@@ -842,7 +1265,7 @@ struct CustomPartCreatorSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 680, height: 620)
+        .frame(width: 720, height: 650)
         .onAppear {
             if let existing = editingPart {
                 loadExistingPart(existing, asDuplicate: isDuplicateTemplate)
@@ -851,15 +1274,26 @@ struct CustomPartCreatorSheet: View {
         }
     }
 
-    // MARK: - Tab 1: Smart Datasheet / Vendor Text Extractor
+    // MARK: - Tab 1: Smart Datasheet / PDF / Vendor Text Extractor
 
     private var datasheetExtractorTab: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
-                Text("Quick Samples:")
+                Button {
+                    importDatasheetFilePanel()
+                } label: {
+                    Label("Extract from PDF / Text…", systemImage: "doc.text.magnifyingglass")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Divider().frame(height: 16)
+
+                Text("Samples:")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
-                Button("LCSC MOSFET (AO3400A)") {
+                Button("AO3400A MOSFET") {
                     pasteText = """
                     Mfr. Part #: AO3400A
                     Manufacturer: Alpha & Omega
@@ -867,36 +1301,57 @@ struct CustomPartCreatorSheet: View {
                     Package: SOT-23
                     Description: 30V 5.8A N-Channel MOSFET, Vgs(th)=1.05V, Rds(on)=28mOhm @ 4.5V, Pd=1.4W, RthJA=90°C/W
                     """
+                    pdfImportStatus = nil
                     lastDraft = DatasheetSpecExtractor.extract(from: pasteText)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
 
-                Button("DigiKey Op-Amp (OPA2134)") {
+                Button("OPA2134 Op-Amp") {
                     pasteText = """
                     Manufacturer Part Number: OPA2134UA
                     Manufacturer: Texas Instruments
                     Package: SOIC-8
                     Description: Dual Audio Operational Amplifier, GBW 8 MHz, Slew Rate 20 V/us, ±18V (36V), RthJA 125 C/W
                     """
+                    pdfImportStatus = nil
                     lastDraft = DatasheetSpecExtractor.extract(from: pasteText)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
 
-                Button("Yageo 0805 Resistor") {
+                Button("0805 Resistor") {
+                    pasteText = "RC0805FR-074K7L Yageo C17673 0805 4.7kOhm ±1% 1/8W 150V Thick Film Chip Resistor"
+                    pdfImportStatus = nil
+                    lastDraft = DatasheetSpecExtractor.extract(from: pasteText)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button("AMS1117-3.3 LDO") {
                     pasteText = """
-                    RC0805FR-074K7L Yageo C17673 0805 4.7kOhm ±1% 1/8W 150V Thick Film Chip Resistor
+                    Mfr. Part #: AMS1117-3.3
+                    Manufacturer: AMS
+                    LCSC Part: C6186
+                    Package: SOT-223
+                    Description: 3.3V 1A LDO Voltage Regulator, Vin Max 15V, Dropout 1.1V, RthJA 90°C/W
                     """
+                    pdfImportStatus = nil
                     lastDraft = DatasheetSpecExtractor.extract(from: pasteText)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
             }
 
+            if let status = pdfImportStatus {
+                Text(status)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
             TextEditor(text: $pasteText)
                 .font(.system(size: 12, design: .monospaced))
-                .frame(height: 170)
+                .frame(height: 155)
                 .padding(6)
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
@@ -906,58 +1361,55 @@ struct CustomPartCreatorSheet: View {
                 }
 
             if let draft = lastDraft {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(Color.accentColor)
-                        Text("Auto-Extracted Specs (\(draft.extractedHighlights.count) detected)")
-                            .font(.system(size: 12, weight: .bold))
-                        Spacer()
-                        Button("Apply & Review in Editor →") {
-                            applyDraftToEditor(draft)
-                            mode = .editor
-                        }
-                        .buttonStyle(.link)
-                        .font(.system(size: 11.5, weight: .semibold))
-                    }
-
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 6)], alignment: .leading, spacing: 6) {
-                        ForEach(draft.extractedHighlights, id: \.self) { badge in
-                            Text(badge)
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Image(systemName: "sparkles")
                                 .foregroundStyle(Color.accentColor)
-                                .lineLimit(1)
+                            Text("Auto-Extracted Specs (\(draft.extractedHighlights.count) detected)")
+                                .font(.system(size: 12, weight: .bold))
+                            Spacer()
+                            Button("Apply & Review in Editor →") {
+                                applyDraftToEditor(draft)
+                                mode = .editor
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11.5, weight: .semibold))
                         }
-                    }
 
-                    if !draft.pinout.isEmpty {
-                        HStack(spacing: 6) {
-                            Text("Default Pinout:")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                            ForEach(draft.pinout) { pin in
-                                Text("P\(pin.pinNumber): \(pin.label)")
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 6)], alignment: .leading, spacing: 6) {
+                            ForEach(draft.extractedHighlights, id: \.self) { badge in
+                                Text(badge)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                                    .foregroundStyle(Color.accentColor)
+                                    .lineLimit(1)
                             }
                         }
                     }
+                    .frame(maxWidth: .infinity)
+
+                    PackagePinoutPreviewView(
+                        packageCode: draft.packageCode,
+                        mpn: draft.mpn,
+                        category: draft.category,
+                        pinout: draft.pinout,
+                        height: 116
+                    )
+                    .frame(width: 195)
                 }
                 .padding(12)
                 .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.accentColor.opacity(0.3), lineWidth: 1))
             } else {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Tip: Copy any product title, specification table, or datasheet summary from LCSC, DigiKey, or Mouser and paste it above.")
+                    Text("Tip: Load any downloaded manufacturer PDF datasheet, or copy a product summary/spec table from LCSC, DigiKey, or Mouser and paste it above.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                    Text("Extracts MPN, LCSC C#, Manufacturer, Package (0402–DIP-16), Value, V/I/P/RθJA ratings, and live solver parameters (hFE, Vgs(th), Rds(on), Vf, GBW, Slew Rate, Dropout) completely offline.")
+                    Text("Extracts MPN, LCSC C#, Manufacturer, Package (0402–DIP-16), Value, V/I/P/RθJA ratings, JEDEC pinout, and live solver physics completely offline.")
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                 }
@@ -970,70 +1422,112 @@ struct CustomPartCreatorSheet: View {
     // MARK: - Tab 2: Visual Part Editor
 
     private var visualEditorTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Section 1: Identity & Package
-            VStack(alignment: .leading, spacing: 8) {
-                sectionLabel("IDENTITY & PHYSICAL PACKAGE")
-                HStack(spacing: 10) {
-                    labeledField("MPN (Part Number)", placeholder: "e.g. SI2302DS", text: $mpn)
-                    labeledField("Manufacturer", placeholder: "e.g. Vishay", text: $manufacturer)
-                    labeledField("LCSC Code (Optional)", placeholder: "e.g. C10487", text: $lcscCode)
-                        .frame(width: 145)
-                }
-
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Category").font(.system(size: 10.5)).foregroundStyle(.secondary)
-                        Picker("Category", selection: $category) {
-                            ForEach(RealPartCategory.allCases) { cat in
-                                Text(cat.rawValue).tag(cat)
-                            }
-                        }
-                        .labelsHidden()
-                        .onChange(of: category) { _, _ in
-                            if let first = compatibleKindsForCategory.first?.id {
-                                elabKind = first
-                                pinout = DatasheetSpecExtractor.defaultPinout(for: first, package: packageCode)
-                            }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Circuit Function").font(.system(size: 10.5)).foregroundStyle(.secondary)
-                        Picker("Function", selection: $elabKind) {
-                            ForEach(compatibleKindsForCategory, id: \.id) { item in
-                                Text(item.label).tag(item.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .onChange(of: elabKind) { _, next in
-                            pinout = DatasheetSpecExtractor.defaultPinout(for: next, package: packageCode)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Package Footprint").font(.system(size: 10.5)).foregroundStyle(.secondary)
-                        Picker("Package", selection: $packageCode) {
-                            ForEach(SMDPackageCode.allCases) { pkg in
-                                Text("\(pkg.rawValue) (\(pkg.isSMD ? "SMD" : "THT"))").tag(pkg)
-                            }
-                        }
-                        .labelsHidden()
-                        .onChange(of: packageCode) { _, next in
-                            pinout = DatasheetSpecExtractor.defaultPinout(for: elabKind, package: next)
-                            if maxPText.isEmpty { maxPText = String(format: "%g", DatasheetSpecExtractor.defaultPowerForPackage(next)) }
-                            if rthJAText.isEmpty { rthJAText = String(format: "%.0f", DatasheetSpecExtractor.defaultRthJAForPackage(next)) }
+        VStack(alignment: .leading, spacing: 13) {
+            // Live inline validation banner (when relevant)
+            if !validationWarnings.isEmpty && (!mpn.isEmpty || !fixedValueText.isEmpty) {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(validationWarnings, id: \.self) { msg in
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.orange)
+                            Text(msg)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.primary)
                         }
                     }
                 }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+            }
 
-                HStack(spacing: 10) {
-                    if category == .resistor || category == .capacitor || category == .inductor || category == .regulator {
-                        labeledField("Nominal Value", placeholder: category == .resistor ? "4.7 kΩ" : (category == .capacitor ? "100 nF" : "3.3 V"), text: $fixedValueText)
-                            .frame(width: 170)
+            // Section 1: Identity, Package & Live 2D Footprint Preview
+            HStack(alignment: .top, spacing: 14) {
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionLabel("IDENTITY & PHYSICAL PACKAGE")
+                    HStack(spacing: 8) {
+                        labeledField("MPN (Part Number)", placeholder: "e.g. SI2302DS", text: $mpn)
+                        labeledField("Manufacturer", placeholder: "e.g. Vishay", text: $manufacturer)
+                        labeledField("LCSC Code", placeholder: "C10487", text: $lcscCode)
+                            .frame(width: 96)
                     }
-                    labeledField("Summary / Notes", placeholder: "Short datasheet description…", text: $summary)
+
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Category").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            Picker("Category", selection: $category) {
+                                ForEach(RealPartCategory.allCases) { cat in
+                                    Text(cat.rawValue).tag(cat)
+                                }
+                            }
+                            .labelsHidden()
+                            .onChange(of: category) { _, _ in
+                                guard !isHydrating else { return }
+                                if !compatibleKindsForCategory.contains(where: { $0.id == elabKind }),
+                                   let first = compatibleKindsForCategory.first?.id {
+                                    elabKind = first
+                                    pinout = DatasheetSpecExtractor.defaultPinout(for: first, package: packageCode)
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Circuit Function").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            Picker("Function", selection: $elabKind) {
+                                ForEach(compatibleKindsForCategory, id: \.id) { item in
+                                    Text(item.label).tag(item.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .onChange(of: elabKind) { _, next in
+                                guard !isHydrating else { return }
+                                pinout = DatasheetSpecExtractor.defaultPinout(for: next, package: packageCode)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Package").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            Picker("Package", selection: $packageCode) {
+                                ForEach(SMDPackageCode.allCases) { pkg in
+                                    Text("\(pkg.rawValue) (\(pkg.isSMD ? "SMD" : "THT"))").tag(pkg)
+                                }
+                            }
+                            .labelsHidden()
+                            .onChange(of: packageCode) { _, next in
+                                guard !isHydrating else { return }
+                                pinout = DatasheetSpecExtractor.defaultPinout(for: elabKind, package: next)
+                                maxPText = String(format: "%g", DatasheetSpecExtractor.defaultPowerForPackage(next))
+                                rthJAText = String(format: "%.0f", DatasheetSpecExtractor.defaultRthJAForPackage(next))
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        if category == .resistor || category == .capacitor || category == .inductor || category == .regulator || elabKind == "zener" {
+                            labeledField(
+                                elabKind == "zener" ? "Zener Vz" : "Nominal Value",
+                                placeholder: category == .resistor ? "4.7 kΩ" : (category == .capacitor ? "100 nF" : "3.3 V"),
+                                text: $fixedValueText
+                            )
+                            .frame(width: 125)
+                        }
+                        labeledField("Summary / Notes", placeholder: "Short datasheet description…", text: $summary)
+                    }
                 }
+                .frame(maxWidth: .infinity)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    sectionLabel("FOOTPRINT PREVIEW")
+                    PackagePinoutPreviewView(
+                        packageCode: packageCode,
+                        mpn: mpn,
+                        category: category,
+                        pinout: pinout,
+                        height: 118
+                    )
+                }
+                .frame(width: 205)
             }
 
             Divider().opacity(0.6)
@@ -1104,7 +1598,7 @@ struct CustomPartCreatorSheet: View {
                                 ))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11, design: .monospaced))
-                                .frame(width: 72)
+                                .frame(width: 78)
                             }
                         }
                     }
@@ -1117,7 +1611,7 @@ struct CustomPartCreatorSheet: View {
                         .font(.system(size: 11.5))
                     labeledField("Bin / Drawer Label", placeholder: "e.g. SMD Book #2", text: $binLocation)
                 }
-                .frame(width: 220)
+                .frame(width: 225)
             }
         }
         .padding(.vertical, 4)
@@ -1167,14 +1661,71 @@ struct CustomPartCreatorSheet: View {
 
     private var spiceImporterTab: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Paste any vendor SPICE `.model` card (BJT, MOSFET, Diode, JFET):")
-                .font(.system(size: 11.5, weight: .medium))
+            HStack(spacing: 6) {
+                Button {
+                    importSpiceFilePanel()
+                } label: {
+                    Label("Load .lib / .mod File…", systemImage: "folder.badge.plus")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Divider().frame(height: 16)
+
+                Text("Samples:")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Button("BC847C NPN") {
+                    spiceText = """
+                    .model BC847C NPN(IS=1.822E-14 BF=480 VAF=80 IKF=0.15
+                    + BR=4.2 CJE=11.5p CJC=3.8p TF=0.4n)
+                    """
+                    spicePackage = .sot23
+                    spiceMfg = "Nexperia"
+                    selectedSpiceIndex = 0
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button("IRLZ44N NMOS") {
+                    spiceText = ".model IRLZ44N NMOS(VTO=1.6 KP=18.5 LAMBDA=0.015)"
+                    spicePackage = .to220
+                    spiceMfg = "Infineon"
+                    selectedSpiceIndex = 0
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button("SS14 Schottky") {
+                    spiceText = ".model SS14 D(IS=2.5u N=1.08 RS=0.14 BV=40)"
+                    spicePackage = .sma
+                    spiceMfg = "Vishay"
+                    selectedSpiceIndex = 0
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
             TextEditor(text: $spiceText)
                 .font(.system(size: 11.5, design: .monospaced))
-                .frame(height: 150)
+                .frame(height: 130)
                 .padding(6)
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+
+            if parsedSpiceModels.count > 1 {
+                HStack(spacing: 8) {
+                    Text("Model Card (\(parsedSpiceModels.count) found):")
+                        .font(.system(size: 11, weight: .semibold))
+                    Picker("Model", selection: $selectedSpiceIndex) {
+                        ForEach(Array(parsedSpiceModels.enumerated()), id: \.offset) { idx, m in
+                            Text("\(m.modelName) (\(m.spiceType))").tag(idx)
+                        }
+                    }
+                    .labelsHidden()
+                }
+            }
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -1188,6 +1739,7 @@ struct CustomPartCreatorSheet: View {
                 }
                 labeledField("Manufacturer", placeholder: "Nexperia", text: $spiceMfg)
                 labeledField("LCSC Code", placeholder: "Optional", text: $spiceLCSC)
+                    .frame(width: 120)
             }
 
             HStack(spacing: 10) {
@@ -1197,20 +1749,68 @@ struct CustomPartCreatorSheet: View {
             }
 
             if let parsed = parsedSpice {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
-                    Text("Parsed \(parsed.modelName) (\(parsed.spiceType)) · \(parsed.params.count) SPICE parameters ready for ELab solver.")
-                        .font(.system(size: 11.5, weight: .medium))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                        Text("Parsed \(parsed.modelName) (\(parsed.spiceType) → \(parsed.elabKind)) · \(parsed.params.count) SPICE parameters ready for ELab solver")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    if !parsed.highlightBadges.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 5)], alignment: .leading, spacing: 5) {
+                            ForEach(parsed.highlightBadges, id: \.self) { badge in
+                                Text(badge)
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                    }
                 }
-                .padding(9)
+                .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
         }
         .padding(.vertical, 4)
     }
 
-    // MARK: - Helpers & Persistence
+    // MARK: - Helpers & File Importers
+
+    private func importDatasheetFilePanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pdf, .plainText, .commaSeparatedText]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if url.pathExtension.lowercased() == "pdf" {
+            if let extracted = DatasheetSpecExtractor.extractTextFromPDF(url: url, maxPages: 3) {
+                pasteText = extracted
+                pdfImportStatus = "Extracted text from \(url.lastPathComponent) (first 3 pages) offline via PDFKit."
+                lastDraft = DatasheetSpecExtractor.extract(from: extracted)
+            } else {
+                pdfImportStatus = "Could not read text from \(url.lastPathComponent) (it may be a scanned image PDF)."
+            }
+        } else if let text = try? String(contentsOf: url, encoding: .utf8) {
+            pasteText = text
+            pdfImportStatus = "Loaded \(url.lastPathComponent)."
+            lastDraft = DatasheetSpecExtractor.extract(from: text)
+        }
+    }
+
+    private func importSpiceFilePanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.plainText, .data]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if let text = try? String(contentsOf: url, encoding: .utf8) {
+            spiceText = text
+            selectedSpiceIndex = 0
+        }
+    }
 
     private func sectionLabel(_ title: String) -> some View {
         Text(title)
@@ -1233,6 +1833,7 @@ struct CustomPartCreatorSheet: View {
     }
 
     private func applyDraftToEditor(_ draft: ExtractedPartDraft) {
+        isHydrating = true
         if !draft.mpn.isEmpty { mpn = draft.mpn }
         manufacturer = draft.manufacturer
         lcscCode = draft.lcscCode
@@ -1258,15 +1859,27 @@ struct CustomPartCreatorSheet: View {
         if let v = draft.regCurrentLimitA { regIlimText = String(format: "%g", v) }
         if let v = draft.passiveESROhm { passiveESRText = String(format: "%g", v) }
         pinout = draft.pinout
+        DispatchQueue.main.async { isHydrating = false }
+    }
+
+    private func loadSpiceIntoVisualEditor(_ parsed: ParsedSpiceModel) {
+        let spec = parsed.toRealPartSpec(
+            manufacturer: spiceMfg.isEmpty ? "Custom / SPICE" : spiceMfg,
+            packageCode: spicePackage,
+            lcscCode: spiceLCSC.isEmpty ? nil : spiceLCSC.uppercased()
+        )
+        loadExistingPart(spec, asDuplicate: false)
+        partID = "" // Treat as a brand-new part until saved
     }
 
     private func loadExistingPart(_ part: RealPartSpec, asDuplicate: Bool) {
+        isHydrating = true
         partID = asDuplicate ? "" : part.id
         mpn = asDuplicate ? "\(part.mpn)-CUSTOM" : part.mpn
         manufacturer = part.manufacturer
         lcscCode = part.lcscCode ?? ""
         category = part.category
-        elabKind = part.compatibleKinds.first ?? "resistor"
+        elabKind = DatasheetSpecExtractor.primaryKindKey(from: part.compatibleKinds, category: part.category)
         packageCode = part.packageCode
         fixedValueText = part.valueDisplay ?? ""
         summary = part.summary
@@ -1287,6 +1900,9 @@ struct CustomPartCreatorSheet: View {
             mosBetaText = String(format: "%.2f", m.betaAPerV2)
         }
         if let d = part.simulation.diode {
+            // Back-calculate Vf at 10 mA from Shockley equation: Vf = n * Vt * ln(0.01 / Is)
+            let vfEst = min(6.0, max(0.15, d.emissionCoeff * 0.02585 * log(max(1.0, 0.01 / max(1e-18, d.saturationCurrentA)))))
+            diodeVfText = String(format: "%.2f", vfEst)
             diodeRsText = String(format: "%g", d.seriesResistanceOhm)
         }
         if let oa = part.simulation.opamp {
@@ -1304,6 +1920,7 @@ struct CustomPartCreatorSheet: View {
             binQty = entry.quantityOnHand
             binLocation = entry.locationLabel.isEmpty ? "Custom SMD Drawer" : entry.locationLabel
         }
+        DispatchQueue.main.async { isHydrating = false }
     }
 
     private func saveVisualPart() {
@@ -1326,12 +1943,11 @@ struct CustomPartCreatorSheet: View {
                 let beta = min(100, max(0.01, Double(mosBetaText) ?? 8.0))
                 sim.mosfet = RealMOSFETPreset(thresholdV: vth, betaAPerV2: beta, lambdaPerV: 0.02)
             case .diode, .led:
-                let vf = Double(diodeVfText) ?? (category == .led ? 2.0 : 0.7)
+                let vf = Double(diodeVfText) ?? (category == .led ? 2.0 : (elabKind == "schottky" ? 0.42 : 0.7))
                 let rs = max(0.01, Double(diodeRsText) ?? 0.2)
-                // Derive realistic Shockley saturation current Is for target forward voltage Vf at 10 mA
-                let n = category == .led ? 2.0 : (vf < 0.45 ? 1.05 : 1.7)
+                let n = category == .led ? 2.0 : (vf < 0.48 || elabKind == "schottky" ? 1.08 : 1.7)
                 let vt = 0.02585
-                let isA = min(1e-5, max(1e-18, 0.01 * exp(-vf / (n * vt))))
+                let isA = min(1e-4, max(1e-18, 0.01 * exp(-vf / (n * vt))))
                 sim.diode = RealDiodePreset(saturationCurrentA: isA, emissionCoeff: n, seriesResistanceOhm: rs)
             case .opampAnalog:
                 let gbw = max(100, Double(opampGBWText) ?? 1_000_000)
@@ -1349,13 +1965,14 @@ struct CustomPartCreatorSheet: View {
             }
         }
 
-        let (parsedVal, parsedUnit) = parseNominalValue(fixedValueText, category: category)
+        let (parsedVal, parsedUnit) = parseNominalValue(fixedValueText, category: category, elabKind: elabKind)
+        let compatKinds = DatasheetSpecExtractor.compatibleKinds(forElabKind: elabKind, category: category)
         let spec = RealPartSpec(
             id: resolvedID,
             mpn: cleanMPN,
             manufacturer: manufacturer.trimmingCharacters(in: .whitespaces).isEmpty ? "Custom" : manufacturer.trimmingCharacters(in: .whitespaces),
             category: category,
-            compatibleKinds: [elabKind],
+            compatibleKinds: compatKinds,
             summary: summary.trimmingCharacters(in: .whitespaces).isEmpty ? "\(cleanMPN) (\(packageCode.rawValue)) custom component." : summary.trimmingCharacters(in: .whitespaces),
             packageCode: packageCode,
             fixedValue: parsedVal,
@@ -1395,18 +2012,19 @@ struct CustomPartCreatorSheet: View {
         dismiss()
     }
 
-    private func parseNominalValue(_ text: String, category: RealPartCategory) -> (Double?, String?) {
+    private func parseNominalValue(_ text: String, category: RealPartCategory, elabKind: String) -> (Double?, String?) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return (nil, nil) }
         switch category {
         case .resistor:
-            if let num = Self.parseEngineeringValueWithUnits(trimmed) { return (num, "Ω") }
-            return (nil, nil)
+            return (Self.parseEngineeringValueWithUnits(trimmed), "Ω")
         case .capacitor:
             return (Self.parseEngineeringValueWithUnits(trimmed), "F")
         case .inductor:
             return (Self.parseEngineeringValueWithUnits(trimmed), "H")
         case .regulator:
+            return (Self.parseEngineeringValueWithUnits(trimmed), "V")
+        case .diode where elabKind == "zener":
             return (Self.parseEngineeringValueWithUnits(trimmed), "V")
         default:
             return (nil, nil)
@@ -1425,7 +2043,6 @@ struct CustomPartCreatorSheet: View {
 
         // Strip trailing base unit letter F, H, V if preceded by a number or SI prefix
         if let last = s.last, ["F", "f", "H", "h", "V", "v"].contains(last), s.count >= 2 {
-            // Don't strip 'f' when it is the femto prefix on a bare number like "10f" vs "10pF"
             let prev = s[s.index(before: s.index(before: s.endIndex))]
             if last == "F" || last == "H" || last == "h" || last == "V" || last == "v" || prev.isLetter {
                 s.removeLast()
@@ -1433,19 +2050,19 @@ struct CustomPartCreatorSheet: View {
             }
         }
 
-        // Check RKM notation like "4K7", "4R7", "2M2", "100R"
-        if let rkm = try? NSRegularExpression(pattern: #"^(\d+)\s*([RrKkMm])\s*(\d*)$"#),
+        // Check RKM notation like "4K7", "4R7", "2M2", "100R" (uppercase M = Mega, lowercase m = milli!)
+        if let rkm = try? NSRegularExpression(pattern: #"^(\d+)\s*([RrKkM])\s*(\d*)$"#),
            let match = rkm.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
            let r1 = Range(match.range(at: 1), in: s),
            let r2 = Range(match.range(at: 2), in: s),
            let r3 = Range(match.range(at: 3), in: s) {
             let whole = String(s[r1])
-            let sym = String(s[r2]).uppercased()
+            let sym = String(s[r2])
             let frac = String(s[r3])
             let numStr = frac.isEmpty ? whole : "\(whole).\(frac)"
             if let base = Double(numStr) {
                 switch sym {
-                case "K": return base * 1e3
+                case "k", "K": return base * 1e3
                 case "M": return base * 1e6
                 default: return base
                 }
@@ -1454,7 +2071,6 @@ struct CustomPartCreatorSheet: View {
 
         if let direct = Double(s) { return direct }
 
-        // Handle "meg" before single-char prefixes
         let lower = s.lowercased()
         if lower.hasSuffix("meg") {
             let numPart = s.dropLast(3).trimmingCharacters(in: .whitespaces)

@@ -3417,7 +3417,43 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(dPreset.emissionCoeff, 1.08, accuracy: 0.01)
         XCTAssertEqual(dPreset.seriesResistanceOhm, 0.14, accuracy: 0.01)
 
-        // 6. PartsBinStore custom part create / edit / persist-reload / delete round-trip
+        // 6. Second-pass edge cases: milliohm vs megaohm, word-boundary manufacturers, LDO & Zener, compatibleKinds, multi-model SPICE & JSON backup
+        let shuntDraft = DatasheetSpecExtractor.extract(from: "WSL2512R0500FEA Vishay 2512 50mOhm 1W ±1% Current Sense Resistor")
+        XCTAssertEqual(shuntDraft.category, .resistor)
+        XCTAssertEqual(shuntDraft.packageCode, .r2512)
+        XCTAssertEqual(try XCTUnwrap(CustomPartCreatorSheet.parseEngineeringValueWithUnits(shuntDraft.fixedValueText)), 0.05, accuracy: 1e-4, "50mOhm must parse as 0.05 Ω, not 50 MΩ")
+
+        let megDraft = DatasheetSpecExtractor.extract(from: "RC0603FR-0710ML Yageo 0603 10MOhm ±1% Resistor")
+        XCTAssertEqual(try XCTUnwrap(CustomPartCreatorSheet.parseEngineeringValueWithUnits(megDraft.fixedValueText)), 10_000_000, accuracy: 1000)
+
+        let noFalseMfg = DatasheetSpecExtractor.extract(from: "Anti-surge params 100R 0805 resistor")
+        XCTAssertEqual(noFalseMfg.manufacturer, "Custom", "Substrings like 'Anti-' or 'params' must not falsely match TI or AMS")
+
+        let ldoDraft = DatasheetSpecExtractor.extract(from: "Mfr. Part #: AMS1117-3.3\nManufacturer: AMS\nLCSC: C6186\nPackage: SOT-223\n3.3V 1A LDO Voltage Regulator, Vin Max 15V, Dropout 1.1V")
+        XCTAssertEqual(ldoDraft.category, .regulator)
+        XCTAssertEqual(ldoDraft.elabKind, "ldo-regulator")
+        XCTAssertEqual(DatasheetSpecExtractor.compatibleKinds(forElabKind: ldoDraft.elabKind, category: ldoDraft.category), ["ldo-regulator", "linear-regulator"])
+        XCTAssertEqual(ldoDraft.fixedValueText, "3.3 V")
+        XCTAssertEqual(try XCTUnwrap(ldoDraft.regDropoutV), 1.1, accuracy: 0.01)
+        XCTAssertEqual(ldoDraft.packageCode, .sot223)
+
+        let zenerDraft = DatasheetSpecExtractor.extract(from: "BZX84C5V1 5.1V Zener Diode SOT-23 300mW")
+        XCTAssertEqual(zenerDraft.elabKind, "zener")
+        XCTAssertEqual(zenerDraft.fixedValueText, "5.1 V")
+        XCTAssertEqual(DatasheetSpecExtractor.compatibleKinds(forElabKind: "timer555", category: .logicTimer), ["timer555"])
+
+        // Multi-model SPICE .lib + Schottky detection + TO-220 MOSFET tab pinout
+        let multiSpice = """
+        * Vendor dual library
+        .model BC847C NPN(BF=480 VAF=80)
+        .model SS14 D(IS=2.5u N=1.08 RS=0.14 BV=40)
+        """
+        let allParsed = SpiceModelParser.parseAll(multiSpice)
+        XCTAssertEqual(allParsed.count, 2)
+        XCTAssertEqual(allParsed[1].compatibleKinds, ["schottky", "diode"])
+        XCTAssertEqual(nmosSpec.pinout.map(\.terminalName), ["gate", "drain", "source"], "TO-220 MOSFET must map pin 2 to Drain (Tab)")
+
+        // 7. PartsBinStore custom part create / edit / JSON export-import / persist-reload / delete round-trip
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("macelab-custom-parts-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -3432,6 +3468,17 @@ final class MacELabTests: XCTestCase {
         let editedSpec = parsedNMOS.toRealPartSpec(manufacturer: "International Rectifier", packageCode: .dpak, lcscCode: "C99999")
         bin.addCustomPart(editedSpec, addToBinQty: 30, location: "DPAK Reel")
         XCTAssertEqual(bin.customParts.count, 1, "Editing an existing custom part ID must replace rather than duplicate")
+
+        // Export & Import JSON backup into a second clean store
+        let exportedJSON = try bin.exportCustomPartsJSON()
+        let tmpDir2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-custom-import-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir2, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir2) }
+        let bin2 = PartsBinStore(dataDirectory: tmpDir2)
+        let importedCount = try bin2.importCustomPartsJSON(exportedJSON)
+        XCTAssertEqual(importedCount, 1)
+        XCTAssertEqual(bin2.part(id: editedSpec.id)?.lcscCode, "C99999")
 
         // Verify JSON persistence across fresh PartsBinStore instance
         let reloaded = PartsBinStore(dataDirectory: tmpDir)
