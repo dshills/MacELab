@@ -52,15 +52,20 @@ struct MainWorkbenchView: View {
             }
             .allowsHitTesting(false)
 
-            // Floating Benchtop Dual-Probe Digital Multimeter (draggable across Schematic, Breadboard & PCB)
-            if store.dmmEnabled {
+            // Floating Benchtop Instruments (DMM + Live Function Generator)
+            if store.dmmEnabled || store.funcGenOverlayEnabled {
                 VStack {
-                    HStack {
+                    HStack(alignment: .top, spacing: 10) {
                         Spacer()
-                        BenchMultimeterHUD(store: store, palette: palette)
-                            .padding(.top, 96)
-                            .padding(.trailing, store.showInspector ? (inspectorWidth + 16) : 16)
+                        if store.funcGenOverlayEnabled {
+                            FunctionGeneratorBenchView(store: store, palette: palette, isCompactOverlay: true)
+                        }
+                        if store.dmmEnabled {
+                            BenchMultimeterHUD(store: store, palette: palette)
+                        }
                     }
+                    .padding(.top, 96)
+                    .padding(.trailing, store.showInspector ? (inspectorWidth + 16) : 16)
                     Spacer()
                 }
             }
@@ -169,7 +174,7 @@ struct MainWorkbenchView: View {
                             Button {
                                 withAnimation(.easeInOut(duration: 0.18)) { store.showInstruments = true }
                             } label: {
-                                Label("Show Instruments (Scope · Spectrum · Sweep · Tests)", systemImage: "chevron.up")
+                                Label("Show Instruments (Scope · Spectrum · Logic · FuncGen · Sweep)", systemImage: "chevron.up")
                                     .font(.system(size: 11.5, weight: .medium))
                             }
                             .buttonStyle(.plain)
@@ -527,7 +532,7 @@ struct MainWorkbenchView: View {
 
             // Right: Calm 4-element Studio Cluster (Tools ▾ · ⌘K · Theme · Inspector)
             HStack(spacing: 6) {
-                let anyToolActive = store.dmmEnabled || store.isSplitViewActive || store.agent.enabled || store.isFocusMode
+                let anyToolActive = store.dmmEnabled || store.funcGenOverlayEnabled || store.isSplitViewActive || store.agent.enabled || store.isFocusMode
                 Button {
                     showToolsPopover.toggle()
                 } label: {
@@ -655,6 +660,30 @@ struct MainWorkbenchView: View {
                 badgeColor: palette.warning
             ) {
                 store.dmmEnabled.toggle()
+                showToolsPopover = false
+            }
+            toolsPopoverRow(
+                title: "Live Function Generator",
+                subtitle: "Real-time frequency, amplitude, duty & DC rail control",
+                icon: "waveform.path.ecg",
+                badge: store.funcGenOverlayEnabled ? "FLOAT" : nil,
+                badgeColor: palette.accent
+            ) {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    store.funcGenOverlayEnabled.toggle()
+                }
+                showToolsPopover = false
+            }
+            toolsPopoverRow(
+                title: "Digital Logic Analyzer",
+                subtitle: "HIGH/LOW timing, duty, glitches & parallel hex bus",
+                icon: "waveform.path.ecg.rectangle",
+                badge: nil
+            ) {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    store.instrumentTab = .logic
+                    store.showInstruments = true
+                }
                 showToolsPopover = false
             }
             toolsPopoverRow(

@@ -25,6 +25,8 @@ enum InspectorTab: String, CaseIterable, Identifiable {
 enum InstrumentTab: String, CaseIterable, Identifiable {
     case scope = "Scope"
     case spectrum = "Spectrum"
+    case logic = "Logic"
+    case funcGen = "FuncGen"
     case sweep = "Sweep"
     case tolerances = "Tolerances"
     case tests = "Tests"
@@ -257,9 +259,10 @@ final class WorkbenchStore: ObservableObject {
     @Published var hoveredScopeProbeID: String?
     @Published var hoveredCanvasObjectID: String?
 
-    // Benchtop Oscilloscope Trigger & Differential Math (A − B)
+    // Benchtop Oscilloscope Trigger & Differential Math (A − B) + Floating Function Generator
     @Published var scopeTrigger = ScopeTriggerConfig()
     @Published var scopeMath = ScopeMathConfig()
+    @Published var funcGenOverlayEnabled: Bool = false
 
     // Native audio playback & rendered waveform visualization
     @Published var isPlayingAudio = false

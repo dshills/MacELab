@@ -132,6 +132,10 @@ struct InstrumentsDockView: View {
                     ScopeBenchView(store: store, palette: palette)
                 case .spectrum:
                     SpectrumBenchView(store: store, palette: palette)
+                case .logic:
+                    LogicAnalyzerBenchView(store: store, palette: palette)
+                case .funcGen:
+                    FunctionGeneratorBenchView(store: store, palette: palette)
                 case .sweep:
                     SweepBenchView(store: store, palette: palette)
                 case .tolerances:
@@ -1148,7 +1152,7 @@ private struct ScopeBenchView: View {
     }
 }
 
-private struct ScopeTracesPopover: View {
+struct ScopeTracesPopover: View {
     @ObservedObject var store: WorkbenchStore
     let palette: StudioPalette
 

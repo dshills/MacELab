@@ -3257,4 +3257,82 @@ final class MacELabTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testLiveFunctionGeneratorAndDigitalLogicAnalyzerBench() async throws {
+        // 1. Pure Function Generator math: log frequency mapping, pulse durations, preview samples
+        for hz in [1.0, 60.0, 440.0, 1000.0, 10_000.0, 50_000.0] {
+            let norm = FunctionGeneratorEngine.frequencyToNormalized(hz)
+            let back = FunctionGeneratorEngine.normalizedToFrequency(norm)
+            XCTAssertEqual(back, hz, accuracy: hz * 0.002, "Log frequency slider must round-trip accurately")
+        }
+        let dur = FunctionGeneratorEngine.pulseDurations(frequencyHz: 1000.0, dutyPercent: 25.0)
+        XCTAssertEqual(dur.highS, 250e-6, accuracy: 1e-9)
+        XCTAssertEqual(dur.lowS, 750e-6, accuracy: 1e-9)
+
+        let sineCh = FunctionGeneratorChannel(
+            id: "V1", name: "Sine", componentKind: "sine-source", sourceKind: .sine,
+            frequencyHz: 1000, amplitudeV: 5.0, offsetV: 1.0, phaseDeg: 0, dutyPercent: 50, lowV: 0, riseS: 0, fallS: 0
+        )
+        let activeSamples = FunctionGeneratorEngine.previewSamples(for: sineCh, muted: false)
+        let mutedSamples = FunctionGeneratorEngine.previewSamples(for: sineCh, muted: true)
+        XCTAssertEqual(activeSamples.count, 96)
+        XCTAssertGreaterThan((activeSamples.map(\.v).max() ?? 0) - (activeSamples.map(\.v).min() ?? 0), 9.0)
+        XCTAssertEqual(mutedSamples.map(\.v).max() ?? -99, 1.0, accuracy: 1e-6, "Muted sine should sit flat at DC offset")
+
+        // 2. Pure Logic Analyzer digitization: 1 kHz 25% duty 5V square wave with Schmitt hysteresis
+        var sqPts: [ScopePoint] = []
+        let totalT = 0.005 // 5 cycles at 1 kHz
+        let nSamples = 500
+        for i in 0...nSamples {
+            let t = totalT * Double(i) / Double(nSamples)
+            let phase = (t * 1000.0).truncatingRemainder(dividingBy: 1.0)
+            let v = phase < 0.25 ? 4.9 : 0.1
+            sqPts.append(ScopePoint(timeS: t, value: v))
+        }
+        let sqTrace = ScopeTrace(probe: ProbeSpec(id: "v:CLK", label: "CLK", unit: "V", positive: "CLK.out", reference: "GND"), points: sqPts)
+        let dig = LogicAnalyzerEngine.digitize(trace: sqTrace, family: .cmos5V)
+        XCTAssertEqual(try XCTUnwrap(dig.frequencyHz), 1000.0, accuracy: 25.0)
+        XCTAssertEqual(try XCTUnwrap(dig.dutyCyclePercent), 25.0, accuracy: 2.5)
+        XCTAssertGreaterThanOrEqual(dig.edges.count, 8)
+        XCTAssertEqual(dig.glitchCount, 0)
+
+        // 3. Parallel 4-bit binary counter bus decode (0x0 -> 0xF) + CSV export
+        var bitChannels: [LogicChannelResult] = []
+        for bit in 0..<4 {
+            var pts: [ScopePoint] = []
+            for step in 0..<16 {
+                let t0 = Double(step) * 0.001
+                let t1 = t0 + 0.00095
+                let isHi = ((step >> bit) & 1) == 1
+                pts.append(ScopePoint(timeS: t0, value: isHi ? 5.0 : 0.0))
+                pts.append(ScopePoint(timeS: t1, value: isHi ? 5.0 : 0.0))
+            }
+            let tr = ScopeTrace(probe: ProbeSpec(id: "v:Q\(bit)", label: "Q\(bit)", unit: "V", positive: "U1.Q\(bit)", reference: "GND"), points: pts)
+            bitChannels.append(LogicAnalyzerEngine.digitize(trace: tr, family: .cmos5V))
+        }
+        let bus = LogicAnalyzerEngine.decodeParallelBus(channels: bitChannels, lsbFirst: true)
+        let decodedValues = bus.map(\.value)
+        XCTAssertEqual(decodedValues, Array(0..<16), "4-bit counter bus must decode cleanly from 0x0 through 0xF")
+        XCTAssertEqual(bus.last?.formatted(radix: .hex), "0xF")
+        XCTAssertEqual(bus.last?.formatted(radix: .bin), "1111")
+
+        let csv = LogicAnalyzerEngine.exportCSV(channels: bitChannels, bus: bus)
+        XCTAssertTrue(csv.hasPrefix("time_s,Q0,Q1,Q2,Q3,bus_hex,bus_dec"))
+        XCTAssertTrue(csv.contains("0xF,15"))
+
+        // 4. Live Engine Integration: discover channels on ac-opamp + auto-pick digital probes on binary-counter
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        await store.runCommand("example.load", params: ["id": .string("ac-opamp")])
+        let acChannels = FunctionGeneratorEngine.discoverChannels(snapshot: store.snapshot)
+        XCTAssertTrue(acChannels.contains(where: { $0.sourceKind == .sine }), "ac-opamp must expose a live Sine Function Generator channel")
+
+        await store.runCommand("example.load", params: ["id": .string("binary-counter")])
+        let recommended = LogicAnalyzerEngine.recommendedDigitalProbeIDs(snapshot: store.snapshot)
+        XCTAssertGreaterThanOrEqual(recommended.count, 3, "binary-counter should auto-recommend digital output probes")
+    }
 }
