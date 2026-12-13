@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 
 /// Interactive "My Parts Bin" & Offline SMD Real Parts Catalog sheet.
 /// Lets users browse ~150+ real SMD & THT parts, stock their bin with 1-click SMD sample-book presets,
@@ -12,6 +14,7 @@ struct PartsBinManagerSheet: View {
     @State private var searchText = ""
     @State private var selectedCategory: RealPartCategory? = nil
     @State private var filterInBinOnly = false
+    @State private var filterLowStockOnly = false
     @State private var filterSMDOnly = true
     @State private var selectedPartID: String? = nil
     @State private var showStarterKits = false
@@ -30,6 +33,7 @@ struct PartsBinManagerSheet: View {
             base = binStore.allParts.filter { part in
                 if let cat = selectedCategory, part.category != cat { return false }
                 if filterSMDOnly && !part.isSMD { return false }
+                if filterLowStockOnly && !binStore.isLowStock(partID: part.id) { return false }
                 if filterInBinOnly && !binStore.isInBin(partID: part.id) { return false }
                 return true
             }
@@ -105,6 +109,24 @@ struct PartsBinManagerSheet: View {
                     }
                 }
 
+                Menu {
+                    Button {
+                        importOrderCSVPanel()
+                    } label: {
+                        Label("Import LCSC / DigiKey / Mouser Order CSV…", systemImage: "square.and.arrow.down")
+                    }
+                    Button {
+                        exportBinCSVPanel()
+                    } label: {
+                        Label("Export My Parts Bin Backup CSV…", systemImage: "square.and.arrow.up")
+                    }
+                } label: {
+                    Label("CSV", systemImage: "tablecells")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .menuStyle(.borderedButton)
+                .fixedSize()
+
                 Button {
                     showStarterKits.toggle()
                 } label: {
@@ -158,6 +180,25 @@ struct PartsBinManagerSheet: View {
                     }
                 }
                 .toggleStyle(.checkbox)
+
+                let lowCount = binStore.lowStockPartIDs().count
+                if targetComponent == nil {
+                    Toggle(isOn: $filterLowStockOnly) {
+                        HStack(spacing: 3) {
+                            Text("Low Stock")
+                                .font(.system(size: 12, weight: .medium))
+                            if lowCount > 0 {
+                                Text("\(lowCount)")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.orange.opacity(0.22), in: Capsule())
+                                    .foregroundStyle(Color.orange)
+                            }
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 9)
@@ -351,8 +392,16 @@ struct PartsBinManagerSheet: View {
                     .frame(minWidth: 28)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
-                    .background(qty > 0 ? Color.green.opacity(0.16) : Color.primary.opacity(0.06), in: Capsule())
-                    .foregroundStyle(qty > 0 ? Color.green : .secondary)
+                    .background(
+                        qty == 0 ? Color.primary.opacity(0.06)
+                            : (qty <= PartsBinStore.lowStockThreshold ? Color.orange.opacity(0.2) : Color.green.opacity(0.16)),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(
+                        qty == 0 ? .secondary
+                            : (qty <= PartsBinStore.lowStockThreshold ? Color.orange : Color.green)
+                    )
+                    .help(qty > 0 && qty <= PartsBinStore.lowStockThreshold ? "Low stock (≤ \(PartsBinStore.lowStockThreshold) pcs)" : "")
 
                 Button {
                     binStore.adjustQuantity(partID: part.id, delta: 10)
@@ -613,6 +662,35 @@ struct PartsBinManagerSheet: View {
         case .valueMismatch: return .blue
         case .tight: return .orange
         case .overload: return .red
+        }
+    }
+
+    private func importOrderCSVPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.commaSeparatedText, .plainText]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            let summary = OrderCSVImporter.importOrderCSV(text, into: binStore, defaultLocation: url.deletingPathExtension().lastPathComponent)
+            store.notify(summary.headline, isError: summary.totalUnitsAdded == 0)
+        } catch {
+            store.notify("Could not read order CSV: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func exportBinCSVPanel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "MacELab-Parts-Bin.csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try binStore.exportBinCSV().write(to: url, atomically: true, encoding: .utf8)
+            store.notify("Exported My Parts Bin (\(binStore.totalBinPartTypes) part types)")
+        } catch {
+            store.notify("Could not export Parts Bin CSV: \(error.localizedDescription)", isError: true)
         }
     }
 }

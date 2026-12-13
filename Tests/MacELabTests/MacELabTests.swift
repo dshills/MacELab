@@ -3031,4 +3031,49 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(updatedM.device?["mosfet"]?["threshold_v"]?.doubleValue, 1.0)
         XCTAssertEqual(updatedM.device?["mosfet"]?["beta_a_per_v2"]?.doubleValue, 11.0)
     }
+
+    @MainActor
+    func testOrderCSVAutoStockBuildBoardDeductionUndoAndLowStock() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-ordercsv-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let bin = PartsBinStore(dataDirectory: tmpDir)
+
+        // 1. Import a realistic LCSC order CSV (matching existing MMBT3904 + 0805 10k + creating 1 brand-new custom SMD part!)
+        let lcscCSV = """
+        LCSC Part Number,Manufacture Part Number,Manufacturer,Package,Order Qty.,Description
+        C20526,MMBT3904,ON Semiconductor,SOT-23,10,"40V 200mA NPN Transistor"
+        C17414,RC0805FR-0710KL,Yageo,0805,4,"10k 1% 0805 Resistor"
+        C999123,SI2301CDS-T1-GE3,Vishay,SOT-23,20,"20V 2.3A P-Channel MOSFET"
+        """
+        let summary = OrderCSVImporter.importOrderCSV(lcscCSV, into: bin, defaultLocation: "LCSC Order #42")
+        XCTAssertEqual(summary.matchedExistingCount, 2)
+        XCTAssertEqual(summary.createdCustomCount, 1)
+        XCTAssertEqual(summary.totalUnitsAdded, 34)
+        XCTAssertEqual(bin.quantityInBin(partID: "smd-bjt-mmbt3904"), 10)
+        XCTAssertEqual(bin.quantityInBin(partID: "smd-r-0805-10k"), 4)
+        XCTAssertTrue(bin.isLowStock(partID: "smd-r-0805-10k"), "4 pcs should trigger low-stock alert (<= 5)")
+        XCTAssertFalse(bin.isLowStock(partID: "smd-bjt-mmbt3904"), "10 pcs should not be low stock")
+
+        // 2. Round-trip Bin CSV backup export
+        let backupCSV = bin.exportBinCSV()
+        XCTAssertTrue(backupCSV.contains("MMBT3904"))
+        XCTAssertTrue(backupCSV.contains("SI2301CDS-T1-GE3"))
+
+        // 3. Build 1 Board deduction + 1-click Undo restoration
+        let rows = [
+            SmartBOMRow(id: "r1", quantity: 3, designators: ["R1", "R2", "R3"], partName: "Resistor", valueDisplay: "10 kΩ", footprintName: "0805", notes: "", peakPowerW: nil, recommendedRating: "", realPartID: "smd-r-0805-10k"),
+            SmartBOMRow(id: "q1", quantity: 2, designators: ["Q1", "Q2"], partName: "NPN", valueDisplay: "MMBT3904", footprintName: "SOT-23", notes: "", peakPowerW: nil, recommendedRating: "", realPartID: "smd-bjt-mmbt3904")
+        ]
+        let ded = bin.consumePartsForBuild(rows: rows, boardCount: 1, projectTitle: "AmpRevA")
+        XCTAssertEqual(ded.totalUnitsDeducted, 5)
+        XCTAssertEqual(bin.quantityInBin(partID: "smd-r-0805-10k"), 1)
+        XCTAssertEqual(bin.quantityInBin(partID: "smd-bjt-mmbt3904"), 8)
+
+        XCTAssertTrue(bin.undoLastBuildDeduction())
+        XCTAssertEqual(bin.quantityInBin(partID: "smd-r-0805-10k"), 4)
+        XCTAssertEqual(bin.quantityInBin(partID: "smd-bjt-mmbt3904"), 10)
+    }
 }

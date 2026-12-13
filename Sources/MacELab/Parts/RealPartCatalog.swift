@@ -1032,6 +1032,9 @@ final class PartsBinStore: ObservableObject {
 
     @Published private(set) var binEntries: [String: PartsBinEntry] = [:]
     @Published private(set) var customParts: [RealPartSpec] = []
+    @Published private(set) var lastBuildDeduction: BinBuildDeduction? = nil
+
+    nonisolated static let lowStockThreshold: Int = 5
 
     private let dataDirectory: URL
     private var binURL: URL { dataDirectory.appendingPathComponent("parts-bin.json") }
@@ -1059,6 +1062,76 @@ final class PartsBinStore: ObservableObject {
 
     var totalBinUnitCount: Int {
         binEntries.values.reduce(0) { $0 + max(0, $1.quantityOnHand) }
+    }
+
+    func lowStockPartIDs(threshold: Int = PartsBinStore.lowStockThreshold) -> Set<String> {
+        Set(binEntries.values.filter { $0.quantityOnHand > 0 && $0.quantityOnHand <= threshold }.map(\.partID))
+    }
+
+    func isLowStock(partID: String, threshold: Int = PartsBinStore.lowStockThreshold) -> Bool {
+        let q = quantityInBin(partID: partID)
+        return q > 0 && q <= threshold
+    }
+
+    /// Deducts parts required to build `boardCount` physical boards from My Parts Bin (with 1-click undo).
+    @discardableResult
+    func consumePartsForBuild(rows: [SmartBOMRow], boardCount: Int = 1, projectTitle: String) -> BinBuildDeduction {
+        let boards = max(1, boardCount)
+        var deducted: [String: Int] = [:]
+        for row in rows {
+            guard let pid = row.realPartID, let existing = binEntries[pid], existing.quantityOnHand > 0 else { continue }
+            let needed = row.quantity * boards
+            let actualDeduct = min(existing.quantityOnHand, needed)
+            if actualDeduct > 0 {
+                var updated = existing
+                updated.quantityOnHand -= actualDeduct
+                binEntries[pid] = updated
+                deducted[pid, default: 0] += actualDeduct
+            }
+        }
+        saveBin()
+        let record = BinBuildDeduction(id: UUID(), projectTitle: projectTitle, boardCount: boards, deductedByPartID: deducted)
+        if !deducted.isEmpty {
+            lastBuildDeduction = record
+        }
+        return record
+    }
+
+    @discardableResult
+    func undoLastBuildDeduction() -> Bool {
+        guard let last = lastBuildDeduction else { return false }
+        for (pid, qty) in last.deductedByPartID {
+            var entry = binEntries[pid] ?? PartsBinEntry(partID: pid, quantityOnHand: 0, locationLabel: "", notes: "", isFavorite: false)
+            entry.quantityOnHand += qty
+            binEntries[pid] = entry
+        }
+        lastBuildDeduction = nil
+        saveBin()
+        return true
+    }
+
+    /// Exports My Parts Bin inventory as a round-trippable CSV backup.
+    func exportBinCSV() -> String {
+        func esc(_ s: String) -> String { "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+        var lines = ["MPN,Manufacturer,LCSC Part #,Package,Category,Quantity,Location,Notes"]
+        let partsByID = Dictionary(uniqueKeysWithValues: allParts.map { ($0.id, $0) })
+        let sortedEntries = binEntries.values.filter { $0.quantityOnHand > 0 }.sorted {
+            (partsByID[$0.partID]?.mpn ?? $0.partID) < (partsByID[$1.partID]?.mpn ?? $1.partID)
+        }
+        for e in sortedEntries {
+            guard let p = partsByID[e.partID] else { continue }
+            lines.append([
+                esc(p.mpn),
+                esc(p.manufacturer),
+                esc(p.lcscCode ?? ""),
+                esc(p.packageCode.rawValue),
+                esc(p.category.rawValue),
+                "\(e.quantityOnHand)",
+                esc(e.locationLabel),
+                esc(e.notes)
+            ].joined(separator: ","))
+        }
+        return lines.joined(separator: "\n") + "\n"
     }
 
     func part(id: String) -> RealPartSpec? {

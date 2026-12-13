@@ -59,6 +59,35 @@ struct SmartBOMSheet: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
 
+                if binStore.lastBuildDeduction != nil {
+                    Button {
+                        if binStore.undoLastBuildDeduction() {
+                            store.notify("Restored deducted parts back into My Parts Bin")
+                        }
+                    } label: {
+                        Label("Undo Build", systemImage: "arrow.uturn.backward")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button {
+                        let rec = binStore.consumePartsForBuild(rows: bomRows, boardCount: 1, projectTitle: store.documentTitle)
+                        if rec.totalUnitsDeducted > 0 {
+                            store.notify("Deducted \(rec.totalUnitsDeducted) pcs from My Parts Bin for 1× \(store.documentTitle)")
+                        } else {
+                            store.notify("No stocked real parts in My Bin to deduct — assign SMD parts first", isError: true)
+                        }
+                    } label: {
+                        Label("Build 1 Board (−Bin)", systemImage: "minus.rectangle.fill")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(assignedPartCount == 0)
+                    .help("Deduct the parts used to solder 1 physical board from My Parts Bin (undoable)")
+                }
+
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
