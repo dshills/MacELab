@@ -75,11 +75,13 @@ struct CircuitDesignWizardSheet: View {
 
     private static let samplePrompts: [String] = [
         "Simple NPN amplifier 5x",
-        "Blink red LED at 2 Hz from 9V",
-        "Step 12V down to 3.3V at 200mA",
-        "1 kHz low-pass filter",
-        "Overheat alarm at 55°C",
-        "Automatic dusk night light"
+        "Buck 12V to 5V 200mA",
+        "Full-wave bridge rectifier 9V",
+        "2-channel audio mixer",
+        "H-bridge motor 12V",
+        "1 kHz band-pass filter",
+        "Power-on 500 ms delay",
+        "Photodiode light amp"
     ]
 
     var body: some View {
@@ -983,6 +985,103 @@ struct CircuitDesignWizardSheet: View {
             sliderRow("Target Gain", value: $params.opTargetGain, range: 2...50, step: 0.5, format: "%.1f×")
             sliderRow("Input Sine Peak", value: $params.opInputAmplitudeV, range: 0.05...2.0, step: 0.05, format: "%.2f V")
             presetRow("Split Rails", [("±5 V", 5.0), ("±9 V", 9.0), ("±12 V", 12.0)]) { params.opSupplyRailV = $0 }
+
+        case .buckConverter:
+            presetRow("Input", [("7.5 V", 7.5), ("9 V", 9.0), ("12 V", 12.0)]) { params.buckInputV = $0 }
+            sliderRow("Input Voltage (Vin)", value: $params.buckInputV, range: 5.0...12.0, step: 0.5, format: "%.1f V")
+            presetRow("Target Vout", [("2.5 V", 2.5), ("3.3 V", 3.3), ("5.0 V", 5.0), ("7.5 V", 7.5)]) { params.buckOutputV = $0 }
+            sliderRow("Output Voltage (Vout)", value: $params.buckOutputV, range: 1.8...max(2.0, params.buckInputV - 1.2), step: 0.1, format: "%.1f V")
+            sliderRow("Load Current", value: $params.buckLoadMA, range: 50...500, step: 10, format: "%.0f mA")
+
+        case .bridgeRectifier:
+            Picker("Topology", selection: $params.rectFullWave) {
+                Text("Full-Wave Bridge (4 Diodes)").tag(true)
+                Text("Half-Wave (1 Diode)").tag(false)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            presetRow("AC Peak", [("6 Vpk", 6.0), ("9 Vpk", 9.0), ("12 Vpk", 12.0)]) { params.rectACPeakV = $0 }
+            sliderRow("AC Peak Voltage", value: $params.rectACPeakV, range: 4.0...12.0, step: 0.5, format: "%.1f V")
+            presetRow("Line Freq", [("50 Hz", 50.0), ("60 Hz", 60.0), ("100 Hz", 100.0)]) { params.rectFreqHz = $0 }
+            sliderRow("DC Load Current", value: $params.rectLoadMA, range: 5...100, step: 5, format: "%.0f mA")
+
+        case .currentSource:
+            presetRow("Supply", [("6 V", 6.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.ccSupplyV = $0 }
+            sliderRow("Supply Voltage", value: $params.ccSupplyV, range: 6.0...12.0, step: 0.5, format: "%.1f V")
+            presetRow("Target I", [("10 mA", 10.0), ("20 mA", 20.0), ("50 mA", 50.0), ("80 mA", 80.0)]) { params.ccTargetMA = $0 }
+            sliderRow("Constant Current", value: $params.ccTargetMA, range: 5...100, step: 1, format: "%.0f mA")
+
+        case .reversePolarity:
+            presetRow("Rail", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) {
+                params.protSupplyV = $0
+                params.protClampV = min(15.0, $0 + 2.5)
+            }
+            sliderRow("Normal Input Voltage", value: $params.protSupplyV, range: 3.3...12.0, step: 0.1, format: "%.1f V")
+            sliderRow("Overvoltage Clamp (Vz)", value: $params.protClampV, range: max(4.3, params.protSupplyV + 0.6)...15.0, step: 0.1, format: "%.1f V")
+            sliderRow("Load Current", value: $params.protLoadMA, range: 10...200, step: 10, format: "%.0f mA")
+            Toggle("Use low-drop Schottky diode (~0.32 V vs 0.7 V silicon)", isOn: $params.protUseSchottky)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+
+        case .hBridgeMotor:
+            presetRow("Motor Rail", [("6 V", 6.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.hbSupplyV = $0 }
+            sliderRow("Motor Supply (VM)", value: $params.hbSupplyV, range: 5.0...12.0, step: 0.5, format: "%.1f V")
+            Picker("Initial Direction", selection: $params.hbForward) {
+                Text("Forward (+)").tag(true)
+                Text("Reverse (−)").tag(false)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            sliderRow("PWM Throttle Speed", value: $params.hbDutyPercent, range: 20...95, step: 5, format: "%.0f%%")
+
+        case .rcDelayTimer:
+            presetRow("Supply", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.delaySupplyV = $0 }
+            presetRow("Delay", [("100 ms", 100.0), ("250 ms", 250.0), ("500 ms", 500.0), ("1.0 s", 1000.0)]) { params.delayTargetMS = $0 }
+            sliderRow("Power-On Delay", value: $params.delayTargetMS, range: 50...2000, step: 25, format: "%.0f ms")
+
+        case .relayDriver:
+            presetRow("Coil Rail", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.relayCoilV = $0 }
+            presetRow("Load Rail", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.relayLoadV = $0 }
+            Picker("Control Logic", selection: $params.relayControlV) {
+                Text("3.3 V MCU").tag(3.3)
+                Text("5.0 V Logic").tag(5.0)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            Toggle("Manual toggle switch (instead of 4 Hz test pulse)", isOn: $params.relayManualButton)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+
+        case .photodiodeTIA:
+            presetRow("Optical Input", [("10 µW Dim", 10.0), ("25 µW Mid", 25.0), ("60 µW Bright", 60.0)]) { params.tiaLightUW = $0 }
+            sliderRow("Incident Optical Power", value: $params.tiaLightUW, range: 5...100, step: 1, format: "%.0f µW")
+            presetRow("Gain RF", [("22 kΩ", 22_000.0), ("47 kΩ", 47_000.0), ("100 kΩ", 100_000.0)]) { params.tiaFeedbackOhms = $0 }
+            presetRow("Split Rails", [("±5 V", 5.0), ("±9 V", 9.0), ("±12 V", 12.0)]) { params.tiaSupplyRailV = $0 }
+
+        case .rlcBandpass:
+            presetRow("Center f0", [("200 Hz", 200.0), ("1 kHz", 1000.0), ("3 kHz", 3000.0), ("10 kHz", 10_000.0)]) { params.rlcCenterHz = $0 }
+            logSliderRow("Resonant Frequency (f0)", value: $params.rlcCenterHz, minVal: 50.0, maxVal: 20_000.0) {
+                EngineeringFormat.frequency($0, digits: 3)
+            }
+            presetRow("Sharpness Q", [("Wide 1.0", 1.0), ("Medium 3.0", 3.0), ("Sharp 8.0", 8.0)]) { params.rlcTargetQ = $0 }
+            sliderRow("Quality Factor (Q)", value: $params.rlcTargetQ, range: 0.8...12.0, step: 0.2, format: "%.1f")
+
+        case .emitterFollower:
+            presetRow("Supply", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.efSupplyV = $0 }
+            sliderRow("Input Sine Peak", value: $params.efInputPeakV, range: 0.2...3.0, step: 0.1, format: "%.1f V")
+            presetRow("Output Load", [("100 Ω", 100.0), ("470 Ω", 470.0), ("1 kΩ", 1000.0)]) { params.efLoadOhms = $0 }
+
+        case .opampBuffer:
+            presetRow("Source Z", [("10 kΩ", 10_000.0), ("47 kΩ", 47_000.0), ("100 kΩ", 100_000.0)]) { params.bufSourceImpedanceOhms = $0 }
+            presetRow("Heavy Load", [("220 Ω", 220.0), ("470 Ω", 470.0), ("1 kΩ", 1_000.0)]) { params.bufLoadOhms = $0 }
+            sliderRow("Input Sine Peak", value: $params.bufInputPeakV, range: 0.5...8.0, step: 0.25, format: "%.2f V")
+            presetRow("Split Rails", [("±5 V", 5.0), ("±9 V", 9.0), ("±12 V", 12.0)]) { params.bufSupplyRailV = $0 }
+
+        case .opampSumming:
+            sliderRow("CH1 Gain Weight", value: $params.mixGain1, range: 0.5...5.0, step: 0.5, format: "%.1f×")
+            sliderRow("CH2 Gain Weight", value: $params.mixGain2, range: 0.5...5.0, step: 0.5, format: "%.1f×")
+            sliderRow("CH1 Tone Frequency", value: $params.mixFreq1Hz, range: 10...150, step: 5, format: "%.0f Hz")
+            sliderRow("CH2 Tone Frequency", value: $params.mixFreq2Hz, range: 30...400, step: 10, format: "%.0f Hz")
         }
     }
 
@@ -1271,7 +1370,7 @@ private struct WizardMiniSchematicPreview: View {
                 }
 
                 let isSource = p.kind.contains("source")
-                let isActive = ["opamp", "comparator", "timer555", "nmos", "pmos", "npn", "pnp", "ldo-regulator", "linear-regulator", "dc-motor"].contains(p.kind)
+                let isActive = ["opamp", "comparator", "timer555", "nmos", "pmos", "npn", "pnp", "ldo-regulator", "linear-regulator", "dc-motor", "hbridge", "relay", "photodiode"].contains(p.kind)
                 let boxW: CGFloat = isActive ? 34 : 28
                 let boxH: CGFloat = isActive ? 20 : 16
                 let rect = CGRect(x: c.x - boxW * 0.5, y: c.y - boxH * 0.5, width: boxW, height: boxH)

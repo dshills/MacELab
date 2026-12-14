@@ -3732,9 +3732,9 @@ final class MacELabTests: XCTestCase {
     }
 
     @MainActor
-    func testDesignFromGoalWizardsSynthesizeAndSimulateAll13Goals() async throws {
+    func testDesignFromGoalWizardsSynthesizeAndSimulateAll25Goals() async throws {
         // 1. Offline synthesis math, bin preference, missingBinParts & safety diagnostics
-        XCTAssertEqual(CircuitWizardGoal.allCases.count, 13, "Must provide all 13 real-world circuit wizards")
+        XCTAssertEqual(CircuitWizardGoal.allCases.count, 25, "Must provide all 25 real-world circuit wizards")
 
         var badLEDParams = CircuitWizardParameters()
         badLEDParams.ledSupplyV = 2.0
@@ -3827,12 +3827,26 @@ final class MacELabTests: XCTestCase {
         let pFade = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("soft fade breathing LED"))
         XCTAssertEqual(pFade.goal, .rcSoftFade)
 
+        // New 12 wizard NLP matches!
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("buck converter 12V to 5V 200mA")?.goal, .buckConverter)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("full-wave bridge rectifier 9V")?.goal, .bridgeRectifier)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("constant current 30mA LED driver")?.goal, .currentSource)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("reverse polarity protection for 9V")?.goal, .reversePolarity)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("bidirectional h-bridge motor 12V")?.goal, .hBridgeMotor)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("power-on 500ms RC delay")?.goal, .rcDelayTimer)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("5V relay driver switching 12V")?.goal, .relayDriver)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("photodiode light transimpedance amp")?.goal, .photodiodeTIA)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("1 kHz RLC band-pass filter")?.goal, .rlcBandpass)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("NPN emitter follower buffer")?.goal, .emitterFollower)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("unity-gain opamp voltage follower")?.goal, .opampBuffer)
+        XCTAssertEqual(CircuitDesignWizardEngine.parseNaturalLanguageGoal("2-channel audio summing mixer")?.goal, .opampSumming)
+
         // Unsupported / out-of-scope prompts must explicitly return .noMatch (never force a misleading wizard!)
-        if case .noMatch(_, let closest, let exampleHint) = CircuitDesignWizardEngine.matchNaturalLanguageGoal("buck converter 12V to 5V") {
-            XCTAssertNotNil(exampleHint, "Buck converter noMatch should point to Example Explorer")
-            XCTAssertTrue(closest.contains(.linearRegulator))
+        if case .noMatch(_, let closest, let exampleHint) = CircuitDesignWizardEngine.matchNaturalLanguageGoal("boost converter 5V to 12V") {
+            XCTAssertNotNil(exampleHint, "Boost/Flyback converter noMatch should point to Example Explorer")
+            XCTAssertTrue(closest.contains(.buckConverter))
         } else {
-            XCTFail("Buck converter must report .noMatch instead of forcing a linear regulator")
+            XCTFail("Step-up boost converter must report .noMatch instead of forcing a step-down buck")
         }
 
         if case .noMatch(_, let closest, let exampleHint) = CircuitDesignWizardEngine.matchNaturalLanguageGoal("Class AB audio amplifier") {
@@ -3854,7 +3868,7 @@ final class MacELabTests: XCTestCase {
             XCTFail("Unrelated prompt must return .noMatch")
         }
 
-        // 3. Live ELab Engine end-to-end build & simulation check across ALL 13 goals!
+        // 3. Live ELab Engine end-to-end build & simulation check across ALL 25 goals!
         let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
         guard FileManager.default.isExecutableFile(atPath: enginePath) else {
             throw XCTSkip("elab-engine binary not built yet")

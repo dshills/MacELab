@@ -3,40 +3,56 @@ import Foundation
 // MARK: - "Design From Goal" Circuit Synthesis Engine (Pure, Offline, Bin-Aware)
 
 enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
+    // Power & Regulation (8)
     case ledDriver
     case linearRegulator
+    case buckConverter
+    case bridgeRectifier
     case zenerClamp
+    case currentSource
+    case reversePolarity
     case voltageDivider
+    // Timing & Switching (7)
     case timer555Blinker
     case rcSoftFade
+    case rcDelayTimer
     case mosfetDriver
+    case hBridgeMotor
     case bjtSwitch
+    case relayDriver
+    // Sensors & Interfaces (3)
     case darkSensorLight
     case comparatorAlert
+    case photodiodeTIA
+    // Analog & Audio (7)
     case rcFilter
+    case rlcBandpass
     case npnAmplifier
+    case emitterFollower
     case opampGain
+    case opampBuffer
+    case opampSumming
 
     var id: String { rawValue }
 
     enum Group: String, CaseIterable, Identifiable, Sendable {
         case powerAndLEDs = "Power & Regulation"
         case timingAndSwitching = "Timing & Switching"
-        case sensorsAndAlerts = "Sensors & Alerts"
-        case analogAndFilters = "Analog & Filtering"
+        case sensorsAndAlerts = "Sensors & Interfaces"
+        case analogAndFilters = "Analog & Audio"
 
         var id: String { rawValue }
     }
 
     var group: Group {
         switch self {
-        case .ledDriver, .linearRegulator, .zenerClamp, .voltageDivider:
+        case .ledDriver, .linearRegulator, .buckConverter, .bridgeRectifier, .zenerClamp, .currentSource, .reversePolarity, .voltageDivider:
             return .powerAndLEDs
-        case .timer555Blinker, .rcSoftFade, .mosfetDriver, .bjtSwitch:
+        case .timer555Blinker, .rcSoftFade, .rcDelayTimer, .mosfetDriver, .hBridgeMotor, .bjtSwitch, .relayDriver:
             return .timingAndSwitching
-        case .darkSensorLight, .comparatorAlert:
+        case .darkSensorLight, .comparatorAlert, .photodiodeTIA:
             return .sensorsAndAlerts
-        case .rcFilter, .npnAmplifier, .opampGain:
+        case .rcFilter, .rlcBandpass, .npnAmplifier, .emitterFollower, .opampGain, .opampBuffer, .opampSumming:
             return .analogAndFilters
         }
     }
@@ -45,17 +61,29 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ledDriver:       return "LED Indicator & Limiter"
         case .linearRegulator: return "Regulated Power Supply"
+        case .buckConverter:   return "Buck DC-DC Step-Down"
+        case .bridgeRectifier: return "AC-to-DC Rectifier"
         case .zenerClamp:      return "Zener Voltage Clamp"
+        case .currentSource:   return "Constant-Current Driver"
+        case .reversePolarity: return "Reverse-Polarity Guard"
         case .voltageDivider:  return "Voltage Divider & Bias"
         case .timer555Blinker: return "555 Blinker / Clock"
         case .rcSoftFade:      return "LED Soft-Fade / Glow"
+        case .rcDelayTimer:    return "Power-On RC Delay"
         case .mosfetDriver:    return "MOSFET Motor & Load Switch"
+        case .hBridgeMotor:    return "H-Bridge Motor Driver"
         case .bjtSwitch:       return "NPN Transistor Switch"
+        case .relayDriver:     return "Relay Coil Driver"
         case .darkSensorLight: return "Automatic Night-Light"
         case .comparatorAlert: return "Temperature / Limit Alarm"
+        case .photodiodeTIA:   return "Photodiode Light Amp"
         case .rcFilter:        return "RC Low/High-Pass Filter"
+        case .rlcBandpass:     return "RLC Band-Pass Resonator"
         case .npnAmplifier:    return "NPN Common-Emitter Amp"
+        case .emitterFollower: return "NPN Emitter Follower"
         case .opampGain:       return "Op-Amp Signal Preamp"
+        case .opampBuffer:     return "Op-Amp Unity Buffer"
+        case .opampSumming:    return "Op-Amp Audio Mixer"
         }
     }
 
@@ -63,17 +91,29 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ledDriver:       return "Power an LED safely at exact brightness & wattage"
         case .linearRegulator: return "Step down 5–12 V to a clean 3.3 V, 5 V, or 9 V rail"
+        case .buckConverter:   return "High-efficiency PWM + LC inductor step-down SMPS"
+        case .bridgeRectifier: return "Convert AC sine to filtered DC with sized ripple cap"
         case .zenerClamp:      return "Clamp ripple or build a low-current Zener reference"
+        case .currentSource:   return "Lock LED or load current steady across battery droop"
+        case .reversePolarity: return "Block backwards batteries and clamp voltage spikes"
         case .voltageDivider:  return "Scale a sensor or reference voltage using E24 pairs"
         case .timer555Blinker: return "Blink an LED or generate a clock from 0.5 Hz to 1 kHz"
         case .rcSoftFade:      return "Smoothly fade an LED on and glow out with a capacitor"
+        case .rcDelayTimer:    return "Wait an exact RC delay after power-on then snap ON"
         case .mosfetDriver:    return "Drive a 12 V DC motor or heavy load from 3.3/5 V logic"
+        case .hBridgeMotor:    return "Spin a DC motor Forward or Reverse with PWM speed"
         case .bjtSwitch:       return "Switch a load cleanly with a saturated NPN transistor"
+        case .relayDriver:     return "Switch an isolated load rail with NPN + flyback diode"
         case .darkSensorLight: return "Turn an LED on automatically when ambient light drops"
         case .comparatorAlert: return "Trigger an LED alarm when temperature crosses a setpoint"
+        case .photodiodeTIA:   return "Convert µW of optical light linearly into volts (TIA)"
         case .rcFilter:        return "Smooth PWM, cut hum/noise, or block DC offset"
+        case .rlcBandpass:     return "Isolate a resonant center frequency f0 with tunable Q"
         case .npnAmplifier:    return "Classic single-transistor AC audio & signal amplifier"
+        case .emitterFollower: return "High-input-Z NPN current buffer for low-Z loads"
         case .opampGain:       return "Amplify a small audio/sensor signal by 2× to 50×"
+        case .opampBuffer:     return "Isolate a weak high-Z sensor from a heavy load (1×)"
+        case .opampSumming:    return "Mix 2 audio/signal channels cleanly at virtual ground"
         }
     }
 
@@ -83,28 +123,52 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
             return "LEDs behave like a nearly fixed voltage drop — without a series resistor they draw huge current and burn out. This wizard picks a standard E24 resistor that sets your exact brightness and checks heat dissipation."
         case .linearRegulator:
             return "A linear or LDO regulator holds its output voltage steady even as your battery droops or load changes. This wizard checks dropout headroom, calculates regulator heat, and adds input/output stability capacitors."
+        case .buckConverter:
+            return "A Buck switching converter chops input voltage with PWM (duty cycle D = Vout / Vin) and averages it through an inductor and capacitor — stepping voltage down with ~85–92% efficiency instead of wasting heat."
+        case .bridgeRectifier:
+            return "Diodes steer alternating AC waves into one-way DC pulses, while a bulk filter capacitor holds the voltage up between peaks. Full-wave bridges double the ripple frequency so a smaller capacitor keeps DC smooth."
         case .zenerClamp:
             return "A reverse-biased Zener diode conducts above its breakdown knee Vz to clamp voltage spikes or reject supply ripple. This wizard sizes the ballast resistor so the Zener stays regulated without overheating."
+        case .currentSource:
+            return "Using a 3.3 V Zener to pin an NPN's base locks the emitter resistor voltage at ~2.6 V, forcing constant current through your LED or load even as battery voltage drops from 12 V to 6 V."
+        case .reversePolarity:
+            return "A series Schottky diode blocks backwards battery connections with minimal voltage loss, while a shunt Zener and surge resistor clamp dangerous overvoltage spikes before they reach your electronics."
         case .voltageDivider:
             return "Two resistors in series divide a higher voltage down to a precise target for an ADC input or comparator threshold. This wizard searches E24 resistor pairs (preferring parts in your bin) for the lowest voltage error."
         case .timer555Blinker:
             return "The classic 555 timer charges and discharges a capacitor between 1/3 and 2/3 of the supply voltage to create a steady pulse train. This wizard chooses standard RA, RB, and C1 values to hit your target blink rate and duty cycle."
         case .rcSoftFade:
             return "Placing a bulk capacitor in parallel with an LED stores energy while powered and releases it gently when the pulse drops — turning harsh blinking into a smooth breathing glow."
+        case .rcDelayTimer:
+            return "Charging a capacitor through a resistor creates a predictable exponential ramp. Watching that ramp with a comparator set at 64% of VCC snaps an output cleanly ON right after τ = R × C."
         case .mosfetDriver:
             return "Microcontroller pins can only supply a few milliamps, so an N-channel logic-level MOSFET acts as a low-resistance electronic switch on the ground side of a motor or load — with a flyback diode to absorb inductive kickback."
+        case .hBridgeMotor:
+            return "An H-Bridge arranges four electronic switches around a DC motor so reversing IN1 and IN2 flips current direction (Forward/Reverse), while PWM on ENABLE dials speed smoothly."
         case .bjtSwitch:
             return "Driving an NPN transistor into deep saturation (forced β = 10) turns it into a crisp switch with only ~0.2 V across collector-emitter. This wizard sizes the base resistor so your 3.3 V or 5 V control pin switches cleanly."
+        case .relayDriver:
+            return "An NPN transistor boosts a tiny logic signal to energize an electromechanical relay coil, letting low-voltage logic switch an electrically isolated load rail while a flyback diode safely absorbs coil kickback."
         case .darkSensorLight:
             return "A light-dependent resistor (LDR) increases resistance in darkness. Comparing the LDR divider against an adjustable potentiometer with comparator hysteresis turns an LED on cleanly at dusk without flickering."
         case .comparatorAlert:
             return "An NTC thermistor's resistance falls as it warms up. A comparator with built-in hysteresis watches the thermistor bridge and snaps an alarm LED on cleanly above your exact trip temperature."
+        case .photodiodeTIA:
+            return "A transimpedance amplifier (TIA) holds a photodiode at 0 V virtual ground and converts tiny microamp photocurrents linearly into volts (Vout = Iphoto × RF), with CF ensuring clean high-speed stability."
         case .rcFilter:
             return "A resistor and capacitor form a first-order filter with a −3 dB corner at fc = 1/(2πRC). Low-pass filters smooth PWM and remove high-frequency hiss; high-pass filters pass AC audio while blocking DC bias."
+        case .rlcBandpass:
+            return "At resonance f0 = 1/(2π√LC), inductor and capacitor reactances cancel each other completely — letting only a narrow band of frequencies pass through to RL while rejecting lower and higher frequencies."
         case .npnAmplifier:
             return "A voltage-divider biased NPN common-emitter stage is the classic single-transistor amplifier. R1 & R2 center the transistor halfway between ground and VCC, RC and RE set a predictable inverted gain (−RC/RE), and CIN/COUT pass AC signals while blocking DC bias."
+        case .emitterFollower:
+            return "A common-collector NPN emitter follower has ~1× in-phase voltage gain, high input impedance, and low output impedance — letting a weak signal drive heavy low-resistance loads without sagging."
         case .opampGain:
             return "Negative feedback around a split-supply op-amp sets exact, rock-solid voltage gain from just two resistors. This wizard picks low-noise E24 resistor pairs and checks output rail headroom so your waveform never clips."
+        case .opampBuffer:
+            return "Connecting an op-amp's output straight back to its inverting input creates a 1.000× voltage follower that draws virtually zero current from a fragile sensor while driving heavy loads effortlessly."
+        case .opampSumming:
+            return "Feeding multiple signals through individual resistors into an inverting op-amp's virtual-ground summing node mixes audio or control signals linearly with zero crosstalk between channels."
         }
     }
 
@@ -112,17 +176,29 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ledDriver:       return "lightbulb.led.fill"
         case .linearRegulator: return "bolt.shield.fill"
+        case .buckConverter:   return "bolt.batteryblock.fill"
+        case .bridgeRectifier: return "waveform.badge.plus"
         case .zenerClamp:      return "shield.lefthalf.filled"
+        case .currentSource:   return "gauge.with.needle.fill"
+        case .reversePolarity: return "lock.shield.fill"
         case .voltageDivider:  return "divide.circle.fill"
         case .timer555Blinker: return "clock.arrow.2.circlepath"
         case .rcSoftFade:      return "sun.horizon.fill"
+        case .rcDelayTimer:    return "timer"
         case .mosfetDriver:    return "fanblades.fill"
+        case .hBridgeMotor:    return "arrow.left.arrow.right.circle.fill"
         case .bjtSwitch:       return "switch.2"
+        case .relayDriver:     return "powerplug.fill"
         case .darkSensorLight: return "moon.stars.fill"
         case .comparatorAlert: return "thermometer.high"
+        case .photodiodeTIA:   return "sun.max.fill"
         case .rcFilter:        return "waveform.path.ecg"
+        case .rlcBandpass:     return "tuningfork"
         case .npnAmplifier:    return "speaker.wave.2.fill"
+        case .emitterFollower: return "arrow.right.circle.fill"
         case .opampGain:       return "triangle.fill"
+        case .opampBuffer:     return "equal.circle.fill"
+        case .opampSumming:    return "slider.vertical.3"
         }
     }
 }
@@ -220,6 +296,69 @@ struct CircuitWizardParameters: Equatable, Sendable {
     var opInputAmplitudeV: Double = 0.5
     var opSupplyRailV: Double = 9.0
     var opFrequencyHz: Double = 20.0
+
+    // 14. Buck DC-DC SMPS
+    var buckInputV: Double = 12.0
+    var buckOutputV: Double = 5.0
+    var buckLoadMA: Double = 150.0
+
+    // 15. AC-to-DC Rectifier
+    var rectACPeakV: Double = 9.0
+    var rectFreqHz: Double = 60.0
+    var rectLoadMA: Double = 25.0
+    var rectFullWave: Bool = true
+
+    // 16. Constant-Current Driver
+    var ccSupplyV: Double = 9.0
+    var ccTargetMA: Double = 20.0
+
+    // 17. Reverse-Polarity & Surge Guard
+    var protSupplyV: Double = 9.0
+    var protClampV: Double = 12.0
+    var protLoadMA: Double = 50.0
+    var protUseSchottky: Bool = true
+
+    // 18. H-Bridge Motor Driver
+    var hbSupplyV: Double = 12.0
+    var hbDutyPercent: Double = 65.0
+    var hbForward: Bool = true
+
+    // 19. Power-On RC Delay Timer
+    var delaySupplyV: Double = 5.0
+    var delayTargetMS: Double = 250.0
+
+    // 20. Relay Coil Driver
+    var relayCoilV: Double = 5.0
+    var relayLoadV: Double = 9.0
+    var relayControlV: Double = 5.0
+    var relayManualButton: Bool = false
+
+    // 21. Photodiode TIA
+    var tiaSupplyRailV: Double = 5.0
+    var tiaLightUW: Double = 25.0
+    var tiaFeedbackOhms: Double = 100_000.0
+
+    // 22. RLC Band-Pass Resonator
+    var rlcCenterHz: Double = 1000.0
+    var rlcTargetQ: Double = 3.0
+
+    // 23. NPN Emitter Follower
+    var efSupplyV: Double = 9.0
+    var efInputPeakV: Double = 1.0
+    var efLoadOhms: Double = 470.0
+
+    // 24. Op-Amp Unity Buffer
+    var bufSupplyRailV: Double = 9.0
+    var bufInputPeakV: Double = 2.0
+    var bufSourceImpedanceOhms: Double = 47_000.0
+    var bufLoadOhms: Double = 1_000.0
+
+    // 25. Op-Amp Audio Mixer / Summer
+    var mixSupplyRailV: Double = 9.0
+    var mixGain1: Double = 2.0
+    var mixGain2: Double = 1.5
+    var mixFreq1Hz: Double = 20.0
+    var mixFreq2Hz: Double = 70.0
 }
 
 // MARK: - Live Predicted Response Plot (Pure Offline Curve Data)
@@ -266,6 +405,7 @@ struct WizardPartSpec: Identifiable, Equatable, Sendable {
     let rotationDeg: Int
     let switchClosed: Bool?
     let wiperPosition: Double?
+    let photodiodeLightUW: Double?
     let sineConfig: (ampV: Double, offsetV: Double, freqHz: Double)?
     let pulseConfig: (highV: Double, lowV: Double, freqHz: Double, dutyPct: Double)?
     let matchedRealPart: RealPartSpec?
@@ -459,25 +599,11 @@ enum CircuitDesignWizardEngine {
                 detail: "No wizard for multi-stage Class-AB / push-pull power amplifiers yet — open the Full Hi-Fi Class-AB example in Example Explorer, or start with a single-stage NPN Common-Emitter Amp."
             ),
             UnsupportedTopic(
-                matches: hasExactWord(["buck", "smps", "flyback", "sepic", "cuk"]) || hasPhrase(["buck boost", "buck-boost", "step up", "step-up", "boost converter", "switching regulator", "switching supply", "dc-dc", "dcdc"]),
-                label: "Switching DC-DC converter",
-                exampleHint: "Buck",
-                closest: [.linearRegulator],
-                detail: "No wizard for switching SMPS (Buck/Boost/Flyback) converters yet — try our Buck & Flyback circuits in Example Explorer, or use Regulated Power Supply for a linear/LDO rail."
-            ),
-            UnsupportedTopic(
-                matches: hasPhrase(["h-bridge", "hbridge", "h bridge", "bidirectional motor", "reverse motor"]),
-                label: "H-Bridge motor controller",
-                exampleHint: "H-Bridge",
-                closest: [.mosfetDriver],
-                detail: "No wizard for bidirectional H-Bridge drivers yet — open the Discrete H-Bridge example in Example Explorer, or use MOSFET Motor & Load Switch for single-direction PWM drive."
-            ),
-            UnsupportedTopic(
-                matches: hasPhrase(["bridge rectifier", "full wave", "half wave"]) || hasFuzzy(["rectifier", "transformer"]),
-                label: "AC-DC Rectifier / Transformer PSU",
-                exampleHint: "Rectifier",
-                closest: [.linearRegulator, .zenerClamp],
-                detail: "No wizard for AC-DC rectifiers or transformers yet — open Rectifier or Transformer Power Supply in Example Explorer."
+                matches: hasExactWord(["flyback", "sepic", "cuk"]) || hasPhrase(["buck boost", "buck-boost", "step up", "step-up", "boost converter"]),
+                label: "Boost / Flyback / SEPIC converter",
+                exampleHint: "Flyback",
+                closest: [.buckConverter, .linearRegulator],
+                detail: "Wizards support step-down Buck SMPS and Linear/LDO supplies — check Example Explorer for Flyback / isolated step-up converters."
             ),
             UnsupportedTopic(
                 matches: hasExactWord(["jfet", "pmos", "pnp", "scr", "triac", "igbt", "tube", "vacuum"]),
@@ -490,22 +616,22 @@ enum CircuitDesignWizardEngine {
                 matches: hasExactWord(["radio", "fm", "am", "rf", "antenna", "transmitter", "receiver", "bluetooth", "wifi", "zigbee", "lora", "gps", "radar", "pll"]),
                 label: "RF / Wireless / Radio circuit",
                 exampleHint: nil,
-                closest: [.rcFilter, .npnAmplifier],
+                closest: [.rlcBandpass, .npnAmplifier],
                 detail: "No wizard for RF / radio / wireless circuits — MacELab wizards focus on baseband analog, power, timing, switching, and sensor circuits."
             ),
             UnsupportedTopic(
-                matches: hasExactWord(["arduino", "esp32", "stm32", "mcu", "microcontroller", "fpga", "cpld", "usb", "hdmi", "ethernet", "canbus", "i2c", "spi", "uart"]) && !hasFuzzy(["switch", "driver", "motor", "regulator", "divider", "led"]),
+                matches: hasExactWord(["arduino", "esp32", "stm32", "mcu", "microcontroller", "fpga", "cpld", "usb", "hdmi", "ethernet", "canbus", "i2c", "spi", "uart"]) && !hasFuzzy(["switch", "driver", "motor", "regulator", "divider", "led", "relay", "buck"]),
                 label: "Digital bus / MCU firmware system",
                 exampleHint: "Counter",
                 closest: [.linearRegulator, .mosfetDriver],
-                detail: "No wizard for full MCU/protocol boards — try describing the analog or power interface you need (e.g. \"12V motor MOSFET from 3.3V\", \"5V to 3.3V LDO\", or \"ADC voltage divider\")."
+                detail: "No wizard for full MCU/protocol boards — try describing the analog or power interface you need (e.g. \"12V motor MOSFET from 3.3V\", \"Buck 12V to 5V\", or \"ADC voltage divider\")."
             ),
             UnsupportedTopic(
                 matches: hasExactWord(["charger", "solar", "mppt", "inverter", "ups", "bms", "lipo", "lithium"]),
                 label: "Battery charger / Inverter / Solar",
                 exampleHint: nil,
-                closest: [.linearRegulator, .zenerClamp],
-                detail: "No wizard for battery chargers, solar MPPT, or DC-AC inverters yet."
+                closest: [.buckConverter, .currentSource],
+                detail: "No wizard for battery chargers, solar MPPT, or DC-AC inverters yet — try Constant-Current Driver or Buck Step-Down."
             ),
             UnsupportedTopic(
                 matches: hasExactWord(["counter", "flipflop", "latch", "register", "adder", "multiplexer", "decoder", "7segment"]) || hasPhrase(["flip flop", "flip-flop", "shift register", "seven segment", "7-segment", "logic gate"]),
@@ -515,11 +641,11 @@ enum CircuitDesignWizardEngine {
                 detail: "No wizard for digital logic counters/decoders yet — browse Binary Counter & 7-Segment Display circuits in Example Explorer, or build a 555 Clock here."
             ),
             UnsupportedTopic(
-                matches: hasPhrase(["guitar pedal", "overdrive", "fuzz", "chorus", "reverb", "equalizer", "bandpass", "band-pass", "notch filter", "active filter", "sallen", "butterworth", "crossover", "mixer", "subwoofer"]),
+                matches: hasPhrase(["guitar pedal", "overdrive", "fuzz", "chorus", "reverb", "equalizer", "notch filter", "active filter", "sallen", "butterworth", "crossover", "subwoofer"]),
                 label: "Multi-stage audio / active filter",
                 exampleHint: "Amplifier",
-                closest: [.opampGain, .npnAmplifier, .rcFilter],
-                detail: "No dedicated wizard for that audio/active-filter topology yet — you can start with an NPN Common-Emitter Amp, Op-Amp Signal Preamp, or RC Filter."
+                closest: [.opampGain, .opampSumming, .rlcBandpass],
+                detail: "No dedicated wizard for that multi-stage audio effect yet — you can start with an NPN Common-Emitter Amp, Op-Amp Audio Mixer, or RLC Band-Pass Resonator."
             )
         ]
 
@@ -647,6 +773,81 @@ enum CircuitDesignWizardEngine {
         if sigAmplifier { scores[.opampGain, default: 0] += 10 }
         if sigOpAmp && sigAmplifier { scores[.opampGain, default: 0] += 8 }
         if sigTransistor && !sigOpAmp { scores[.opampGain, default: 0] -= 8 }
+
+        // --- 12 New Wizard Scoring Signals ---
+        let sigBuck = hasExactWord(["buck", "smps", "dcdc", "switching"])
+            || hasPhrase(["dc-dc", "dc dc", "switching regulator", "switching supply", "step-down converter", "step down converter"])
+        let sigRectifier = hasExactWord(["rectifier", "rectify", "acdc", "bridge"])
+            || hasPhrase(["ac to dc", "ac-to-dc", "ac-dc", "full wave", "full-wave", "half wave", "half-wave", "bridge rectifier"])
+            || hasFuzzy(["rectifier", "rectify"])
+        let sigConstCurrent = hasPhrase(["constant current", "constant-current", "current source", "current sink", "current regulator", "cc driver"])
+        let sigReversePol = hasPhrase(["reverse polarity", "reverse-polarity", "reverse battery", "polarity protection", "input protection", "surge guard", "backwards battery", "tvs"])
+            || hasFuzzy(["polarity"])
+        let sigHBridge = hasExactWord(["hbridge", "bidirectional", "reverse"])
+            || hasPhrase(["h-bridge", "h bridge", "forward reverse", "forward/reverse", "reverse motor", "bidirectional motor"])
+        let sigDelay = hasExactWord(["delay", "debounce", "debouncer", "power-on", "startup"])
+            || hasPhrase(["power on delay", "power-on delay", "rc delay", "time delay", "turn on delay", "wait"])
+            || hasFuzzy(["delay", "debounce"])
+        let sigRelay = hasExactWord(["relay", "spdt", "coil", "solenoid", "contactor"])
+            || hasFuzzy(["relay"])
+        let sigPhotodiode = hasExactWord(["photodiode", "tia", "optical", "laser", "ir", "infrared", "photocurrent"])
+            || hasPhrase(["transimpedance", "light to voltage", "light-to-voltage", "optical receiver"])
+            || hasFuzzy(["photodiode", "transimpedance"])
+        let sigBandpass = hasExactWord(["rlc", "bandpass", "resonant", "resonance", "resonator", "tank", "tuned"])
+            || hasPhrase(["band-pass", "band pass", "resonant filter", "lc filter"])
+            || hasFuzzy(["bandpass", "resonant", "resonator"])
+        let sigEmitterFollower = hasPhrase(["emitter follower", "emitter-follower", "common collector", "common-collector", "current buffer", "npn buffer", "transistor buffer"])
+        let sigUnityBuffer = hasExactWord(["buffer", "follower", "isolate", "isolation"])
+            || hasPhrase(["unity gain", "unity-gain", "voltage follower", "opamp buffer", "op-amp buffer", "impedance buffer"])
+            || hasFuzzy(["buffer", "follower"])
+        let sigMixer = hasExactWord(["mixer", "mix", "summer", "summing", "adder", "combine"])
+            || hasPhrase(["audio mixer", "summing amplifier", "summing amp", "mix two", "combine signals"])
+            || hasFuzzy(["mixer", "summing"])
+
+        // 14. Buck Converter
+        if sigBuck { scores[.buckConverter, default: 0] += 22 }
+        if sigBuck && hasArrowVoltagePair { scores[.buckConverter, default: 0] += 8 }
+        if sigBuck { scores[.linearRegulator, default: 0] -= 10 }
+
+        // 15. AC-to-DC Rectifier
+        if sigRectifier { scores[.bridgeRectifier, default: 0] += 22 }
+        if sigRectifier && !sigHBridge { scores[.hBridgeMotor, default: 0] -= 8 }
+
+        // 16. Constant-Current Driver
+        if sigConstCurrent { scores[.currentSource, default: 0] += 24 }
+        if sigConstCurrent { scores[.ledDriver, default: 0] -= 6 }
+
+        // 17. Reverse-Polarity Guard
+        if sigReversePol { scores[.reversePolarity, default: 0] += 24 }
+        if sigReversePol { scores[.zenerClamp, default: 0] -= 6 }
+
+        // 18. H-Bridge Motor
+        if sigHBridge { scores[.hBridgeMotor, default: 0] += 22 }
+        if sigHBridge && sigMotor { scores[.hBridgeMotor, default: 0] += 8; scores[.mosfetDriver, default: 0] -= 10 }
+
+        // 19. Power-On RC Delay
+        if sigDelay { scores[.rcDelayTimer, default: 0] += 20 }
+        if sigDelay && sigBlink { scores[.timer555Blinker, default: 0] -= 8 }
+
+        // 20. Relay Coil Driver
+        if sigRelay { scores[.relayDriver, default: 0] += 24; scores[.bjtSwitch, default: 0] -= 10; scores[.mosfetDriver, default: 0] -= 8 }
+
+        // 21. Photodiode TIA
+        if sigPhotodiode { scores[.photodiodeTIA, default: 0] += 24; scores[.darkSensorLight, default: 0] -= 8; scores[.opampGain, default: 0] -= 8 }
+
+        // 22. RLC Band-Pass
+        if sigBandpass { scores[.rlcBandpass, default: 0] += 24; scores[.rcFilter, default: 0] -= 10 }
+
+        // 23. NPN Emitter Follower
+        if sigEmitterFollower { scores[.emitterFollower, default: 0] += 26; scores[.npnAmplifier, default: 0] -= 10; scores[.bjtSwitch, default: 0] -= 10; scores[.opampBuffer, default: 0] -= 8 }
+        if sigTransistor && sigUnityBuffer && !sigOpAmp { scores[.emitterFollower, default: 0] += 20 }
+
+        // 24. Op-Amp Unity Buffer
+        if sigUnityBuffer && !sigEmitterFollower { scores[.opampBuffer, default: 0] += 18 }
+        if sigOpAmp && sigUnityBuffer { scores[.opampBuffer, default: 0] += 12; scores[.opampGain, default: 0] -= 12 }
+
+        // 25. Op-Amp Audio Mixer / Summing
+        if sigMixer { scores[.opampSumming, default: 0] += 24; scores[.opampGain, default: 0] -= 8 }
 
         // Rank all goals
         let ranked = scores
@@ -788,6 +989,78 @@ enum CircuitDesignWizardEngine {
                 }
                 if let g = gainsX.first { p.opTargetGain = clamp(g, 2.0, 50.0); notes.append("\(String(format: "%.1f×", p.opTargetGain))") }
                 if let v = voltages.first { p.opSupplyRailV = clamp(v, 5.0, 12.0); notes.append("±\(Int(p.opSupplyRailV)) V") }
+
+            case .buckConverter:
+                if voltages.count >= 2 {
+                    p.buckInputV = clamp(max(voltages[0], voltages[1]), 5.0, 12.0)
+                    p.buckOutputV = clamp(min(voltages[0], voltages[1]), 1.8, p.buckInputV - 1.2)
+                    notes.append("\(String(format: "%.0f→%.1f V", p.buckInputV, p.buckOutputV))")
+                } else if let v = voltages.first {
+                    p.buckOutputV = clamp(v, 1.8, 9.0)
+                    p.buckInputV = clamp(max(12.0, p.buckOutputV + 3.0), 5.0, 12.0)
+                    notes.append("\(String(format: "%.1f V out", p.buckOutputV))")
+                }
+                if let i = currentsMA.first { p.buckLoadMA = clamp(i, 50, 500); notes.append("\(Int(p.buckLoadMA)) mA") }
+
+            case .bridgeRectifier:
+                if let v = voltages.first { p.rectACPeakV = clamp(v, 4.0, 12.0); notes.append("\(String(format: "%.1f Vpk AC", p.rectACPeakV))") }
+                if let f = freqsHz.first { p.rectFreqHz = clamp(f, 10.0, 120.0); notes.append("\(Int(p.rectFreqHz)) Hz") }
+                if let i = currentsMA.first { p.rectLoadMA = clamp(i, 5, 100); notes.append("\(Int(p.rectLoadMA)) mA") }
+                if lower.contains("half") { p.rectFullWave = false; notes.append("Half-Wave") }
+
+            case .currentSource:
+                if let i = currentsMA.first { p.ccTargetMA = clamp(i, 5, 100); notes.append("\(Int(p.ccTargetMA)) mA") }
+                if let v = voltages.first { p.ccSupplyV = clamp(v, 6.0, 12.0); notes.append("\(String(format: "%.0f V", p.ccSupplyV))") }
+
+            case .reversePolarity:
+                if let v = voltages.first {
+                    p.protSupplyV = clamp(v, 3.3, 12.0)
+                    p.protClampV = clamp(p.protSupplyV + 2.5, 5.1, 15.0)
+                    notes.append("\(String(format: "%.1f V rail", p.protSupplyV))")
+                }
+                if lower.contains("silicon") { p.protUseSchottky = false }
+
+            case .hBridgeMotor:
+                if let v = voltages.first { p.hbSupplyV = clamp(v, 5.0, 12.0); notes.append("\(String(format: "%.0f V", p.hbSupplyV))") }
+                if lower.contains("reverse") { p.hbForward = false; notes.append("Reverse") }
+
+            case .rcDelayTimer:
+                let msVals = extractNumbers(pattern: #"\b(\d+(?:\.\d+)?)\s*ms\b"#, in: lower)
+                let secVals = extractNumbers(pattern: #"\b(\d+(?:\.\d+)?)\s*s(?:ec(?:onds?)?)?\b"#, in: lower)
+                if let ms = msVals.first { p.delayTargetMS = clamp(ms, 50, 2000); notes.append("\(Int(p.delayTargetMS)) ms") }
+                else if let s = secVals.first { p.delayTargetMS = clamp(s * 1000.0, 50, 2000); notes.append("\(Int(p.delayTargetMS)) ms") }
+                if let v = voltages.first { p.delaySupplyV = clamp(v, 4.5, 12.0) }
+
+            case .relayDriver:
+                if voltages.count >= 2 {
+                    p.relayCoilV = clamp(min(voltages[0], voltages[1]), 5.0, 12.0)
+                    p.relayLoadV = clamp(max(voltages[0], voltages[1]), 5.0, 12.0)
+                    notes.append("\(Int(p.relayCoilV))V coil / \(Int(p.relayLoadV))V load")
+                } else if let v = voltages.first {
+                    p.relayLoadV = clamp(v, 5.0, 12.0)
+                    notes.append("\(Int(p.relayLoadV))V load")
+                }
+                if lower.contains("button") || lower.contains("manual") { p.relayManualButton = true }
+
+            case .photodiodeTIA:
+                if let v = voltages.first { p.tiaSupplyRailV = clamp(v, 5.0, 12.0) }
+
+            case .rlcBandpass:
+                if let f = freqsHz.first { p.rlcCenterHz = clamp(f, 50.0, 20_000.0); notes.append("f0 = \(EngineeringFormat.frequency(p.rlcCenterHz))") }
+
+            case .emitterFollower:
+                if let v = voltages.first { p.efSupplyV = clamp(v, 5.0, 12.0); notes.append("\(String(format: "%.0f V", p.efSupplyV))") }
+
+            case .opampBuffer:
+                if let v = voltages.first { p.bufSupplyRailV = clamp(v, 5.0, 12.0); notes.append("±\(Int(p.bufSupplyRailV)) V") }
+
+            case .opampSumming:
+                if freqsHz.count >= 2 {
+                    p.mixFreq1Hz = clamp(freqsHz[0], 10, 200)
+                    p.mixFreq2Hz = clamp(freqsHz[1], 10, 500)
+                    notes.append("\(Int(p.mixFreq1Hz)) + \(Int(p.mixFreq2Hz)) Hz")
+                }
+                if let v = voltages.first { p.mixSupplyRailV = clamp(v, 5.0, 12.0) }
             }
 
             let conf = clamp(rawScore / 24.0, 0.35, 1.0)
@@ -831,28 +1104,52 @@ enum CircuitDesignWizardEngine {
             return synthesizeLEDDriver(params: params, allParts: allParts, binQuantities: binQuantities)
         case .linearRegulator:
             return synthesizeLinearRegulator(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .buckConverter:
+            return synthesizeBuckConverter(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .bridgeRectifier:
+            return synthesizeBridgeRectifier(params: params, allParts: allParts, binQuantities: binQuantities)
         case .zenerClamp:
             return synthesizeZenerClamp(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .currentSource:
+            return synthesizeCurrentSource(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .reversePolarity:
+            return synthesizeReversePolarity(params: params, allParts: allParts, binQuantities: binQuantities)
         case .voltageDivider:
             return synthesizeVoltageDivider(params: params, allParts: allParts, binQuantities: binQuantities)
         case .timer555Blinker:
             return synthesizeTimer555(params: params, allParts: allParts, binQuantities: binQuantities)
         case .rcSoftFade:
             return synthesizeRCSoftFade(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .rcDelayTimer:
+            return synthesizeRCDelayTimer(params: params, allParts: allParts, binQuantities: binQuantities)
         case .mosfetDriver:
             return synthesizeMOSFETDriver(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .hBridgeMotor:
+            return synthesizeHBridgeMotor(params: params, allParts: allParts, binQuantities: binQuantities)
         case .bjtSwitch:
             return synthesizeBJTSwitch(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .relayDriver:
+            return synthesizeRelayDriver(params: params, allParts: allParts, binQuantities: binQuantities)
         case .darkSensorLight:
             return synthesizeDarkSensorLight(params: params, allParts: allParts, binQuantities: binQuantities)
         case .comparatorAlert:
             return synthesizeComparatorAlert(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .photodiodeTIA:
+            return synthesizePhotodiodeTIA(params: params, allParts: allParts, binQuantities: binQuantities)
         case .rcFilter:
             return synthesizeRCFilter(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .rlcBandpass:
+            return synthesizeRLCBandpass(params: params, allParts: allParts, binQuantities: binQuantities)
         case .npnAmplifier:
             return synthesizeNPNAmplifier(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .emitterFollower:
+            return synthesizeEmitterFollower(params: params, allParts: allParts, binQuantities: binQuantities)
         case .opampGain:
             return synthesizeOpAmpGain(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .opampBuffer:
+            return synthesizeOpAmpBuffer(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .opampSumming:
+            return synthesizeOpAmpSumming(params: params, allParts: allParts, binQuantities: binQuantities)
         }
     }
 
@@ -2509,11 +2806,11 @@ enum CircuitDesignWizardEngine {
         return prev[s2.count]
     }
 
-    private static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
+    static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
         min(hi, max(lo, v.isFinite ? v : lo))
     }
 
-    private static func posixNumber(_ v: Double) -> String {
+    static func posixNumber(_ v: Double) -> String {
         String(format: "%.6g", locale: Locale(identifier: "en_US_POSIX"), v)
     }
 
@@ -2549,7 +2846,7 @@ enum CircuitDesignWizardEngine {
         return out
     }
 
-    private static func pickStandardResistor(
+    static func pickStandardResistor(
         near target: Double,
         minOhms: Double,
         maxOhms: Double,
@@ -2573,7 +2870,7 @@ enum CircuitDesignWizardEngine {
         return pool.min(by: { abs(log10($0 / clamped)) < abs(log10($1 / clamped)) }) ?? clamped
     }
 
-    private static func matchRealPart(
+    static func matchRealPart(
         kind: String,
         targetValue: Double?,
         minPowerW: Double,
@@ -2628,7 +2925,7 @@ enum CircuitDesignWizardEngine {
         return best
     }
 
-    private static func makePart(
+    static func makePart(
         id: String,
         kind: String,
         roleTitle: String,
@@ -2640,6 +2937,7 @@ enum CircuitDesignWizardEngine {
         rotationDeg: Int = 0,
         switchClosed: Bool? = nil,
         wiperPosition: Double? = nil,
+        photodiodeLightUW: Double? = nil,
         sineConfig: (ampV: Double, offsetV: Double, freqHz: Double)? = nil,
         pulseConfig: (highV: Double, lowV: Double, freqHz: Double, dutyPct: Double)? = nil,
         realPart: RealPartSpec? = nil,
@@ -2666,6 +2964,7 @@ enum CircuitDesignWizardEngine {
             rotationDeg: rotationDeg,
             switchClosed: switchClosed,
             wiperPosition: wiperPosition,
+            photodiodeLightUW: photodiodeLightUW,
             sineConfig: sineConfig,
             pulseConfig: pulseConfig,
             matchedRealPart: realPart,

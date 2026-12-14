@@ -1432,6 +1432,12 @@ final class WorkbenchStore: ObservableObject {
                     "position": .number(min(1.0, max(0.0, wiper)))
                 ], silentError: true)
             }
+            if let lightUW = part.photodiodeLightUW {
+                _ = await runCommand("photodiode.light.set", params: [
+                    "id": .string(cid),
+                    "incident_light_uw": .number(max(0.0, lightUW))
+                ], silentError: true)
+            }
         }
 
         func remapTerminal(_ ref: String) -> String {
@@ -2516,8 +2522,32 @@ final class WorkbenchStore: ObservableObject {
                 ], silentError: true)
             }
 
-            // 5. Thermal self-heating model (clamped to ELab thermal.go bounds; alpha only on resistors)
+            // 5. Thermal model (clamped to ELab thermal.go bounds; alpha only on resistors)
+            // Respect ELab's 8-capacitor network budget: each self_heating component adds 1 thermal pole capacitor.
             if let th = part.simulation.thermal, ["resistor", "diode", "npn", "pnp"].contains(comp.kind) {
+                let allComps: [ComponentModel] = snapshot?.components ?? []
+                let usedCapSlots: Int = allComps.reduce(0) { acc, c in
+                    var n = acc
+                    if c.kind == "capacitor" || c.kind == "battery" || c.kind == "piezo" || c.kind == "dc-motor" {
+                        n += 1
+                    }
+                    if c.id != cid, c.thermal?["self_heating"]?.boolValue == true {
+                        n += 1
+                    }
+                    if c.kind == "opamp" {
+                        // Reserve 1 cap slot for opamp dynamics (configured now or later in batch assignment)
+                        n += 1
+                    }
+                    if c.kind == "photodiode", (c.device?["photo"]?["capacitance_f"]?.doubleValue ?? 0) > 0 {
+                        n += 1
+                    }
+                    if c.kind == "npn" || c.kind == "pnp" {
+                        if (c.device?["bipolar"]?["cbe_f"]?.doubleValue ?? 0) > 0 { n += 1 }
+                        if (c.device?["bipolar"]?["cbc_f"]?.doubleValue ?? 0) > 0 { n += 1 }
+                    }
+                    return n
+                }
+                let allowSelfHeating = (usedCapSlots + 1) <= 8
                 let rth = min(max(th.rthJAKPerW, 0.1), 2000.0)
                 let cth = min(max(th.cthJPerK, 0.001), 10.0)
                 let alpha = comp.kind == "resistor" ? min(max(th.alphaPerK, -0.005), 0.005) : 0.0
@@ -2527,7 +2557,7 @@ final class WorkbenchStore: ObservableObject {
                     "parameters": .object([
                         "version": .string("elab.electrothermal.v1"),
                         "ambient_c": .number(25.0),
-                        "self_heating": .bool(true),
+                        "self_heating": .bool(allowSelfHeating),
                         "thermal_resistance_k_per_w": .number(rth),
                         "thermal_capacitance_j_per_k": .number(cth),
                         "resistance_coefficient_per_k": .number(alpha)
