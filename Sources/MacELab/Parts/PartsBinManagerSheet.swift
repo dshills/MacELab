@@ -550,7 +550,7 @@ struct PartsBinManagerSheet: View {
                             "\(entry?.quantityOnHand ?? 0) pcs",
                             value: Binding(
                                 get: { binStore.quantityInBin(partID: part.id) },
-                                set: { binStore.setBinEntry(partID: part.id, quantity: $0, location: entry?.locationLabel, notes: entry?.notes) }
+                                set: { binStore.setBinEntry(partID: part.id, quantity: $0, location: entry?.locationLabel, notes: entry?.notes, isFavorite: entry?.isFavorite) }
                             ),
                             in: 0...10_000,
                             step: 5
@@ -562,7 +562,7 @@ struct PartsBinManagerSheet: View {
                         "Bin / Book location (e.g. SMD Book #1, Tray B3)",
                         text: Binding(
                             get: { binStore.entry(for: part.id)?.locationLabel ?? "" },
-                            set: { binStore.setBinEntry(partID: part.id, quantity: max(binStore.quantityInBin(partID: part.id), 1), location: $0, notes: entry?.notes) }
+                            set: { binStore.setBinEntry(partID: part.id, quantity: binStore.quantityInBin(partID: part.id), location: $0, notes: entry?.notes, isFavorite: entry?.isFavorite) }
                         )
                     )
                     .textFieldStyle(.roundedBorder)

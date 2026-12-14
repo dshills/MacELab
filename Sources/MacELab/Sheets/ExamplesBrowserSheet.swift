@@ -328,19 +328,8 @@ struct ExamplesBrowserSheet: View {
 
                                                 HStack(spacing: 6) {
                                                     if isHovered, onOpenInNewTab != nil {
-                                                        Button {
-                                                            dismiss()
-                                                            store.loadExample(ex.id, title: ex.title)
-                                                        } label: {
-                                                            Text("Replace")
-                                                                .font(.system(size: 9.5, weight: .medium))
-                                                                .padding(.horizontal, 5.5)
-                                                                .padding(.vertical, 2)
-                                                                .background(palette.surfaceSubtle, in: Capsule())
-                                                                .foregroundStyle(.secondary)
-                                                        }
-                                                        .buttonStyle(.plain)
-                                                        .help("Replace current tab instead (⌥-click)")
+                                                        // Reserve horizontal space for the non-nested Replace overlay button
+                                                        Color.clear.frame(width: 48, height: 14)
                                                     }
 
                                                     HStack(spacing: 3) {
@@ -372,6 +361,25 @@ struct ExamplesBrowserSheet: View {
                                     .animation(.easeOut(duration: 0.14), value: isHovered)
                                 }
                                 .buttonStyle(.plain)
+                                .overlay(alignment: .bottomTrailing) {
+                                    if isHovered, onOpenInNewTab != nil {
+                                        Button {
+                                            dismiss()
+                                            store.loadExample(ex.id, title: ex.title)
+                                        } label: {
+                                            Text("Replace")
+                                                .font(.system(size: 9.5, weight: .medium))
+                                                .padding(.horizontal, 5.5)
+                                                .padding(.vertical, 2)
+                                                .background(palette.surfaceSubtle, in: Capsule())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Replace current tab instead (⌥-click)")
+                                        .padding(.trailing, 74)
+                                        .padding(.bottom, 10)
+                                    }
+                                }
                                 .onHover { inside in
                                     hoveredID = inside ? ex.id : (hoveredID == ex.id ? nil : hoveredID)
                                 }

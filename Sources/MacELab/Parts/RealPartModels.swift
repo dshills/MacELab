@@ -347,33 +347,32 @@ enum RealPartFitEvaluator {
         var details: [String] = []
         var worst: RealPartFitSeverity = .excellent
 
-        // Check live electrical stress from snapshot & netInfo
-        let powerW = netInfo.componentPowerW[component.id] ?? 0
+        // Check live electrical stress from snapshot & netInfo (component-local branch wires only)
+        var powerW = netInfo.componentPowerW[component.id] ?? 0
         var maxV = 0.0
         var maxI = 0.0
 
-        for term in component.terminals {
-            let ref = "\(component.id).\(term)"
-            if let net = netInfo.terminalToNet[ref], let i = netInfo.netPeakCurrentA[net] {
-                maxI = max(maxI, abs(i))
-            }
-        }
-        var termVoltages: [Double] = []
+        var termVoltageByTerminal: [String: Double] = [:]
         for wire in snapshot?.display?.wires ?? [] {
-            let touches = (wire.from?.hasPrefix("\(component.id).") == true) || (wire.to?.hasPrefix("\(component.id).") == true)
-            if touches {
-                if let v = wire.voltage, v.isFinite { termVoltages.append(v) }
-                if let i = wire.current, i.isFinite { maxI = max(maxI, abs(i)) }
+            for endpoint in [wire.from, wire.to].compactMap({ $0 }) {
+                if endpoint.hasPrefix("\(component.id).") {
+                    if let v = wire.voltage, v.isFinite { termVoltageByTerminal[endpoint] = v }
+                    if let i = wire.current, i.isFinite { maxI = max(maxI, abs(i)) }
+                }
             }
         }
-        if let lo = termVoltages.min(), let hi = termVoltages.max() {
-            maxV = max(abs(hi - lo), max(abs(lo), abs(hi)))
+        let termVoltages = Array(termVoltageByTerminal.values)
+        if termVoltages.count >= 2, let lo = termVoltages.min(), let hi = termVoltages.max() {
+            maxV = abs(hi - lo)
+        } else if let only = termVoltages.first {
+            maxV = abs(only)
         }
 
         // Fallback resistor current/power estimate if netInfo is light
         if component.kind == "resistor", let r = component.value, r > 0, powerW == 0, maxV > 0 {
             let estI = maxV / r
             maxI = max(maxI, estI)
+            powerW = (maxV * maxV) / r
         }
 
         var pRatio: Double?
@@ -392,7 +391,7 @@ enum RealPartFitEvaluator {
         }
 
         var vRatio: Double?
-        if let vMax = part.ratings.maxVoltageV, vMax > 0, maxV > 1e-4 {
+        if component.kind != "zener", let vMax = part.ratings.maxVoltageV, vMax > 0, maxV > 1e-4 {
             let r = maxV / vMax
             vRatio = r
             if r > 0.95 {

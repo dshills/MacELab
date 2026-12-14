@@ -264,6 +264,8 @@ struct FunctionGeneratorBenchView: View {
     @State private var dutyPercent: Double = 50.0
     @State private var lowV: Double = 0.0
     @State private var isMuted: Bool = false
+    @State private var mutedChannelIDs: Set<String> = []
+    @State private var preMuteAmplitudes: [String: Double] = [:]
     @State private var autoFitSampling: Bool = true
     @State private var pendingDispatchTask: Task<Void, Never>?
     @State private var isUserDragging: Bool = false
@@ -309,8 +311,14 @@ struct FunctionGeneratorBenchView: View {
         }
         .onAppear { syncFromActiveChannel(force: true) }
         .onChange(of: selectedChannelID) { _, _ in syncFromActiveChannel(force: true) }
-        .onChange(of: store.snapshot?.components.count ?? 0) { _, _ in
+        .onChange(of: activeChannel) { _, _ in
             if !isUserDragging { syncFromActiveChannel(force: false) }
+        }
+        .onChange(of: store.snapshot?.document.generation ?? 0) { _, _ in
+            mutedChannelIDs.removeAll()
+            preMuteAmplitudes.removeAll()
+            isMuted = false
+            syncFromActiveChannel(force: true)
         }
     }
 
@@ -365,8 +373,7 @@ struct FunctionGeneratorBenchView: View {
                 // Output ON/MUTE + Auto-Fit Sampling
                 HStack(spacing: 8) {
                     Button {
-                        isMuted.toggle()
-                        scheduleCommit(immediate: true)
+                        toggleMute(for: ch)
                     } label: {
                         HStack(spacing: 5) {
                             Circle()
@@ -450,8 +457,7 @@ struct FunctionGeneratorBenchView: View {
                 Spacer()
 
                 Button {
-                    isMuted.toggle()
-                    scheduleCommit(immediate: true)
+                    toggleMute(for: ch)
                 } label: {
                     Text(isMuted ? "MUTE" : "ON")
                         .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
@@ -487,7 +493,7 @@ struct FunctionGeneratorBenchView: View {
         .background(palette.instrumentBackground.opacity(0.96), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.accent.opacity(0.45), lineWidth: 1))
         .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
     }
 
     // MARK: - Sub-Controls
@@ -561,31 +567,34 @@ struct FunctionGeneratorBenchView: View {
 
     private func frequencyControlBlock(_ ch: FunctionGeneratorChannel, compact: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            let maxHz: Double = (ch.sourceKind == .idealPulse) ? 10_000.0 : 1_000.0
+            let maxNorm = FunctionGeneratorEngine.frequencyToNormalized(maxHz)
+
             HStack(spacing: 6) {
                 Text("FREQUENCY")
                     .font(.system(size: 9.5, weight: .bold))
                     .tracking(0.6)
                     .foregroundStyle(palette.instrumentMuted)
                 Spacer()
-                Text(EngineeringFormat.frequency(ch.frequencyHz))
+                Text(EngineeringFormat.frequency(min(ch.frequencyHz, maxHz)))
                     .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(palette.accent)
                 Button("÷2") {
-                    freqNorm = FunctionGeneratorEngine.frequencyToNormalized(ch.frequencyHz * 0.5)
+                    freqNorm = min(maxNorm, FunctionGeneratorEngine.frequencyToNormalized(max(0.5, ch.frequencyHz * 0.5)))
                     scheduleCommit(immediate: true)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
                 Button("×2") {
-                    freqNorm = FunctionGeneratorEngine.frequencyToNormalized(ch.frequencyHz * 2.0)
+                    freqNorm = min(maxNorm, FunctionGeneratorEngine.frequencyToNormalized(min(maxHz, ch.frequencyHz * 2.0)))
                     scheduleCommit(immediate: true)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
             }
 
-            Slider(value: $freqNorm, in: 0...1) { editing in
+            Slider(value: $freqNorm, in: 0...maxNorm) { editing in
                 isUserDragging = editing
                 if !editing { scheduleCommit(immediate: true) }
             }
@@ -594,11 +603,18 @@ struct FunctionGeneratorBenchView: View {
             }
             .controlSize(.small)
 
-            // Quick frequency presets
+            // Quick frequency presets (within ELab solver domain)
             HStack(spacing: 5) {
-                let presets: [(String, Double)] = compact
-                    ? [("10 Hz", 10), ("60 Hz", 60), ("440 Hz", 440), ("1 kHz", 1000), ("10 kHz", 10_000)]
-                    : [("1 Hz", 1), ("10 Hz", 10), ("60 Hz", 60), ("440 Hz", 440), ("1 kHz", 1000), ("5 kHz", 5000), ("10 kHz", 10_000)]
+                let presets: [(String, Double)] = {
+                    if ch.sourceKind == .idealPulse {
+                        return compact
+                            ? [("10 Hz", 10), ("60 Hz", 60), ("440 Hz", 440), ("1 kHz", 1000), ("5 kHz", 5000)]
+                            : [("1 Hz", 1), ("10 Hz", 10), ("60 Hz", 60), ("440 Hz", 440), ("1 kHz", 1000), ("5 kHz", 5000)]
+                    }
+                    return compact
+                        ? [("1 Hz", 1), ("10 Hz", 10), ("60 Hz", 60), ("440 Hz", 440), ("1 kHz", 1000)]
+                        : [("1 Hz", 1), ("10 Hz", 10), ("60 Hz", 60), ("200 Hz", 200), ("440 Hz", 440), ("1 kHz", 1000)]
+                }()
                 ForEach(presets, id: \.0) { label, hz in
                     let active = abs(ch.frequencyHz - hz) / max(1, hz) < 0.05
                     Button(label) {
@@ -621,8 +637,8 @@ struct FunctionGeneratorBenchView: View {
         switch ch.sourceKind {
         case .sine:
             HStack(spacing: 12) {
-                liveSliderField(title: "AMPLITUDE (Vpk)", display: EngineeringFormat.value(amplitudeV, unit: "V"), value: $amplitudeV, range: 0.05...20.0)
-                liveSliderField(title: "DC OFFSET", display: EngineeringFormat.value(offsetV, unit: "V"), value: $offsetV, range: -12.0...12.0)
+                liveSliderField(title: "AMPLITUDE (Vpk)", display: EngineeringFormat.value(amplitudeV, unit: "V"), value: $amplitudeV, range: 0.05...12.0)
+                liveSliderField(title: "DC OFFSET", display: EngineeringFormat.value(offsetV, unit: "V"), value: $offsetV, range: -10.0...10.0)
                 if !compact {
                     liveSliderField(title: "PHASE", display: "\(Int(phaseDeg.rounded()))°", value: $phaseDeg, range: 0...360)
                 }
@@ -630,7 +646,7 @@ struct FunctionGeneratorBenchView: View {
 
         case .idealPulse, .finitePulse:
             HStack(spacing: 12) {
-                liveSliderField(title: ch.sourceKind == .finitePulse ? "HIGH LEVEL" : "PEAK VOLTAGE", display: EngineeringFormat.value(amplitudeV, unit: "V"), value: $amplitudeV, range: 0.5...24.0)
+                liveSliderField(title: ch.sourceKind == .finitePulse ? "HIGH LEVEL" : "PEAK VOLTAGE", display: EngineeringFormat.value(amplitudeV, unit: "V"), value: $amplitudeV, range: 0.5...12.0)
                 liveSliderField(title: "DUTY CYCLE", display: "\(Int(dutyPercent.rounded()))%", value: $dutyPercent, range: 5...95)
                 if ch.sourceKind == .finitePulse && !compact {
                     liveSliderField(title: "LOW LEVEL", display: EngineeringFormat.value(lowV, unit: "V"), value: $lowV, range: -12.0...12.0)
@@ -639,12 +655,13 @@ struct FunctionGeneratorBenchView: View {
 
         case .dcSupply:
             VStack(alignment: .leading, spacing: 7) {
-                liveSliderField(title: "DC RAIL VOLTAGE", display: EngineeringFormat.value(amplitudeV, unit: "V"), value: $amplitudeV, range: 0.0...30.0)
+                liveSliderField(title: "DC RAIL VOLTAGE", display: EngineeringFormat.value(amplitudeV, unit: "V"), value: $amplitudeV, range: 0.0...12.0)
                 HStack(spacing: 5) {
-                    ForEach([3.3, 5.0, 9.0, 12.0, 15.0, 24.0], id: \.self) { v in
+                    ForEach([1.8, 3.3, 5.0, 9.0, 12.0], id: \.self) { v in
                         let active = abs(amplitudeV - v) < 0.05
-                        Button(String(format: v == 3.3 ? "%.1f V" : "%.0f V", v)) {
+                        Button(String(format: (v == 1.8 || v == 3.3) ? "%.1f V" : "%.0f V", v)) {
                             amplitudeV = v
+                            mutedChannelIDs.remove(ch.id)
                             isMuted = false
                             scheduleCommit(immediate: true)
                         }
@@ -723,14 +740,36 @@ struct FunctionGeneratorBenchView: View {
 
     // MARK: - Sync & Debounced Live ELab Dispatch
 
+    private func toggleMute(for ch: FunctionGeneratorChannel) {
+        if mutedChannelIDs.contains(ch.id) {
+            mutedChannelIDs.remove(ch.id)
+            if let saved = preMuteAmplitudes.removeValue(forKey: ch.id), saved > 0 {
+                amplitudeV = saved
+            }
+            isMuted = false
+        } else {
+            preMuteAmplitudes[ch.id] = amplitudeV
+            mutedChannelIDs.insert(ch.id)
+            isMuted = true
+        }
+        scheduleCommit(immediate: true)
+    }
+
     private func syncFromActiveChannel(force: Bool) {
         guard let ch = activeChannel else { return }
         if selectedChannelID != ch.id { selectedChannelID = ch.id }
+        let channelMuted = mutedChannelIDs.contains(ch.id)
+        isMuted = channelMuted
         if force || !isUserDragging {
             if ch.frequencyHz > 0 {
                 freqNorm = FunctionGeneratorEngine.frequencyToNormalized(ch.frequencyHz)
             }
-            amplitudeV = ch.amplitudeV
+            // Preserve pre-mute amplitude while this channel is muted so unmuting restores the original level
+            if channelMuted, let savedAmp = preMuteAmplitudes[ch.id] {
+                amplitudeV = savedAmp
+            } else {
+                amplitudeV = ch.amplitudeV
+            }
             offsetV = ch.offsetV
             phaseDeg = ch.phaseDeg
             dutyPercent = ch.dutyPercent
@@ -740,63 +779,74 @@ struct FunctionGeneratorBenchView: View {
 
     private func scheduleCommit(immediate: Bool) {
         guard let ch = liveDraftChannel else { return }
+        let muted = mutedChannelIDs.contains(ch.id)
         pendingDispatchTask?.cancel()
         pendingDispatchTask = Task {
             if !immediate {
                 try? await Task.sleep(nanoseconds: 95_000_000)
                 if Task.isCancelled { return }
             }
-            await applyChannelToEngine(ch, muted: isMuted, autoFit: autoFitSampling && immediate)
+            await applyChannelToEngine(ch, muted: muted, autoFit: autoFitSampling && immediate, silentError: !immediate)
         }
     }
 
-    private func applyChannelToEngine(_ ch: FunctionGeneratorChannel, muted: Bool, autoFit: Bool) async {
-        let effectiveAmp = muted ? 0.0 : ch.amplitudeV
+    private func applyChannelToEngine(_ ch: FunctionGeneratorChannel, muted: Bool, autoFit: Bool, silentError: Bool) async {
+        let clampedOffset = min(11.9, max(-11.9, ch.offsetV))
+        let maxSineAmp = max(0.0, 12.0 - abs(clampedOffset))
+        let effectiveAmp = muted ? 0.0 : min(12.0, max(0.0, ch.amplitudeV))
         switch ch.sourceKind {
         case .sine:
+            let safeFreq = min(1000.0, max(0.1, ch.frequencyHz))
+            let safeAmp = muted ? 0.0 : min(maxSineAmp, max(0.0, ch.amplitudeV))
             await store.runCommand("source.sine.set", params: [
                 "id": .string(ch.id),
                 "waveform": .object([
-                    "amplitude_v": .string(String(format: "%.4g V", effectiveAmp)),
-                    "offset_v": .string(String(format: "%.4g V", ch.offsetV)),
-                    "frequency_hz": .string(String(format: "%.4g Hz", ch.frequencyHz)),
+                    "amplitude_v": .string(String(format: "%.4g V", safeAmp)),
+                    "offset_v": .string(String(format: "%.4g V", clampedOffset)),
+                    "frequency_hz": .string(String(format: "%.4g Hz", safeFreq)),
                     "phase_degrees": .string(String(format: "%.1f", ch.phaseDeg))
                 ])
-            ], silentError: true)
+            ], silentError: silentError)
             if autoFit { store.fitSampling() }
 
         case .idealPulse:
+            let safeFreq = min(10_000.0, max(0.1, ch.frequencyHz))
             await store.runCommand("component.set", params: [
                 "id": .string(ch.id),
                 "value": .string(String(format: "%.4g V", effectiveAmp))
-            ], silentError: true)
+            ], silentError: silentError)
             await store.runCommand("simulation.pulse.timing.set", params: [
                 "id": .string(ch.id),
-                "frequency_hz": .string(String(format: "%.4g Hz", ch.frequencyHz)),
-                "duty_percent": .string(String(format: "%.1f", ch.dutyPercent))
-            ], silentError: true)
+                "frequency_hz": .string(String(format: "%.4g Hz", safeFreq)),
+                "duty_percent": .string(String(format: "%.1f", min(95.0, max(5.0, ch.dutyPercent))))
+            ], silentError: silentError)
             if autoFit { store.fitSampling() }
 
         case .finitePulse:
-            let dur = FunctionGeneratorEngine.pulseDurations(frequencyHz: ch.frequencyHz, dutyPercent: ch.dutyPercent)
+            let safeFreq = min(1000.0, max(0.1, ch.frequencyHz))
+            let dur = FunctionGeneratorEngine.pulseDurations(frequencyHz: safeFreq, dutyPercent: ch.dutyPercent)
+            let safeLow = min(12.0, max(-12.0, ch.lowV))
+            let safeHigh = muted ? safeLow : min(12.0, max(-12.0, ch.amplitudeV))
+            let safeRise = max(1e-6, min(ch.riseS, dur.highS * 0.45))
+            let safeFall = max(1e-6, min(ch.fallS, dur.lowS * 0.45))
             await store.runCommand("source.pulse.set", params: [
                 "id": .string(ch.id),
                 "waveform": .object([
-                    "high_v": .string(String(format: "%.4g V", muted ? ch.lowV : ch.amplitudeV)),
-                    "low_v": .string(String(format: "%.4g V", ch.lowV)),
+                    "high_v": .string(String(format: "%.4g V", safeHigh)),
+                    "low_v": .string(String(format: "%.4g V", safeLow)),
                     "high_s": .string(EngineeringFormat.time(dur.highS)),
                     "low_s": .string(EngineeringFormat.time(dur.lowS)),
-                    "rise_s": .string(EngineeringFormat.time(ch.riseS)),
-                    "fall_s": .string(EngineeringFormat.time(ch.fallS))
+                    "rise_s": .string(EngineeringFormat.time(safeRise)),
+                    "fall_s": .string(EngineeringFormat.time(safeFall))
                 ])
-            ], silentError: true)
+            ], silentError: silentError)
             if autoFit { store.fitSampling() }
 
         case .dcSupply:
             await store.runCommand("component.set", params: [
                 "id": .string(ch.id),
                 "value": .string(String(format: "%.4g V", effectiveAmp))
-            ], silentError: true)
+            ], silentError: silentError)
         }
     }
 }

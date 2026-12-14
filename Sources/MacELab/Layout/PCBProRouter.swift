@@ -156,6 +156,21 @@ enum PCB45Miter {
             }
         }
 
+        // Check foreign-net through-hole vias on all copper layers
+        for via in layout.vias where via.netID != netID {
+            let viaPt = PCBPointMM(x: via.xMM, y: via.yMM)
+            let req = (widthMM + via.outerMM) * 0.5 + clearance
+            if viaPt.x + req < pMinX || viaPt.x - req > pMaxX ||
+               viaPt.y + req < pMinY || viaPt.y - req > pMaxY {
+                continue
+            }
+            for i in 0..<(points.count - 1) {
+                if PCBAutoLayoutEngine.distToSegment(p: viaPt, a: points[i], b: points[i + 1]) < req {
+                    return true
+                }
+            }
+        }
+
         return false
     }
 
@@ -177,13 +192,19 @@ enum PCBAStarRouter {
     private static let viaCost: Float = 10.0
 
     private static func selectCellMM(layout: PCBLayout, snapshot: WorkbenchSnapshot) -> Double {
-        let compsByID = Dictionary(uniqueKeysWithValues: snapshot.components.map { ($0.id, $0) })
+        let compsByID = Dictionary(snapshot.components.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let hasFinePitchSMD = layout.placements.contains { pl in
-            guard pl.footprintStyle == .smd, let comp = compsByID[pl.componentID] else { return false }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: .smd)
-            return fp.pads.count >= 4 || comp.kind == "npn" || comp.kind == "pnp"
+            guard let comp = compsByID[pl.componentID] else { return false }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+            guard fp.style == .smd else { return false }
+            if fp.pads.count >= 3 { return true }
+            if fp.pads.count == 2 {
+                let d = hypot(fp.pads[0].xMM - fp.pads[1].xMM, fp.pads[0].yMM - fp.pads[1].yMM)
+                if d < 1.5 { return true }
+            }
+            return false
         }
-        return (hasFinePitchSMD && layout.widthMM <= 240.0 && layout.heightMM <= 180.0) ? 0.3175 : baseCellMM
+        return (hasFinePitchSMD && layout.widthMM <= 240.0 && layout.heightMM <= 176.0) ? 0.3175 : baseCellMM
     }
 
     private struct HeapNode {
@@ -373,12 +394,16 @@ enum PCBAStarRouter {
         }
 
         // Persistent Reusable Workspace + PathFinder Negotiated Congestion History Table across Passes 1..6!
-        let cellMM = selectCellMM(layout: clean, snapshot: snap)
+        var cellMM = selectCellMM(layout: clean, snapshot: snap)
         let isFinePitch = cellMM < 0.5
-        let maxGridW = isFinePitch ? 760 : 460
-        let maxGridH = isFinePitch ? 560 : 340
-        let gwEst = max(16, min(maxGridW, Int(ceil(clean.widthMM / cellMM)) + 1))
-        let ghEst = max(16, min(maxGridH, Int(ceil(clean.heightMM / cellMM)) + 1))
+        let maxGridW = isFinePitch ? 760 : 540
+        let maxGridH = isFinePitch ? 560 : 400
+        // Dynamically widen cellMM if board exceeds grid span so pads are never clamped into the border keepout
+        let minCellForW = clean.widthMM / Double(maxGridW - 3)
+        let minCellForH = clean.heightMM / Double(maxGridH - 3)
+        cellMM = max(cellMM, max(minCellForW, minCellForH))
+        let gwEst = max(16, min(maxGridW, Int(ceil(clean.widthMM / cellMM)) + 2))
+        let ghEst = max(16, min(maxGridH, Int(ceil(clean.heightMM / cellMM)) + 2))
         let numLayersEst = clean.stackup == .sixLayer ? 5 : (clean.stackup == .fourLayer ? 3 : 2)
         var workspace = RouterWorkspace(layerSize: gwEst * ghEst, numLayers: numLayersEst, hasDiffPairs: !topo.diffNetPairs.isEmpty)
         var padExtraMarginMM: [String: Double] = [:]
@@ -533,8 +558,8 @@ enum PCBAStarRouter {
             return v
         }
 
-        // Precompute maximum routed trace width across all airwires so clearance halos protect against worst-case power traces
-        var maxRoutedWidthMM = max(next.designRules.minTraceWidthMM, next.defaultTraceWidthMM)
+        // Precompute maximum routed trace/via width across all airwires so wideOwner halos protect both power traces and through-hole vias
+        var maxRoutedWidthMM = max(next.designRules.minViaOuterMM, max(next.designRules.minTraceWidthMM, next.defaultTraceWidthMM))
         for wire in airwires {
             let peakI = netInfo.netPeakCurrentA[wire.netID] ?? 0
             let isSwitchNode = (topo.switchNodeNetID == wire.netID)
@@ -917,7 +942,7 @@ enum PCBAStarRouter {
             let useDiffGuide = hasDiffGuide && diffMasterNid > 0
 
             // Execute hot A* search directly over raw UnsafeBufferPointers (eliminates Swift bounds/CoW checks in Debug & Release!)
-            let runSearch = { (ownerPtr: UnsafeBufferPointer<Int32>) in
+            func runSearch(_ ownerPtr: UnsafeBufferPointer<Int32>, _ viaClearPtr: UnsafeBufferPointer<Int32>) {
                 ws.treeCopper.withUnsafeBufferPointer { treePtr in
                     ws.emiCost.withUnsafeBufferPointer { emiPtr in
                         ws.histCost.withUnsafeBufferPointer { histPtr in
@@ -939,7 +964,8 @@ enum PCBAStarRouter {
                                                 let cy = rem / gw
                                                 let cx = rem - cy * gw
 
-                                                if (cx == fx && cy == fy && (fromMask & UInt8(1 << layer)) != 0) || treePtr[st] == nid {
+                                                let targetOwnedOK = (padCenterOwner[st] == nil || padCenterOwner[st] == nid)
+                                                if (cx == fx && cy == fy && (fromMask & UInt8(1 << layer)) != 0 && targetOwnedOK) || treePtr[st] == nid {
                                                     goalState = st
                                                     break
                                                 }
@@ -977,7 +1003,7 @@ enum PCBAStarRouter {
                                                     let nst = layerBase + ny * gw + nx
 
                                                     let cellOwner = ownerPtr[nst]
-                                                    let isTarget = (nx == fx && ny == fy) || (treePtr[nst] == nid)
+                                                    let isTarget = (nx == fx && ny == fy && (fromMask & UInt8(1 << layer)) != 0 && (padCenterOwner[nst] == nil || padCenterOwner[nst] == nid)) || (treePtr[nst] == nid)
                                                     if cellOwner != 0 && cellOwner != nid && !isTarget { continue }
                                                     if enforceIsoMoat && !isTarget {
                                                         let cellXMM = Double(nx) * cellMM
@@ -1012,10 +1038,20 @@ enum PCBAStarRouter {
 
                                                 let curCell2D = cy * gw + cx
                                                 let curH = steinerHeuristic(cx, cy)
-                                                for otherLayer in 0..<numLayers where otherLayer != layer {
-                                                    let vst = otherLayer * layerSize + curCell2D
-                                                    let viaCellOwner = ownerPtr[vst]
-                                                    if viaCellOwner == 0 || viaCellOwner == nid || treePtr[vst] == nid {
+                                                // Through-hole vias drill through ALL copper layers with diameter minViaOuterMM:
+                                                // require every layer at curCell2D to satisfy via clearance against foreign nets
+                                                var allLayersClearForVia = true
+                                                for checkLy in 0..<numLayers {
+                                                    let cst = checkLy * layerSize + curCell2D
+                                                    let cOwner = viaClearPtr[cst]
+                                                    if cOwner != 0 && cOwner != nid && treePtr[cst] != nid {
+                                                        allLayersClearForVia = false
+                                                        break
+                                                    }
+                                                }
+                                                if allLayersClearForVia {
+                                                    for otherLayer in 0..<numLayers where otherLayer != layer {
+                                                        let vst = otherLayer * layerSize + curCell2D
                                                         let candG = curG + passViaCost
                                                         if epochPtr[vst] != curEpoch || candG < gPtr[vst] {
                                                             epochPtr[vst] = curEpoch
@@ -1035,9 +1071,15 @@ enum PCBAStarRouter {
                 }
             }
             if useWideGrid {
-                ws.wideOwner.withUnsafeBufferPointer(runSearch)
+                ws.wideOwner.withUnsafeBufferPointer { widePtr in
+                    runSearch(widePtr, widePtr)
+                }
             } else {
-                ws.owner.withUnsafeBufferPointer(runSearch)
+                ws.owner.withUnsafeBufferPointer { ownerPtr in
+                    ws.wideOwner.withUnsafeBufferPointer { widePtr in
+                        runSearch(ownerPtr, widePtr)
+                    }
+                }
             }
 
             if goalState >= 0 {
@@ -1149,6 +1191,9 @@ enum PCBAStarRouter {
                         for vly in 0..<numLayers { ws.treeCopper[vly * layerSize + vgy * gw + vgx] = nid }
                         runLayer = ly
                         runPts = [viaPt]
+                        if idx == pathStates.count - 1 && hypot(endPoint.x - viaPt.x, endPoint.y - viaPt.y) > 0.02 {
+                            runPts.append(endPoint)
+                        }
                     } else {
                         runPts.append(pt)
                     }
@@ -1297,6 +1342,66 @@ enum PCBAStarRouter {
                                 let nx = hgx + dx
                                 guard nx >= 0 && nx < gw else { continue }
                                 ws.histCost[ly * layerSize + ny * gw + nx] += 2.4
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Post-pass exact DRC via-to-trace & via-to-via clearance audit (through-hole vias span ALL copper layers):
+        for (vIdx, via) in next.vias.enumerated() {
+            let vp = PCBPointMM(x: via.xMM, y: via.yMM)
+            let vRad = via.outerMM * 0.5
+            for (tIdx, tr) in next.traces.enumerated() where tr.netID != via.netID && tr.points.count >= 2 {
+                let reqDist = vRad + tr.widthMM * 0.5 + minClearance
+                let bb = traceAABBs[tIdx]
+                if vp.x + reqDist < bb.minX || vp.x - reqDist > bb.maxX ||
+                   vp.y + reqDist < bb.minY || vp.y - reqDist > bb.maxY {
+                    continue
+                }
+                var hit = false
+                for k in 0..<(tr.points.count - 1) {
+                    if PCBAutoLayoutEngine.distToSegment(p: vp, a: tr.points[k], b: tr.points[k + 1]) < reqDist {
+                        hit = true
+                        break
+                    }
+                }
+                if hit {
+                    clearanceViolationCount += 1
+                    violatingNets.insert(via.netID)
+                    violatingNets.insert(tr.netID)
+                    let (vgx, vgy) = toCell(vp)
+                    for ly in 0..<numLayers {
+                        for dy in -2...2 {
+                            let ny = vgy + dy
+                            guard ny >= 0 && ny < gh else { continue }
+                            for dx in -2...2 {
+                                let nx = vgx + dx
+                                guard nx >= 0 && nx < gw else { continue }
+                                ws.histCost[ly * layerSize + ny * gw + nx] += 2.6
+                            }
+                        }
+                    }
+                }
+            }
+            for j in (vIdx + 1)..<next.vias.count {
+                let v2 = next.vias[j]
+                guard v2.netID != via.netID else { continue }
+                let reqDist = vRad + v2.outerMM * 0.5 + minClearance
+                if hypot(via.xMM - v2.xMM, via.yMM - v2.yMM) < reqDist {
+                    clearanceViolationCount += 1
+                    violatingNets.insert(via.netID)
+                    violatingNets.insert(v2.netID)
+                    let mid = PCBPointMM(x: (via.xMM + v2.xMM) * 0.5, y: (via.yMM + v2.yMM) * 0.5)
+                    let (vgx, vgy) = toCell(mid)
+                    for ly in 0..<numLayers {
+                        for dy in -2...2 {
+                            let ny = vgy + dy
+                            guard ny >= 0 && ny < gh else { continue }
+                            for dx in -2...2 {
+                                let nx = vgx + dx
+                                guard nx >= 0 && nx < gw else { continue }
+                                ws.histCost[ly * layerSize + ny * gw + nx] += 2.6
                             }
                         }
                     }
@@ -1603,11 +1708,11 @@ enum PCBAStarRouter {
         netInfo: PhysicalNetInfo,
         padIndex: [PCB45Miter.IndexedPad]
     ) -> PCBLayout {
-        guard layout.groundPourEnabled, layout.stackup.hasDedicatedGroundPlane, let gndNet = netInfo.groundNetID else {
+        guard layout.groundPourEnabled, let gndNet = netInfo.groundNetID else {
             return layout
         }
         var result = layout
-        let compsByID = Dictionary(uniqueKeysWithValues: snapshot.components.map { ($0.id, $0) })
+        let compsByID = Dictionary(snapshot.components.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let edgeMargin = max(1.5, result.designRules.edgeClearanceMM)
         let viaDrill = result.designRules.minViaDrillMM
         let viaOuter = result.designRules.minViaOuterMM
@@ -1622,13 +1727,34 @@ enum PCBAStarRouter {
             guard let comp = compsByID[pl.componentID] else { continue }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             let targetLayer: PCBLayer = pl.side == .front ? .frontCopper : .backCopper
+            // On 2-layer boards the GND pour is on B.Cu, so back-side SMD pads already sit directly on the pour
+            if !result.stackup.hasDedicatedGroundPlane && pl.side == .back { continue }
 
             for pad in fp.pads where pad.isSMD {
                 guard netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"] == gndNet else { continue }
                 let padPt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
-                // Skip if a GND via already sits within 2.0 mm
-                if result.vias.contains(where: { $0.netID == gndNet && hypot($0.xMM - padPt.x, $0.yMM - padPt.y) < 2.0 }) {
+                // Skip if a same-net trace on this layer already connects this pad, or a GND via sits directly on it
+                if result.vias.contains(where: { $0.netID == gndNet && hypot($0.xMM - padPt.x, $0.yMM - padPt.y) < 0.45 }) {
                     continue
+                }
+                let alreadyRouted = result.traces.contains { tr in
+                    tr.netID == gndNet && tr.layer == targetLayer && tr.points.count >= 2 &&
+                    (0..<(tr.points.count - 1)).contains { k in
+                        PCBAutoLayoutEngine.distToSegment(p: padPt, a: tr.points[k], b: tr.points[k + 1]) < 0.45
+                    }
+                }
+                if alreadyRouted { continue }
+
+                // If a nearby GND via exists within 2.4 mm, try connecting a clean copper stub to it first
+                if let nearVia = result.vias
+                    .filter({ $0.netID == gndNet && hypot($0.xMM - padPt.x, $0.yMM - padPt.y) < 2.4 })
+                    .min(by: { hypot($0.xMM - padPt.x, $0.yMM - padPt.y) < hypot($1.xMM - padPt.x, $1.yMM - padPt.y) }) {
+                    let stub = [padPt, PCBPointMM(x: nearVia.xMM, y: nearVia.yMM)]
+                    if !PCB45Miter.hasClearanceConflict(points: stub, layer: targetLayer, widthMM: stubWidth, netID: gndNet, layout: result, snapshot: snapshot, padIndex: padIndex) {
+                        result.traces.append(PCBTrace(id: "TF\(traceSeq)", netID: gndNet, layer: targetLayer, widthMM: stubWidth, points: stub))
+                        traceSeq += 1
+                        continue
+                    }
                 }
                 let outX = padPt.x >= pl.xMM ? 1.0 : -1.0
                 let outY = padPt.y >= pl.yMM ? 1.0 : -1.0
@@ -1691,9 +1817,22 @@ enum PCBAStarRouter {
 
         let existingSignalVias = result.vias.filter { $0.purpose == .signal }
         var viaSeq = result.vias.count + 1
+        var traceSeq = result.traces.count + 1
         for via in existingSignalVias {
             let peakI = netInfo.netPeakCurrentA[via.netID] ?? 0
             guard peakI >= 0.55 else { continue }
+            let vPt = PCBPointMM(x: via.xMM, y: via.yMM)
+            // Find the actual copper layers carrying traces into this via so we bridge both layers
+            let connectedLayers = Array(Set(result.traces.compactMap { tr -> PCBLayer? in
+                guard tr.netID == via.netID, tr.points.count >= 2 else { return nil }
+                let touches = (0..<(tr.points.count - 1)).contains { k in
+                    PCBAutoLayoutEngine.distToSegment(p: vPt, a: tr.points[k], b: tr.points[k + 1]) < via.outerMM * 0.65 + tr.widthMM * 0.5
+                }
+                return touches ? tr.layer : nil
+            }))
+            guard !connectedLayers.isEmpty else { continue }
+            let bridgeWidth = max(result.designRules.minTraceWidthMM, min(0.60, via.outerMM * 0.75))
+
             let step = via.outerMM + minClear + 0.35
             let offsets = [(step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step)]
             let padReq = via.outerMM * 0.5 + minClear + 0.1
@@ -1724,9 +1863,19 @@ enum PCBAStarRouter {
                     }
                 }
                 if !blocked {
-                    result.vias.append(PCBVia(id: "VP\(viaSeq)", netID: via.netID, xMM: nx, yMM: ny, drillMM: via.drillMM, outerMM: via.outerMM, purpose: .signal))
-                    viaSeq += 1
-                    break
+                    let bridgePts = [vPt, nPt]
+                    let bridgeClear = connectedLayers.allSatisfy { ly in
+                        !PCB45Miter.hasClearanceConflict(points: bridgePts, layer: ly, widthMM: bridgeWidth, netID: via.netID, layout: result, snapshot: snapshot, padIndex: padIndex)
+                    }
+                    if bridgeClear {
+                        result.vias.append(PCBVia(id: "VP\(viaSeq)", netID: via.netID, xMM: nx, yMM: ny, drillMM: via.drillMM, outerMM: via.outerMM, purpose: .signal))
+                        viaSeq += 1
+                        for ly in connectedLayers {
+                            result.traces.append(PCBTrace(id: "TP\(traceSeq)", netID: via.netID, layer: ly, widthMM: bridgeWidth, points: bridgePts))
+                            traceSeq += 1
+                        }
+                        break
+                    }
                 }
             }
         }

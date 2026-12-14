@@ -130,14 +130,17 @@ enum SMDTopMarkingDecoder {
         guard ohms > 0 && ohms.isFinite else { return "—" }
         if ohms < 1.0 {
             let centi = Int((ohms * 100.0).rounded())
+            if centi >= 100 { return "1R0" }
             return String(format: "R%02d", centi)
         }
         if ohms < 10.0 {
             let tenths = Int((ohms * 10.0).rounded())
+            if tenths >= 100 { return "100" }
             return "\(tenths / 10)R\(tenths % 10)"
         }
-        let exp = Int(floor(log10(ohms))) - 1
-        let sig = Int((ohms / pow(10.0, Double(exp))).rounded())
+        var exp = Int(floor(log10(ohms))) - 1
+        var sig = Int((ohms / pow(10.0, Double(exp))).rounded())
+        if sig >= 100 { sig /= 10; exp += 1 }
         return "\(sig)\(max(0, exp))"
     }
 
@@ -145,25 +148,35 @@ enum SMDTopMarkingDecoder {
         guard ohms > 0 && ohms.isFinite else { return "—" }
         if ohms < 1.0 {
             let centi = Int((ohms * 100.0).rounded())
+            if centi >= 100 { return "1R00" }
             return String(format: "R%02d", centi)
         }
         if ohms < 100.0 {
             let tenths = Int((ohms * 10.0).rounded())
+            if tenths >= 1000 { return "1000" }
             return "\(tenths / 10)R\(tenths % 10)"
         }
-        let exp = Int(floor(log10(ohms))) - 2
-        let sig = Int((ohms / pow(10.0, Double(exp))).rounded())
+        var exp = Int(floor(log10(ohms))) - 2
+        var sig = Int((ohms / pow(10.0, Double(exp))).rounded())
+        if sig >= 1000 { sig /= 10; exp += 1 }
         return "\(sig)\(max(0, exp))"
     }
 
     static func inductorCode(henries: Double) -> String {
+        guard henries > 0 && henries.isFinite else { return "—" }
+        let nH = henries * 1e9
+        if nH < 100.0 {
+            return "\(max(1, Int(nH.rounded())))N"
+        }
         let uH = henries * 1e6
         if uH < 10.0 {
             let tenths = Int((uH * 10.0).rounded())
+            if tenths >= 100 { return "100" }
             return "\(tenths / 10)R\(tenths % 10)"
         }
-        let exp = Int(floor(log10(uH))) - 1
-        let sig = Int((uH / pow(10.0, Double(exp))).rounded())
+        var exp = Int(floor(log10(uH))) - 1
+        var sig = Int((uH / pow(10.0, Double(exp))).rounded())
+        if sig >= 100 { sig /= 10; exp += 1 }
         return "\(sig)\(max(0, exp))"
     }
 }
@@ -204,8 +217,8 @@ enum SMDAssemblyPlanBuilder {
         guard let snap = snapshot else {
             return SMDAssemblyPlan(side: side, groups: [], totalPartsOnSide: 0)
         }
-        let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
-        let partsByID = Dictionary(uniqueKeysWithValues: allParts.map { ($0.id, $0) })
+        let compsByID = Dictionary(snap.components.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let partsByID = Dictionary(allParts.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
         struct Key: Hashable {
             let mpnOrKind: String
@@ -234,7 +247,8 @@ enum SMDAssemblyPlanBuilder {
             totalCount += 1
             let rpID = assignedRealParts[comp.id] ?? pl.realPartID
             let rp = rpID.flatMap { partsByID[$0] }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+            let fp = rp.map { PhysicalFootprintLibrary.footprint(for: comp, realPart: $0) }
+                ?? PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             let pkgName = rp?.packageCode.rawValue ?? fp.name
             let valStr: String = {
                 if let v = comp.value, let u = comp.unit, !u.isEmpty {
@@ -336,20 +350,25 @@ enum SMDAssemblyHTMLExporter {
             allParts: allParts, binEntries: binEntries, side: .back
         )
         let allGroups = frontPlan.groups + backPlan.groups
-        let compsByID = Dictionary(uniqueKeysWithValues: (snapshot?.components ?? []).map { ($0.id, $0) })
+        let compsByID = Dictionary((snapshot?.components ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let partsByID = Dictionary(allParts.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
         func escHTML(_ s: String) -> String {
             s.replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
                 .replacingOccurrences(of: "\"", with: "&quot;")
+                .replacingOccurrences(of: "'", with: "&#39;")
         }
 
         // Build SVG elements for every footprint
         var svgParts = ""
         for pl in pcb.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+            let rpID = assignedRealParts[comp.id] ?? pl.realPartID
+            let rp = rpID.flatMap { partsByID[$0] }
+            let fp = rp.map { PhysicalFootprintLibrary.footprint(for: comp, realPart: $0) }
+                ?? PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             let isRot = (abs(pl.rotationDeg) % 180) == 90
             let bw = isRot ? fp.bodyHeightMM : fp.bodyWidthMM
             let bh = isRot ? fp.bodyWidthMM : fp.bodyHeightMM
@@ -383,8 +402,8 @@ enum SMDAssemblyHTMLExporter {
             let binBadge = grp.binLocation.map { "<span class=\"badge bin\">Bin: \(escHTML($0))</span>" } ?? ""
             rowsHTML += """
             <div class="row" data-ids="\(escHTML(idsCSV))" data-side="\(sideStr)" data-key="\(escHTML(grp.id))">
-              <label class="chk"><input type="checkbox" onchange="togglePlaced(this,'\(escHTML(grp.id))','\(escHTML(idsCSV))')"/></label>
-              <div class="meta" onclick="selectGroup(this.parentElement,'\(escHTML(idsCSV))')">
+              <label class="chk"><input type="checkbox" onchange="var r=this.closest('.row');togglePlaced(this,r.dataset.key,r.dataset.ids)"/></label>
+              <div class="meta" onclick="var r=this.closest('.row');selectGroup(r,r.dataset.ids)">
                 <div class="top"><strong>\(grp.componentIDs.count)&times; \(escHTML(grp.title))</strong> <span class="badge val">\(escHTML(grp.valueDisplay))</span> <span class="badge pkg">\(escHTML(grp.packageName))</span> \(binBadge)</div>
                 <div class="sub">Marking: <code>\(escHTML(grp.topMarking))</code> &middot; Refs: <code>\(escHTML(grp.componentIDs.joined(separator: ", ")))</code></div>
                 <div class="tip">\(escHTML(grp.orientationTip))</div>

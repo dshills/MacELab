@@ -193,6 +193,7 @@ enum SpiceModelParser {
             let normalized = line
                 .replacingOccurrences(of: "(", with: " ( ")
                 .replacingOccurrences(of: ")", with: " ) ")
+                .replacingOccurrences(of: ",", with: " ")
                 .replacingOccurrences(of: "=", with: " = ")
             let tokens = normalized.split(whereSeparator: \.isWhitespace).map(String.init)
             guard tokens.count >= 3, tokens[0].lowercased() == ".model" else { continue }
@@ -228,18 +229,31 @@ enum SpiceModelParser {
         let s = token.trimmingCharacters(in: CharacterSet(charactersIn: ",;() \t")).lowercased()
         if let direct = Double(s) { return direct }
 
-        // Check multi-char SPICE suffixes first ("meg") then single-char ("f","p","n","u","m","k","g","t")
-        let suffixes: [(String, Double)] = [
-            ("meg", 1e6), ("f", 1e-15), ("p", 1e-12), ("n", 1e-9),
-            ("u", 1e-6), ("µ", 1e-6), ("m", 1e-3), ("k", 1e3), ("g", 1e9), ("t", 1e12)
+        // Extract leading numeric mantissa (with optional scientific exponent) + SPICE scale prefix, ignoring trailing units (pF, ns, V, Ohm)
+        guard let re = try? NSRegularExpression(pattern: #"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(.*)$"#),
+              let match = re.firstMatch(in: s, range: NSRange(location: 0, length: (s as NSString).length)),
+              let rNum = Range(match.range(at: 1), in: s),
+              let rTail = Range(match.range(at: 2), in: s),
+              let base = Double(String(s[rNum])) else {
+            return nil
+        }
+        let tail = String(s[rTail]).trimmingCharacters(in: .whitespaces)
+        if tail.isEmpty { return base }
+
+        // Multi-char SPICE scale prefixes first ("meg", "mil"), then single-char ("f","p","n","u","µ","m","k","g","t")
+        let prefixes: [(String, Double)] = [
+            ("meg", 1e6), ("mil", 25.4e-6),
+            ("f", 1e-15), ("p", 1e-12), ("n", 1e-9), ("u", 1e-6), ("µ", 1e-6), ("μ", 1e-6),
+            ("m", 1e-3), ("k", 1e3), ("g", 1e9), ("t", 1e12)
         ]
-        for (suf, mult) in suffixes {
-            if s.hasSuffix(suf) {
-                let numPart = String(s.dropLast(suf.count))
-                if let base = Double(numPart) {
-                    return base * mult
-                }
+        for (pre, mult) in prefixes {
+            if tail.hasPrefix(pre) {
+                return base * mult
             }
+        }
+        // Bare unit without scale prefix (e.g. "40v", "0.2ohm", "100hz")
+        if ["v", "a", "w", "h", "s", "f", "ohm", "ohms", "hz"].contains(where: { tail.hasPrefix($0) }) {
+            return base
         }
         return nil
     }

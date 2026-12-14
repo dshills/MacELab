@@ -98,33 +98,54 @@ final class EngineProcessManager: ObservableObject {
         try process.run()
         childProcess = process
 
-        // Wait up to 12 seconds for startup JSON file
-        let deadline = Date().addingTimeInterval(12)
-        while Date() < deadline {
-            if !process.isRunning {
-                let reason = (try? String(contentsOf: logURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400) ?? ""
-                let exitDetail = process.terminationReason == .uncaughtSignal
-                    ? "killed by signal \(process.terminationStatus)"
-                    : "exit status \(process.terminationStatus)"
-                let suffix = reason.isEmpty ? "(\(exitDetail))" : "(\(exitDetail)): \(reason)"
-                throw NSError(domain: "MacELab.Engine", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "Simulation engine exited during startup \(suffix)"
-                ])
+        func cleanupFailedStartup() {
+            if process.isRunning {
+                process.terminate()
             }
-            if let data = try? Data(contentsOf: startupFile),
-               !data.isEmpty,
-               let info = try? JSONDecoder().decode(EngineLaunchInfo.self, from: data),
-               let url = URL(string: info.url) {
-                self.launchInfo = info
-                self.baseURL = url
-                self.isRunning = true
-                self.statusMessage = "Engine ready"
-                return url
+            if childProcess === process {
+                childProcess = nil
             }
-            try await Task.sleep(nanoseconds: 60_000_000)
+            try? logHandle?.close()
+            logHandle = nil
+            if let dir = self.tempDir {
+                try? FileManager.default.removeItem(at: dir)
+                self.tempDir = nil
+            }
         }
 
-        process.terminate()
+        // Wait up to 12 seconds for startup JSON file
+        let deadline = Date().addingTimeInterval(12)
+        do {
+            while Date() < deadline {
+                if !process.isRunning {
+                    let reason = (try? String(contentsOf: logURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400) ?? ""
+                    let exitDetail = process.terminationReason == .uncaughtSignal
+                        ? "killed by signal \(process.terminationStatus)"
+                        : "exit status \(process.terminationStatus)"
+                    let suffix = reason.isEmpty ? "(\(exitDetail))" : "(\(exitDetail)): \(reason)"
+                    cleanupFailedStartup()
+                    throw NSError(domain: "MacELab.Engine", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "Simulation engine exited during startup \(suffix)"
+                    ])
+                }
+                if let data = try? Data(contentsOf: startupFile),
+                   !data.isEmpty,
+                   let info = try? JSONDecoder().decode(EngineLaunchInfo.self, from: data),
+                   let url = URL(string: info.url) {
+                    self.launchInfo = info
+                    self.baseURL = url
+                    self.isRunning = true
+                    self.statusMessage = "Engine ready"
+                    return url
+                }
+                try await Task.sleep(nanoseconds: 60_000_000)
+            }
+        } catch {
+            cleanupFailedStartup()
+            throw error
+        }
+
+        cleanupFailedStartup()
         throw NSError(domain: "MacELab.Engine", code: 2, userInfo: [
             NSLocalizedDescriptionKey: "Timed out waiting for ELab engine to start."
         ])
@@ -134,34 +155,49 @@ final class EngineProcessManager: ObservableObject {
         guard !isShuttingDown else { return }
         isShuttingDown = true
 
-        if let info = launchInfo, let url = URL(string: info.url)?.appendingPathComponent("api/host/shutdown") {
+        var stopAccepted = false
+        if let info = launchInfo, let url = URL(string: info.url)?.appendingPathComponent("api/host/stop") {
             let semaphore = DispatchSemaphore(value: 0)
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue(info.token, forHTTPHeaderField: "X-ELab-Host-Token")
             request.setValue(info.instance, forHTTPHeaderField: "X-ELab-Host-Instance")
             request.timeoutInterval = 4
-            URLSession.shared.dataTask(with: request) { _, _, _ in
+            URLSession.shared.dataTask(with: request) { _, response, _ in
+                if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    stopAccepted = true
+                }
                 semaphore.signal()
             }.resume()
             _ = semaphore.wait(timeout: .now() + 3.5)
         }
 
         if let proc = childProcess, proc.isRunning {
-            proc.terminate()
-            let waitDeadline = Date().addingTimeInterval(2.0)
-            while proc.isRunning && Date() < waitDeadline {
-                Thread.sleep(forTimeInterval: 0.05)
+            if stopAccepted {
+                // Give checkpoint-and-stop up to 1.5s to exit cleanly before sending SIGTERM
+                let cleanDeadline = Date().addingTimeInterval(1.5)
+                while proc.isRunning && Date() < cleanDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
             }
             if proc.isRunning {
-                kill(proc.processIdentifier, SIGKILL)
+                proc.terminate()
+                let waitDeadline = Date().addingTimeInterval(2.0)
+                while proc.isRunning && Date() < waitDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                }
             }
         }
         childProcess = nil
         isRunning = false
         try? logHandle?.close()
+        logHandle = nil
         if let tempDir {
             try? FileManager.default.removeItem(at: tempDir)
+            self.tempDir = nil
         }
     }
 

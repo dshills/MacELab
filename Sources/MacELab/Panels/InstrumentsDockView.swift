@@ -147,7 +147,7 @@ struct InstrumentsDockView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.instrumentBackground)
         }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -380,11 +380,13 @@ private struct ScopeBenchView: View {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let loc):
-                            let leftPad: CGFloat = 58
-                            let rightPad: CGFloat = 58
-                            let plotW = max(1, geo.size.width - leftPad - rightPad)
-                            let norm = (loc.x - leftPad) / plotW
-                            hoverNormX = (norm >= 0 && norm <= 1) ? norm : nil
+                            if let domain = computeDomain(frame: frame) {
+                                let plotRect = makePlotRect(size: geo.size, domain: domain)
+                                let norm = (loc.x - plotRect.minX) / max(1, plotRect.width)
+                                hoverNormX = (norm >= 0 && norm <= 1) ? norm : nil
+                            } else {
+                                hoverNormX = nil
+                            }
                         case .ended:
                             hoverNormX = nil
                         }
@@ -737,7 +739,8 @@ private struct ScopeBenchView: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .frame(width: 22, height: 20)
+                .padding(.horizontal, title.count > 2 ? 7 : 0)
+                .frame(minWidth: 22, minHeight: 20)
                 .background(active ? palette.accent : Color.clear, in: RoundedRectangle(cornerRadius: 4))
                 .foregroundStyle(active ? .black : palette.instrumentMuted)
         }
@@ -881,6 +884,11 @@ private struct ScopeBenchView: View {
             context.stroke(zeroLine, with: .color(palette.instrumentGridZero), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
         }
 
+        let trigOffset: Double = {
+            if case .triggered(let tTrig, _) = frame.status, frame.isRelativeTime { return tTrig }
+            return 0
+        }()
+
         // Draw Reference Recording Ghost Overlay (when recording comparison overlay is active)
         if let overlayTraces = store.snapshot?.recording?.referenceOverlay?.scope.traces,
            store.isViewingRecording, !overlayTraces.isEmpty {
@@ -890,7 +898,7 @@ private struct ScopeBenchView: View {
                 let isCurrent = trace.probe.unit == "A"
                 let yLo = isCurrent ? domain.iMin : domain.vMin
                 let yHi = isCurrent ? domain.iMax : domain.vMax
-                let ghost = buildTracePath(points: trace.points, tMin: domain.tMin, tMax: domain.tMax, yLo: yLo, yHi: yHi, plotRect: plotRect)
+                let ghost = buildTracePath(points: trace.points, tMin: domain.tMin + trigOffset, tMax: domain.tMax + trigOffset, yLo: yLo, yHi: yHi, plotRect: plotRect)
                 context.stroke(ghost, with: .color(color.opacity(0.45)), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [6, 4]))
             }
         }
@@ -913,8 +921,8 @@ private struct ScopeBenchView: View {
                 }
             }
             if let settle = step.settlingDelayS {
-                let settleT = (step.settings?.startS ?? 0) + settle
-                let fx = (settleT - domain.tMin) / (domain.tMax - domain.tMin)
+                let settleT = (step.settings?.startS ?? 0) + settle - trigOffset
+                let fx = (settleT - domain.tMin) / max(1e-18, domain.tMax - domain.tMin)
                 if fx >= 0 && fx <= 1 {
                     let x = plotRect.minX + plotRect.width * CGFloat(fx)
                     var sl = Path()
@@ -1074,7 +1082,8 @@ private struct ScopeBenchView: View {
 
         // Recording current sample playhead
         if let rec = store.snapshot?.recording, rec.viewing {
-            let fx = (rec.time - domain.tMin) / (domain.tMax - domain.tMin)
+            let recT = rec.time - trigOffset
+            let fx = (recT - domain.tMin) / max(1e-18, domain.tMax - domain.tMin)
             if fx >= 0 && fx <= 1 {
                 let x = plotRect.minX + plotRect.width * CGFloat(fx)
                 var playhead = Path()
@@ -1111,10 +1120,12 @@ private struct ScopeBenchView: View {
         let bucketCount = max(120, Int(plotRect.width.rounded()))
 
         if points.count <= bucketCount * 2 {
-            for (idx, pt) in points.enumerated() {
+            var started = false
+            for pt in points {
+                guard pt.timeS.isFinite, pt.value.isFinite else { continue }
                 let sx = plotRect.minX + plotRect.width * CGFloat((pt.timeS - tMin) / dt)
                 let sy = plotRect.minY + plotRect.height * CGFloat((yHi - pt.value) / dy)
-                if idx == 0 { path.move(to: CGPoint(x: sx, y: sy)) } else { path.addLine(to: CGPoint(x: sx, y: sy)) }
+                if !started { path.move(to: CGPoint(x: sx, y: sy)); started = true } else { path.addLine(to: CGPoint(x: sx, y: sy)) }
             }
             return path
         }
@@ -1123,8 +1134,13 @@ private struct ScopeBenchView: View {
         var maxVal = [Double](repeating: -.infinity, count: bucketCount)
         var hasData = [Bool](repeating: false, count: bucketCount)
         let scale = Double(bucketCount - 1) / dt
+        let maxBucketD = Double(bucketCount - 1)
         for pt in points {
-            let b = max(0, min(bucketCount - 1, Int(((pt.timeS - tMin) * scale).rounded())))
+            guard pt.timeS.isFinite, pt.value.isFinite else { continue }
+            guard pt.timeS >= tMin - dt * 0.05 && pt.timeS <= tMax + dt * 0.05 else { continue }
+            let rawBucket = ((pt.timeS - tMin) * scale).rounded()
+            guard rawBucket.isFinite else { continue }
+            let b = Int(min(maxBucketD, max(0.0, rawBucket)))
             if !hasData[b] {
                 hasData[b] = true; minVal[b] = pt.value; maxVal[b] = pt.value
             } else {
@@ -2012,10 +2028,10 @@ private struct SpectrumBenchView: View {
         let bottomPad: CGFloat = 22
         let rect = CGRect(x: leftPad, y: topPad, width: max(10, size.width - leftPad - rightPad), height: max(10, size.height - topPad - bottomPad))
 
-        let maxF = max(1, bins.map(\.frequencyHz).max() ?? 1000)
-        let finiteDBs = bins.map(\.db).filter { $0 > -290 }
+        let maxF = max(1, bins.map(\.frequencyHz).filter(\.isFinite).max() ?? 1000)
+        let finiteDBs = bins.map(\.db).filter { $0.isFinite && $0 > -290 }
         let minDB = max(-120.0, (finiteDBs.min() ?? -100) - 8)
-        let maxDB = (finiteDBs.max() ?? 0) + 6
+        let maxDB = max(minDB + 12.0, (finiteDBs.max() ?? 0) + 6)
 
         var grid = Path()
         for i in 0...4 {
@@ -2023,8 +2039,9 @@ private struct SpectrumBenchView: View {
             grid.move(to: CGPoint(x: rect.minX, y: y))
             grid.addLine(to: CGPoint(x: rect.maxX, y: y))
             let db = maxDB - (maxDB - minDB) * Double(i) / 4
+            let dbInt = db.isFinite ? Int(min(1e6, max(-1e6, db.rounded()))) : 0
             context.draw(
-                Text("\(Int(db)) dB").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(palette.instrumentMuted),
+                Text("\(dbInt) dB").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(palette.instrumentMuted),
                 at: CGPoint(x: rect.minX - 6, y: y),
                 anchor: .trailing
             )
@@ -2551,15 +2568,17 @@ private struct SweepBenchView: View {
         context.stroke(path, with: .color(color.opacity(0.25)), style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
         context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
 
-        // Draw exact point cursor
-        if let idx = store.snapshot?.dcSweep?.cursor, idx >= 0, idx < sweepPoints.count {
-            let pt = sweepPoints[idx]
-            let sp = CGPoint(x: mapX(pt.x), y: mapY(pt.y))
-            var cl = Path()
-            cl.move(to: CGPoint(x: sp.x, y: rect.minY))
-            cl.addLine(to: CGPoint(x: sp.x, y: rect.maxY))
-            context.stroke(cl, with: .color(palette.accent), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-            context.fill(Path(ellipseIn: CGRect(x: sp.x - 4.5, y: sp.y - 4.5, width: 9, height: 9)), with: .color(palette.accent))
+        // Draw exact point cursor (indexed into unfiltered res.points to stay aligned with footer readout)
+        if let idx = store.snapshot?.dcSweep?.cursor, idx >= 0, idx < res.points.count {
+            let rawPt = res.points[idx]
+            if rawPt.input.isFinite, activeTraceIndex < rawPt.values.count, rawPt.values[activeTraceIndex].isFinite {
+                let sp = CGPoint(x: mapX(rawPt.input), y: mapY(rawPt.values[activeTraceIndex]))
+                var cl = Path()
+                cl.move(to: CGPoint(x: sp.x, y: rect.minY))
+                cl.addLine(to: CGPoint(x: sp.x, y: rect.maxY))
+                context.stroke(cl, with: .color(palette.accent), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+                context.fill(Path(ellipseIn: CGRect(x: sp.x - 4.5, y: sp.y - 4.5, width: 9, height: 9)), with: .color(palette.accent))
+            }
         }
     }
 
@@ -2570,12 +2589,18 @@ private struct SweepBenchView: View {
         let gainRect = CGRect(x: leftPad, y: topPad, width: plotW, height: totalH * 0.56)
         let phaseRect = CGRect(x: leftPad, y: gainRect.maxY + gap, width: plotW, height: totalH * 0.44)
 
-        let xs = res.points.map(\.input)
+        let xs = res.points.map(\.input).filter(\.isFinite)
         let isLog = res.spacing == "logarithmic" && (xs.min() ?? 0) > 0
         let xMin = xs.min() ?? 1, xMax = max(xMin + 1e-12, xs.max() ?? 1e5)
 
-        let gains = res.points.compactMap { $0.values.indices.contains(gainIdx) ? max(-120.0, $0.values[gainIdx]) : nil }
-        let phases = res.points.compactMap { $0.values.indices.contains(phaseIdx) ? $0.values[phaseIdx] : nil }
+        let gains = res.points.compactMap { pt -> Double? in
+            guard pt.values.indices.contains(gainIdx), pt.values[gainIdx].isFinite else { return nil }
+            return max(-120.0, pt.values[gainIdx])
+        }
+        let phases = res.points.compactMap { pt -> Double? in
+            guard pt.values.indices.contains(phaseIdx), pt.values[phaseIdx].isFinite else { return nil }
+            return pt.values[phaseIdx]
+        }
         let gMinRaw = gains.min() ?? -40, gMaxRaw = gains.max() ?? 10
         let gSpan = max(6.0, gMaxRaw - gMinRaw)
         let gMin = gMinRaw - gSpan * 0.12, gMax = gMaxRaw + gSpan * 0.12
@@ -2604,8 +2629,9 @@ private struct SweepBenchView: View {
             grid.move(to: CGPoint(x: gainRect.minX, y: gy))
             grid.addLine(to: CGPoint(x: gainRect.maxX, y: gy))
             let gVal = gMax - (gMax - gMin) * Double(i) / 2
+            let gInt = gVal.isFinite ? Int(min(1e6, max(-1e6, gVal.rounded()))) : 0
             context.draw(
-                Text("\(Int(gVal.rounded())) dB").font(.system(size: 9, design: .monospaced)).foregroundStyle(palette.instrumentMuted),
+                Text("\(gInt) dB").font(.system(size: 9, design: .monospaced)).foregroundStyle(palette.instrumentMuted),
                 at: CGPoint(x: leftPad - 5, y: gy),
                 anchor: .trailing
             )
@@ -2614,8 +2640,9 @@ private struct SweepBenchView: View {
             grid.move(to: CGPoint(x: phaseRect.minX, y: py))
             grid.addLine(to: CGPoint(x: phaseRect.maxX, y: py))
             let pVal = pMax - (pMax - pMin) * Double(i) / 2
+            let pInt = pVal.isFinite ? Int(min(1e6, max(-1e6, pVal.rounded()))) : 0
             context.draw(
-                Text("\(Int(pVal.rounded()))°").font(.system(size: 9, design: .monospaced)).foregroundStyle(palette.instrumentMuted),
+                Text("\(pInt)°").font(.system(size: 9, design: .monospaced)).foregroundStyle(palette.instrumentMuted),
                 at: CGPoint(x: leftPad - 5, y: py),
                 anchor: .trailing
             )
@@ -3106,10 +3133,16 @@ private struct ExperimentTestsBenchView: View {
             }
         }
         .padding(12)
-        .onAppear {
-            if selectedProbeID.isEmpty {
-                selectedProbeID = store.snapshot?.scope?.selected?.first ?? probes.first?.id ?? ""
-            }
+        .onAppear { syncSelectedProbe() }
+        .onChange(of: store.snapshot?.document.generation ?? 0) { _, _ in syncSelectedProbe() }
+        .onChange(of: probes.count) { _, _ in syncSelectedProbe() }
+    }
+
+    private func syncSelectedProbe() {
+        if selectedProbeID.isEmpty || !probes.contains(where: { $0.id == selectedProbeID }) {
+            selectedProbeID = store.snapshot?.scope?.selected?.first(where: { sid in probes.contains(where: { $0.id == sid }) })
+                ?? probes.first?.id
+                ?? ""
         }
     }
 

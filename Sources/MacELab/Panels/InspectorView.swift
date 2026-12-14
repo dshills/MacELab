@@ -102,7 +102,10 @@ private struct InspectTabContent: View {
                 syncFields(for: comp)
                 updateAutoDisclosure(for: comp)
             }
-            .onChange(of: comp.value) { _, _ in
+            .onChange(of: comp) { _, updated in
+                if syncedComponentID == updated.id { syncFields(for: updated) }
+            }
+            .onChange(of: store.snapshot?.pulseTimings) { _, _ in
                 if syncedComponentID == comp.id { syncFields(for: comp) }
             }
         } else if let wire = store.selectedWire {
@@ -529,7 +532,7 @@ private struct InspectTabContent: View {
         }
 
         // 5. Progressive Disclosure: Plot a Measurement
-        let probes = (store.snapshot?.scope?.available ?? []).filter { $0.id.contains(comp.id) }
+        let probes = (store.snapshot?.scope?.available ?? []).filter { store.componentID(forProbeID: $0.id) == comp.id }
         if !probes.isEmpty {
             let activeCount = probes.filter { store.activeScope?.selected?.contains($0.id) == true }.count
             Divider().opacity(0.6)

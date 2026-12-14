@@ -13,6 +13,7 @@ struct SchematicCanvasView: View {
 
     @State private var viewCenter = CGPoint(x: 0, y: 0)
     @State private var zoom: CGFloat = 1.0
+    @State private var lastMagnification: CGFloat = 1.0
     @State private var canvasSize: CGSize = CGSize(width: 900, height: 540)
 
     // Hover & drag interaction state
@@ -1156,7 +1157,7 @@ struct SchematicCanvasView: View {
                 }
             }
             Divider()
-            if let probes = store.snapshot?.scope?.available?.filter({ $0.id.contains(part.id) }), !probes.isEmpty {
+            if let probes = store.snapshot?.scope?.available?.filter({ store.componentID(forProbeID: $0.id) == part.id }), !probes.isEmpty {
                 Menu("Plot on Scope") {
                     ForEach(probes.prefix(6)) { probe in
                         let isOn = store.activeScope?.selected?.contains(probe.id) == true
@@ -1355,9 +1356,12 @@ struct SchematicCanvasView: View {
     private var magnificationGesture: some Gesture {
         MagnificationGesture()
             .onChanged { value in
-                // Relative gentle scaling
-                let delta = value > 1 ? 1.02 : 0.98
+                let delta = value / max(0.01, lastMagnification)
+                lastMagnification = value
                 applyZoom(factor: delta, anchorScreen: CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2), size: canvasSize)
+            }
+            .onEnded { _ in
+                lastMagnification = 1.0
             }
     }
 
@@ -1406,7 +1410,7 @@ struct SchematicCanvasView: View {
 
                 // Select tool drag handling
                 if movedPx > 3 {
-                    if draggingPinID == nil && draggingPartIDs.isEmpty && marqueeStartScreen == nil {
+                    if draggingPinID == nil && draggingPartIDs.isEmpty && marqueeStartScreen == nil && store.wireStartPin == nil {
                         if let pinned = hitTestPinnedReading(world: startWorld) {
                             draggingPinID = pinned.id
                             dragPinOriginalPos = pinned.definition.position
@@ -1432,7 +1436,9 @@ struct SchematicCanvasView: View {
                         }
                     }
 
-                    if !draggingPartIDs.isEmpty {
+                    if store.wireStartPin != nil {
+                        hoverWorldPoint = currentWorld
+                    } else if !draggingPartIDs.isEmpty {
                         let rawDelta = CGSize(
                             width: currentWorld.x - dragStartWorld.x,
                             height: currentWorld.y - dragStartWorld.y
@@ -1498,11 +1504,11 @@ struct SchematicCanvasView: View {
                         store.connectWire(from: startPin, to: endPin.ref)
                         return
                     }
-                    if movedPx > 6 && store.activeTool != .wire {
+                    if store.activeTool != .wire {
                         store.wireStartPin = nil
                         return
                     }
-                    if movedPx <= 6 && store.activeTool == .wire {
+                    if movedPx <= 6 {
                         if let pin = hitTestPin(world: endWorld), pin.ref != startPin {
                             store.connectWire(from: startPin, to: pin.ref)
                         }
@@ -2288,9 +2294,15 @@ struct SchematicCanvasView: View {
     }
 
     private func drawDropGhost(in context: inout GraphicsContext, size: CGSize) {
-        guard let kind = dropGhostKind,
-              let world = dropGhostWorld,
-              let paths = store.catalog?.symbols[kind] else { return }
+        guard let rawKind = dropGhostKind, let world = dropGhostWorld else { return }
+        let resolvedKind: String = {
+            if rawKind.hasPrefix("realpart:") {
+                let rpID = String(rawKind.dropFirst("realpart:".count))
+                return PartsBinStore.shared.part(id: rpID)?.compatibleKinds.first ?? "resistor"
+            }
+            return rawKind
+        }()
+        guard let paths = store.catalog?.symbols[resolvedKind] else { return }
         let snapped = CGPoint(x: (world.x / 10).rounded() * 10, y: (world.y / 10).rounded() * 10)
         let sp = worldToScreen(snapped, size: size)
         let r = 34 * zoom
@@ -2324,39 +2336,59 @@ private struct PartCanvasDropDelegate: DropDelegate {
     let onExit: () -> Void
     let onPerform: (String, CGPoint) -> Void
 
-    private static var lastKnownKind: String = "resistor"
+    private static var activeDragKind: String? = nil
 
     func dropEntered(info: DropInfo) {
+        Self.activeDragKind = nil
         extractKind(from: info) { kind in
-            Self.lastKnownKind = kind
-            onUpdate(kind, screenToWorld(info.location))
+            Self.activeDragKind = kind
+            if let kind {
+                onUpdate(kind, screenToWorld(info.location))
+            } else {
+                onExit()
+            }
         }
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        onUpdate(Self.lastKnownKind, screenToWorld(info.location))
-        return DropProposal(operation: .copy)
+        if let kind = Self.activeDragKind {
+            onUpdate(kind, screenToWorld(info.location))
+            return DropProposal(operation: .copy)
+        }
+        return DropProposal(operation: .forbidden)
     }
 
     func dropExited(info: DropInfo) {
+        Self.activeDragKind = nil
         onExit()
     }
 
     func performDrop(info: DropInfo) -> Bool {
         let loc = info.location
         let worldPt = screenToWorld(loc)
+        Self.activeDragKind = nil
         extractKind(from: info) { kind in
-            Self.lastKnownKind = kind
-            onPerform(kind, worldPt)
+            if let kind {
+                onPerform(kind, worldPt)
+            } else {
+                onExit()
+            }
         }
         return true
     }
 
-    private func extractKind(from info: DropInfo, completion: @escaping (String) -> Void) {
-        guard let provider = info.itemProviders(for: [.plainText]).first else { return }
+    private func extractKind(from info: DropInfo, completion: @escaping (String?) -> Void) {
+        guard let provider = info.itemProviders(for: [.plainText]).first else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
         provider.loadObject(ofClass: NSString.self) { item, _ in
-            guard let raw = item as? String, raw.hasPrefix("macelab-part:") else { return }
-            let kind = String(raw.dropFirst("macelab-part:".count))
+            let kind: String?
+            if let raw = item as? String, raw.hasPrefix("macelab-part:") {
+                kind = String(raw.dropFirst("macelab-part:".count))
+            } else {
+                kind = nil
+            }
             DispatchQueue.main.async {
                 completion(kind)
             }

@@ -97,9 +97,16 @@ enum OrderCSVImporter {
         }
 
         let headers = rows[0].map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
-        func col(_ candidates: [String]) -> Int? {
+        func col(_ candidates: [String], excluding: Set<Int> = []) -> Int? {
+            // Exact header match first
             for cand in candidates {
-                if let idx = headers.firstIndex(where: { $0 == cand || $0.contains(cand) }) {
+                if let idx = headers.enumerated().first(where: { !excluding.contains($0.offset) && $0.element == cand })?.offset {
+                    return idx
+                }
+            }
+            // Substring match second
+            for cand in candidates {
+                if let idx = headers.enumerated().first(where: { !excluding.contains($0.offset) && $0.element.contains(cand) })?.offset {
                     return idx
                 }
             }
@@ -107,12 +114,13 @@ enum OrderCSVImporter {
         }
 
         let mpnIdx = col(["manufacture part number", "manufacturer part number", "mfr. no", "mfr part", "mpn", "part number"])
-        let lcscIdx = col(["lcsc part", "lcsc"])
-        let qtyIdx = col(["order qty", "quantity", "qty", "in bin"])
-        let pkgIdx = col(["package", "footprint", "case"])
-        let mfgIdx = col(["manufacturer", "mfr"])
-        let descIdx = col(["description", "comment", "part"])
-        let locIdx = col(["location", "bin"])
+        let lcscIdx = col(["lcsc part #", "lcsc part", "lcsc"], excluding: Set([mpnIdx].compactMap { $0 }))
+        let usedIDCols = Set([mpnIdx, lcscIdx].compactMap { $0 })
+        let qtyIdx = col(["order qty", "quantity", "qty", "in bin"], excluding: usedIDCols)
+        let pkgIdx = col(["package", "footprint", "case"], excluding: usedIDCols)
+        let mfgIdx = col(["manufacturer", "mfr", "brand"], excluding: usedIDCols)
+        let descIdx = col(["description", "comment", "notes"], excluding: usedIDCols)
+        let locIdx = col(["location", "bin"], excluding: usedIDCols)
 
         guard mpnIdx != nil || lcscIdx != nil else {
             return OrderCSVImportSummary(matchedExistingCount: 0, createdCustomCount: 0, totalUnitsAdded: 0, skippedRows: rows.count - 1)
@@ -140,7 +148,7 @@ enum OrderCSVImporter {
             let rowLoc = locIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil }
             let finalLoc = (rowLoc?.isEmpty == false) ? rowLoc! : defaultLocation
 
-            // Try matching existing catalog + custom parts by exact MPN, LCSC C#, or MPN prefix
+            // Try matching existing catalog + custom parts by exact MPN, LCSC C#, or packaging-suffix extension
             let all = binStore.allParts
             let match: RealPartSpec? = {
                 if !mpn.isEmpty, let exact = all.first(where: { $0.mpn.caseInsensitiveCompare(mpn) == .orderedSame }) {
@@ -149,10 +157,15 @@ enum OrderCSVImporter {
                 if !lcsc.isEmpty, let byLCSC = all.first(where: { ($0.lcscCode ?? "").caseInsensitiveCompare(lcsc) == .orderedSame }) {
                     return byLCSC
                 }
-                if mpn.count >= 5, let byPrefix = all.first(where: {
-                    mpn.lowercased().hasPrefix($0.mpn.lowercased()) || $0.mpn.lowercased().hasPrefix(mpn.lowercased())
+                let lowerMPN = mpn.lowercased()
+                if lowerMPN.count >= 6, let bySuffix = all.first(where: { part in
+                    let cand = part.mpn.lowercased()
+                    guard cand.count >= 5, lowerMPN.hasPrefix(cand) else { return false }
+                    let tail = String(lowerMPN.dropFirst(cand.count))
+                    // Only match tape-and-reel packaging suffixes like "-TR", "/TR", "T1G", "R" (no digits that change value!)
+                    return !tail.isEmpty && tail.count <= 4 && !tail.contains(where: \.isNumber)
                 }) {
-                    return byPrefix
+                    return bySuffix
                 }
                 return nil
             }()
@@ -173,7 +186,7 @@ enum OrderCSVImporter {
                 let pkgRaw = pkgIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil } ?? ""
                 let mfgRaw = mfgIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil } ?? ""
                 let descRaw = descIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil } ?? ""
-                let pkg = inferPackage(from: pkgRaw + " " + descRaw + " " + mpn)
+                let pkg = inferPackage(from: pkgRaw) ?? inferPackage(from: descRaw + " " + mpn) ?? .r0805
                 let (cat, kinds) = inferCategoryAndKinds(from: descRaw + " " + mpn)
                 let slug = mpn.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
                 let spec = RealPartSpec(
@@ -186,7 +199,7 @@ enum OrderCSVImporter {
                     packageCode: pkg,
                     fixedValue: nil,
                     fixedUnit: nil,
-                    pinout: [],
+                    pinout: DatasheetSpecExtractor.defaultPinout(for: kinds.first ?? "resistor", package: pkg),
                     ratings: RealPartRatings(materialNote: "Imported Order Part"),
                     simulation: .none,
                     lcscCode: lcsc.isEmpty ? nil : lcsc,
@@ -211,44 +224,51 @@ enum OrderCSVImporter {
         )
     }
 
-    private static func inferPackage(from text: String) -> SMDPackageCode {
+    private static func matchesWord(_ pattern: String, in text: String) -> Bool {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return false }
+        return re.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
+    private static func inferPackage(from text: String) -> SMDPackageCode? {
         let u = text.uppercased()
-        if u.contains("0402") { return .r0402 }
-        if u.contains("0603") { return .r0603 }
-        if u.contains("0805") { return .r0805 }
-        if u.contains("1206") { return .r1206 }
-        if u.contains("2512") { return .r2512 }
-        if u.contains("SOD-323") || u.contains("SOD323") { return .sod323 }
-        if u.contains("SOD-123") || u.contains("SOD123") { return .sod123 }
-        if u.contains("SMB") { return .smb }
-        if u.contains("SMA") { return .sma }
-        if u.contains("SOT-23-5") || u.contains("SOT23-5") { return .sot23_5 }
-        if u.contains("SOT-223") || u.contains("SOT223") { return .sot223 }
-        if u.contains("SOT-23") || u.contains("SOT23") { return .sot23 }
-        if u.contains("TO-263") || u.contains("D2PAK") { return .d2pak }
-        if u.contains("TO-252") || u.contains("DPAK") { return .dpak }
-        if u.contains("TSSOP-8") || u.contains("TSSOP8") { return .tssop8 }
-        if u.contains("SOIC-16") || u.contains("SOP-16") { return .soic16 }
-        if u.contains("SOIC-14") || u.contains("SOP-14") { return .soic14 }
-        if u.contains("SOIC-8") || u.contains("SOP-8") { return .soic8 }
-        if u.contains("TO-220") { return .to220 }
-        if u.contains("TO-92") { return .to92 }
-        if u.contains("DIP-8") { return .dip8 }
-        return .r0805
+        if u.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+        if matchesWord(#"\bSOT-?23-?5\b"#, in: u) { return .sot23_5 }
+        if matchesWord(#"\bSOT-?223\b"#, in: u) { return .sot223 }
+        if matchesWord(#"\bSOT-?23\b"#, in: u) { return .sot23 }
+        if matchesWord(#"\b(?:TO-?263|D2PAK)\b"#, in: u) { return .d2pak }
+        if matchesWord(#"\b(?:TO-?252|DPAK)\b"#, in: u) { return .dpak }
+        if matchesWord(#"\bTSSOP-?8\b"#, in: u) { return .tssop8 }
+        if matchesWord(#"\b(?:SOIC|SOP)-?16\b"#, in: u) { return .soic16 }
+        if matchesWord(#"\b(?:SOIC|SOP)-?14\b"#, in: u) { return .soic14 }
+        if matchesWord(#"\b(?:SOIC|SOP)-?8\b"#, in: u) { return .soic8 }
+        if matchesWord(#"\bSOD-?323\b"#, in: u) { return .sod323 }
+        if matchesWord(#"\bSOD-?123\b"#, in: u) { return .sod123 }
+        if matchesWord(#"\bSMB\b|\bDO-?214AA\b"#, in: u) { return .smb }
+        if matchesWord(#"\bSMA\b|\bDO-?214AC\b"#, in: u) { return .sma }
+        if matchesWord(#"\bTO-?220\b"#, in: u) { return .to220 }
+        if matchesWord(#"\bTO-?92\b"#, in: u) { return .to92 }
+        if matchesWord(#"\bDIP-?8\b"#, in: u) { return .dip8 }
+        if matchesWord(#"\b0402\b"#, in: u) { return .r0402 }
+        if matchesWord(#"\b0603\b"#, in: u) { return .r0603 }
+        if matchesWord(#"\b0805\b"#, in: u) { return .r0805 }
+        if matchesWord(#"\b1206\b"#, in: u) { return .r1206 }
+        if matchesWord(#"\b2512\b"#, in: u) { return .r2512 }
+        return nil
     }
 
     private static func inferCategoryAndKinds(from text: String) -> (RealPartCategory, [String]) {
         let l = text.lowercased()
-        if l.contains("mosfet") || l.contains("nmos") { return (.mosfetJfet, ["nmos"]) }
-        if l.contains("pmos") { return (.mosfetJfet, ["pmos"]) }
-        if l.contains("pnp") { return (.bjt, ["pnp"]) }
-        if l.contains("npn") || l.contains("bjt") || l.contains("transistor") { return (.bjt, ["npn"]) }
-        if l.contains("opamp") || l.contains("op-amp") || l.contains("amplifier") { return (.opampAnalog, ["opamp"]) }
-        if l.contains("ldo") || l.contains("regulator") || l.contains("1117") { return (.regulator, ["ldo-regulator", "linear-regulator"]) }
+        if l.contains("p-channel") || l.contains("pmos") || l.contains("p-ch mosfet") { return (.mosfetJfet, ["pmos"]) }
+        if l.contains("mosfet") || l.contains("nmos") || l.contains("n-channel") { return (.mosfetJfet, ["nmos"]) }
+        if matchesWord(#"\bpnp\b"#, in: l) { return (.bjt, ["pnp"]) }
+        if matchesWord(#"\bnpn\b|\bbjt\b"#, in: l) || l.contains("transistor") { return (.bjt, ["npn"]) }
+        if l.contains("opamp") || l.contains("op-amp") || l.contains("operational amplifier") { return (.opampAnalog, ["opamp"]) }
+        if l.contains("comparator") { return (.opampAnalog, ["comparator"]) }
+        if matchesWord(#"\bldo\b"#, in: l) || l.contains("regulator") || l.contains("1117") { return (.regulator, ["ldo-regulator", "linear-regulator"]) }
         if l.contains("schottky") { return (.diode, ["schottky", "diode"]) }
         if l.contains("zener") { return (.diode, ["zener"]) }
         if l.contains("diode") || l.contains("rectifier") { return (.diode, ["diode"]) }
-        if l.contains("led") { return (.led, ["led"]) }
+        if matchesWord(#"\bled\b"#, in: l) || l.contains("light emitting") { return (.led, ["led"]) }
         if l.contains("inductor") || l.contains("choke") { return (.inductor, ["inductor"]) }
         if l.contains("cap") || l.contains("mlcc") || l.contains("x7r") || l.contains("c0g") { return (.capacitor, ["capacitor"]) }
         if l.contains("555") || l.contains("timer") { return (.logicTimer, ["timer555"]) }

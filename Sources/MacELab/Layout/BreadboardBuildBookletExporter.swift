@@ -111,7 +111,7 @@ enum BreadboardBuildBookletExporter {
         let colWidth: CGFloat = (pageRect.width - 88) * 0.5
         var colIdx = 0
         var colY = cursorY
-        let startColY = cursorY
+        var startColY = cursorY
         let maxY = pageRect.height - 46
 
         for step in plan.steps {
@@ -127,6 +127,7 @@ enum BreadboardBuildBookletExporter {
                     drawPageHeader(ctx, rect: pageRect, title: title, subtitle: "Step-by-Step Assembly Checklist (Continued)", pageNum: pageNum)
                     colIdx = 0
                     colY = 62
+                    startColY = 62
                 }
             }
             let x = 36 + CGFloat(colIdx) * (colWidth + 16)
@@ -146,7 +147,7 @@ enum BreadboardBuildBookletExporter {
                 drawPageHeader(ctx, rect: pageRect, title: title, subtitle: "Smart Bill of Materials (BOM) & Power Ratings", pageNum: pageNum)
                 bomStartY = 64
             }
-            drawBOMTable(ctx, x: 36, y: bomStartY, width: pageRect.width - 72, maxY: maxY, rows: bomRows)
+            drawBOMTable(ctx, pageRect: pageRect, title: title, pageNum: &pageNum, x: 36, y: bomStartY, width: pageRect.width - 72, maxY: maxY, rows: bomRows)
         }
 
         endPage(ctx)
@@ -334,7 +335,7 @@ enum BreadboardBuildBookletExporter {
     private static func drawWireCuttingRuler(_ ctx: CGContext, x: CGFloat, y: CGFloat, width: CGFloat, wireKit: [BreadboardWireKitItem]) {
         drawSectionTitle(ctx, "TRUE 1:1 JUMPER WIRE MEASURING RULER (0.1\" / 2.54 mm HOLE PITCH)", x: x, y: y)
         let ruleY = y + 26
-        let maxHoles = min(35, Int((width - 20) / ptPerPitch))
+        let maxHoles = min(38, Int((width - 20) / ptPerPitch))
 
         ctx.setStrokeColor(NSColor.black.cgColor)
         ctx.setLineWidth(1.0)
@@ -372,7 +373,8 @@ enum BreadboardBuildBookletExporter {
             ctx.fillEllipse(in: CGRect(x: x, y: barY + 4, width: 4, height: 4))
             ctx.fillEllipse(in: CGRect(x: x + barW, y: barY + 4, width: 4, height: 4))
 
-            let label = "\(item.count)× \(item.colorName)  ·  \(item.minHoles == item.maxHoles ? "\(item.minHoles) holes" : "\(item.minHoles)–\(item.maxHoles) holes")  (\(item.kitLengthLabel))"
+            let capNote = item.maxHoles > maxHoles ? " [bar capped at \(maxHoles)h]" : ""
+            let label = "\(item.count)× \(item.colorName)  ·  \(item.minHoles == item.maxHoles ? "\(item.minHoles) holes" : "\(item.minHoles)–\(item.maxHoles) holes")  (\(item.kitLengthLabel))\(capNote)"
             drawText(label, at: CGPoint(x: x + barW + 12, y: barY + 1), font: .monospacedSystemFont(ofSize: 8.5, weight: .medium), color: NSColor(white: 0.14, alpha: 1))
             barY += 17
         }
@@ -420,19 +422,30 @@ enum BreadboardBuildBookletExporter {
         }
     }
 
-    private static func drawBOMTable(_ ctx: CGContext, x: CGFloat, y: CGFloat, width: CGFloat, maxY: CGFloat, rows: [SmartBOMRow]) {
-        drawSectionTitle(ctx, "SMART BILL OF MATERIALS (BOM)", x: x, y: y)
-        var ry = y + 16
+    private static func drawBOMTable(_ ctx: CGContext, pageRect: CGRect, title: String, pageNum: inout Int, x: CGFloat, y: CGFloat, width: CGFloat, maxY: CGFloat, rows: [SmartBOMRow]) {
         let headers: [(String, CGFloat)] = [("QTY", 0), ("PARTS", 34), ("COMPONENT", 130), ("VALUE", 285), ("PACKAGE", 370), ("RATING / NOTES", 510)]
-        for (h, dx) in headers {
-            drawText(h, at: CGPoint(x: x + dx, y: ry), font: .monospacedSystemFont(ofSize: 7.8, weight: .bold), color: NSColor(white: 0.35, alpha: 1))
+        func drawTableHeader(at startY: CGFloat, continued: Bool) -> CGFloat {
+            drawSectionTitle(ctx, continued ? "SMART BILL OF MATERIALS (CONTINUED)" : "SMART BILL OF MATERIALS (BOM)", x: x, y: startY)
+            var hy = startY + 16
+            for (h, dx) in headers {
+                drawText(h, at: CGPoint(x: x + dx, y: hy), font: .monospacedSystemFont(ofSize: 7.8, weight: .bold), color: NSColor(white: 0.35, alpha: 1))
+            }
+            hy += 12
+            ctx.setStrokeColor(NSColor(white: 0.78, alpha: 1).cgColor); ctx.setLineWidth(0.7)
+            ctx.move(to: CGPoint(x: x, y: hy)); ctx.addLine(to: CGPoint(x: x + width, y: hy)); ctx.strokePath()
+            return hy + 4
         }
-        ry += 12
-        ctx.setStrokeColor(NSColor(white: 0.78, alpha: 1).cgColor); ctx.setLineWidth(0.7)
-        ctx.move(to: CGPoint(x: x, y: ry)); ctx.addLine(to: CGPoint(x: x + width, y: ry)); ctx.strokePath()
-        ry += 4
 
-        for row in rows where ry + 15 <= maxY {
+        var ry = drawTableHeader(at: y, continued: false)
+
+        for row in rows {
+            if ry + 15 > maxY {
+                endPage(ctx)
+                pageNum += 1
+                beginPage(ctx, rect: pageRect)
+                drawPageHeader(ctx, rect: pageRect, title: title, subtitle: "Smart Bill of Materials (BOM) — Continued", pageNum: pageNum)
+                ry = drawTableHeader(at: 64, continued: true)
+            }
             drawText("\(row.quantity)×", at: CGPoint(x: x, y: ry), font: .monospacedSystemFont(ofSize: 8, weight: .bold), color: NSColor(white: 0.12, alpha: 1))
             drawText(row.designators.joined(separator: ", "), at: CGPoint(x: x + 34, y: ry), font: .monospacedSystemFont(ofSize: 8, weight: .medium), color: NSColor(white: 0.15, alpha: 1))
             drawText(row.partName, at: CGPoint(x: x + 130, y: ry), font: .systemFont(ofSize: 8, weight: .regular), color: NSColor(white: 0.15, alpha: 1))

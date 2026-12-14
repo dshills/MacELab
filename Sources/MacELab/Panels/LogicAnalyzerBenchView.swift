@@ -70,22 +70,24 @@ struct LogicChannelResult: Identifiable, Equatable, Sendable {
     let glitchCount: Int
     let currentHigh: Bool
 
-    /// Returns digital logic state (true = HIGH, false = LOW) at any timestamp `t`.
+    /// Returns digital logic state (true = HIGH, false = LOW) at any timestamp `t` using half-open [startS, endS) intervals.
     func state(at timeS: Double) -> Bool {
         guard !segments.isEmpty else { return currentHigh }
+        if timeS < segments[0].startS { return segments[0].isHigh }
         var lo = 0, hi = segments.count - 1
         while lo <= hi {
             let mid = (lo + hi) / 2
             let seg = segments[mid]
+            let isLast = (mid == segments.count - 1)
             if timeS < seg.startS {
                 hi = mid - 1
-            } else if timeS > seg.endS {
+            } else if (!isLast && timeS >= seg.endS) || (isLast && timeS > seg.endS) {
                 lo = mid + 1
             } else {
                 return seg.isHigh
             }
         }
-        return timeS < segments[0].startS ? segments[0].isHigh : segments.last!.isHigh
+        return segments.last?.isHigh ?? currentHigh
     }
 }
 
@@ -326,7 +328,16 @@ enum LogicAnalyzerEngine {
                 cols.append(ch.state(at: t) ? "1" : "0")
             }
             if !bus.isEmpty {
-                let seg = bus.first(where: { t >= $0.startS && t <= $0.endS }) ?? bus.last
+                let seg: LogicBusSegment? = {
+                    if t < bus[0].startS { return bus.first }
+                    for (idx, b) in bus.enumerated() {
+                        let isLast = (idx == bus.count - 1)
+                        if t >= b.startS && (isLast ? t <= b.endS : t < b.endS) {
+                            return b
+                        }
+                    }
+                    return bus.last
+                }()
                 cols.append(seg?.formatted(radix: .hex) ?? "")
                 cols.append(seg.map { "\($0.value)" } ?? "")
             }
@@ -835,12 +846,17 @@ struct LogicAnalyzerBenchView: View {
             return
         }
         Task {
-            for id in ids {
-                if store.activeScope?.selected?.contains(id) != true {
-                    await store.runCommand("scope.probe.add", params: ["id": .string(id)], silentError: true)
-                }
+            var merged = store.activeScope?.selected ?? []
+            for id in ids where !merged.contains(id) {
+                merged.append(id)
             }
-            store.notify("Loaded \(ids.count) digital channels into Logic Analyzer")
+            if merged.count > 6 {
+                merged = Array(merged.suffix(6))
+            }
+            let cmd = store.isViewingRecording ? "recording.probes.set" : "scope.probes.set"
+            if await store.runCommand(cmd, params: ["ids": .array(merged.map { .string($0) })]) != nil {
+                store.notify("Loaded \(ids.count) digital channels into Logic Analyzer")
+            }
         }
     }
 

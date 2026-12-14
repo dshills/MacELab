@@ -155,7 +155,7 @@ enum LabReportExporter {
             ensureSpace(sweepH + 36)
             cursorY = drawSectionHeading("3. Sweep & Frequency Response", in: ctx, y: cursorY)
             let boxRect = CGRect(x: marginX, y: cursorY - sweepH, width: contentW, height: sweepH)
-            drawVectorSweepPlot(in: ctx, rect: boxRect, sweep: sweep)
+            drawVectorSweepPlot(in: ctx, rect: boxRect, sweep: sweep, selectedTraceID: snapshot?.dcSweep?.traceID)
             cursorY -= (sweepH + 16)
         }
 
@@ -288,17 +288,31 @@ enum LabReportExporter {
 
         let allTraces = frame.traces + (frame.mathTrace.map { [$0] } ?? [])
         var vMin = Double.infinity, vMax = -Double.infinity
+        var iMin = Double.infinity, iMax = -Double.infinity
+        var hasV = false, hasI = false
         for tr in allTraces {
-            for pt in tr.points {
-                vMin = min(vMin, pt.value); vMax = max(vMax, pt.value)
+            let isCurr = tr.probe.unit == "A"
+            for pt in tr.points where pt.timeS.isFinite && pt.value.isFinite {
+                if isCurr {
+                    hasI = true
+                    iMin = min(iMin, pt.value); iMax = max(iMax, pt.value)
+                } else {
+                    hasV = true
+                    vMin = min(vMin, pt.value); vMax = max(vMax, pt.value)
+                }
             }
         }
-        if !vMin.isFinite || !vMax.isFinite { vMin = -1; vMax = 1 }
-        let span = vMax - vMin
-        let pad = span > 1e-12 ? span * 0.14 : 0.5
-        vMin -= pad; vMax += pad
+        func paddedRange(_ lo: Double, _ hi: Double) -> (Double, Double) {
+            if !lo.isFinite || !hi.isFinite { return (-1, 1) }
+            let span = hi - lo
+            let pad = span > 1e-12 ? span * 0.14 : max(abs(lo) * 0.25, 0.5)
+            return (lo - pad, hi + pad)
+        }
+        (vMin, vMax) = paddedRange(vMin, vMax)
+        (iMin, iMax) = paddedRange(iMin, iMax)
 
-        let plotRect = CGRect(x: rect.minX + 54, y: rect.minY + 34, width: rect.width - 72, height: rect.height - 58)
+        let rightMargin: CGFloat = (hasV && hasI) ? 54 : 18
+        let plotRect = CGRect(x: rect.minX + 54, y: rect.minY + 34, width: max(20, rect.width - 54 - rightMargin), height: max(20, rect.height - 58))
 
         // Graticule grid
         ctx.setStrokeColor(NSColor(white: 1.0, alpha: 0.12).cgColor)
@@ -307,8 +321,17 @@ enum LabReportExporter {
             let y = plotRect.minY + plotRect.height * CGFloat(i) / 4.0
             ctx.move(to: CGPoint(x: plotRect.minX, y: y))
             ctx.addLine(to: CGPoint(x: plotRect.maxX, y: y))
-            let v = vMin + (vMax - vMin) * Double(i) / 4.0
-            drawText(EngineeringFormat.value(v, unit: frame.resolvedUnit, digits: 2), in: ctx, at: CGPoint(x: rect.minX + 8, y: y - 4), font: .monospacedSystemFont(ofSize: 7.5, weight: .regular), color: NSColor(white: 0.65, alpha: 1))
+            if hasV || !hasI {
+                let v = vMin + (vMax - vMin) * Double(i) / 4.0
+                drawText(EngineeringFormat.value(v, unit: "V", digits: 2), in: ctx, at: CGPoint(x: rect.minX + 8, y: y - 4), font: .monospacedSystemFont(ofSize: 7.5, weight: .regular), color: NSColor(white: 0.65, alpha: 1))
+            } else {
+                let cVal = iMin + (iMax - iMin) * Double(i) / 4.0
+                drawText(EngineeringFormat.value(cVal, unit: "A", digits: 2), in: ctx, at: CGPoint(x: rect.minX + 8, y: y - 4), font: .monospacedSystemFont(ofSize: 7.5, weight: .regular), color: NSColor(white: 0.65, alpha: 1))
+            }
+            if hasV && hasI {
+                let cVal = iMin + (iMax - iMin) * Double(i) / 4.0
+                drawText(EngineeringFormat.value(cVal, unit: "A", digits: 2), in: ctx, at: CGPoint(x: plotRect.maxX + 4, y: y - 4), font: .monospacedSystemFont(ofSize: 7.5, weight: .regular), color: NSColor(white: 0.65, alpha: 1))
+            }
         }
         for i in 0...5 {
             let x = plotRect.minX + plotRect.width * CGFloat(i) / 5.0
@@ -333,30 +356,41 @@ enum LabReportExporter {
             let c = brightPalette[idx % brightPalette.count]
             ctx.setStrokeColor(c.cgColor)
             ctx.setLineWidth(1.4)
-            for (pIdx, pt) in tr.points.enumerated() {
+            let isCurr = tr.probe.unit == "A"
+            let yLo = isCurr ? iMin : vMin
+            let yHi = isCurr ? iMax : vMax
+            var started = false
+            for pt in tr.points where pt.timeS.isFinite && pt.value.isFinite {
                 let fx = (pt.timeS - frame.tMin) / max(1e-18, frame.tMax - frame.tMin)
-                let fy = (pt.value - vMin) / max(1e-18, vMax - vMin)
+                let fy = (pt.value - yLo) / max(1e-18, yHi - yLo)
                 let sx = plotRect.minX + plotRect.width * CGFloat(fx)
                 let sy = plotRect.minY + plotRect.height * CGFloat(fy)
-                if pIdx == 0 { ctx.move(to: CGPoint(x: sx, y: sy)) } else { ctx.addLine(to: CGPoint(x: sx, y: sy)) }
+                if !started { ctx.move(to: CGPoint(x: sx, y: sy)); started = true } else { ctx.addLine(to: CGPoint(x: sx, y: sy)) }
             }
             ctx.strokePath()
         }
         if let mtr = frame.mathTrace, mtr.points.count >= 2 {
             ctx.setStrokeColor(NSColor(red: 0.86, green: 0.42, blue: 1.0, alpha: 1).cgColor)
             ctx.setLineWidth(1.5)
-            for (pIdx, pt) in mtr.points.enumerated() {
+            let isCurr = mtr.probe.unit == "A"
+            let yLo = isCurr ? iMin : vMin
+            let yHi = isCurr ? iMax : vMax
+            var started = false
+            for pt in mtr.points where pt.timeS.isFinite && pt.value.isFinite {
                 let fx = (pt.timeS - frame.tMin) / max(1e-18, frame.tMax - frame.tMin)
-                let fy = (pt.value - vMin) / max(1e-18, vMax - vMin)
+                let fy = (pt.value - yLo) / max(1e-18, yHi - yLo)
                 let sx = plotRect.minX + plotRect.width * CGFloat(fx)
                 let sy = plotRect.minY + plotRect.height * CGFloat(fy)
-                if pIdx == 0 { ctx.move(to: CGPoint(x: sx, y: sy)) } else { ctx.addLine(to: CGPoint(x: sx, y: sy)) }
+                if !started { ctx.move(to: CGPoint(x: sx, y: sy)); started = true } else { ctx.addLine(to: CGPoint(x: sx, y: sy)) }
             }
             ctx.strokePath()
         }
         // Trigger line if enabled
         if trigger.enabled {
-            let fy = (trigger.level - vMin) / max(1e-18, vMax - vMin)
+            let trigCurr = frame.resolvedUnit == "A" && hasI
+            let yLo = trigCurr ? iMin : vMin
+            let yHi = trigCurr ? iMax : vMax
+            let fy = (trigger.level - yLo) / max(1e-18, yHi - yLo)
             let ty = plotRect.minY + plotRect.height * CGFloat(fy)
             ctx.setStrokeColor(NSColor(red: 1.0, green: 0.72, blue: 0.16, alpha: 0.85).cgColor)
             ctx.setLineWidth(0.9)
@@ -395,13 +429,19 @@ enum LabReportExporter {
         }
     }
 
-    private static func drawVectorSweepPlot(in ctx: CGContext, rect: CGRect, sweep: SweepResultModel) {
+    private static func drawVectorSweepPlot(in ctx: CGContext, rect: CGRect, sweep: SweepResultModel, selectedTraceID: String? = nil) {
         fillRoundedRect(ctx, rect: rect, radius: 6, color: NSColor(white: 0.985, alpha: 1))
         strokeRoundedRect(ctx, rect: rect, radius: 6, color: NSColor(white: 0.82, alpha: 1), lineWidth: 0.8)
 
-        guard let firstProbe = sweep.probes.first else { return }
-        let xs = sweep.points.map(\.input)
-        let ys = sweep.points.compactMap { $0.values.first }
+        guard !sweep.probes.isEmpty else { return }
+        let probeIdx = selectedTraceID.flatMap { tid in sweep.probes.firstIndex(where: { $0.id == tid }) } ?? 0
+        let activeProbe = sweep.probes[probeIdx]
+        let finitePairs: [(x: Double, y: Double)] = sweep.points.compactMap { pt in
+            guard pt.input.isFinite, probeIdx < pt.values.count, pt.values[probeIdx].isFinite else { return nil }
+            return (pt.input, pt.values[probeIdx])
+        }
+        let xs = finitePairs.map(\.x)
+        let ys = finitePairs.map(\.y)
         guard let xMin = xs.min(), let xMax = xs.max(), let yMinRaw = ys.min(), let yMaxRaw = ys.max(), xMax > xMin else { return }
         let ySpan = max(1e-9, yMaxRaw - yMinRaw)
         let yMin = yMinRaw - ySpan * 0.12
@@ -416,26 +456,25 @@ enum LabReportExporter {
             ctx.move(to: CGPoint(x: plotRect.minX, y: y))
             ctx.addLine(to: CGPoint(x: plotRect.maxX, y: y))
             let val = yMin + (yMax - yMin) * Double(i) / 4.0
-            drawText(EngineeringFormat.value(val, unit: firstProbe.unit, digits: 2), in: ctx, at: CGPoint(x: rect.minX + 8, y: y - 4), font: .monospacedSystemFont(ofSize: 7.5, weight: .regular), color: NSColor(white: 0.35, alpha: 1))
+            drawText(EngineeringFormat.value(val, unit: activeProbe.unit, digits: 2), in: ctx, at: CGPoint(x: rect.minX + 8, y: y - 4), font: .monospacedSystemFont(ofSize: 7.5, weight: .regular), color: NSColor(white: 0.35, alpha: 1))
         }
         ctx.strokePath()
 
         ctx.setStrokeColor(plotColors[0].cgColor)
         ctx.setLineWidth(1.6)
         var started = false
-        for pt in sweep.points {
-            guard let v = pt.values.first, v.isFinite else { continue }
+        for pair in finitePairs {
             let fx: Double = isLog
-                ? (log10(max(1e-12, pt.input)) - log10(xMin)) / max(1e-12, log10(xMax) - log10(xMin))
-                : (pt.input - xMin) / (xMax - xMin)
-            let fy = (v - yMin) / max(1e-12, yMax - yMin)
+                ? (log10(max(1e-12, pair.x)) - log10(xMin)) / max(1e-12, log10(xMax) - log10(xMin))
+                : (pair.x - xMin) / (xMax - xMin)
+            let fy = (pair.y - yMin) / max(1e-12, yMax - yMin)
             let sx = plotRect.minX + plotRect.width * CGFloat(fx)
             let sy = plotRect.minY + plotRect.height * CGFloat(fy)
             if !started { ctx.move(to: CGPoint(x: sx, y: sy)); started = true } else { ctx.addLine(to: CGPoint(x: sx, y: sy)) }
         }
         ctx.strokePath()
 
-        drawText("\(firstProbe.label) vs \(sweep.target.componentID) \(sweep.target.parameter ?? "sweep")", in: ctx, at: CGPoint(x: rect.minX + 12, y: rect.maxY - 15), font: .systemFont(ofSize: 9, weight: .semibold), color: NSColor(white: 0.15, alpha: 1))
+        drawText("\(activeProbe.label) vs \(sweep.target.componentID) \(sweep.target.parameter ?? "sweep")", in: ctx, at: CGPoint(x: rect.minX + 12, y: rect.maxY - 15), font: .systemFont(ofSize: 9, weight: .semibold), color: NSColor(white: 0.15, alpha: 1))
     }
 
     // MARK: - Low-Level CoreGraphics Helpers

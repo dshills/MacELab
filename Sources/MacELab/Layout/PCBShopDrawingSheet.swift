@@ -476,7 +476,9 @@ struct PCBShopDrawingSheet: View {
         printInfo.isHorizontallyCentered = true
         printInfo.isVerticallyCentered = true
 
-        let scaleMode: PDFPrintScalingMode = options.scale == .oneToOne ? .pageScaleNone : .pageScaleDownToFit
+        let isActualOneToOne = options.scale == .oneToOne
+            && abs((rendered.vectorPages.first?.computedScaleRatio ?? 1.0) - 1.0) < 0.01
+        let scaleMode: PDFPrintScalingMode = isActualOneToOne ? .pageScaleNone : .pageScaleDownToFit
         if let op = pdfDoc.printOperation(for: printInfo, scalingMode: scaleMode, autoRotate: true) {
             op.showsPrintPanel = true
             op.showsProgressPanel = true

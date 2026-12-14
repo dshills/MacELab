@@ -113,7 +113,7 @@ enum CuratedRealPartLibrary {
 
         // 0805 1% 1/8W Yageo RC0805FR-07 series (JLCPCB Basic staples)
         let r0805Series: [(ohms: Double, code: String, lcsc: String)] = [
-            (10, "10R", "C17414"), (22, "22R", "C17560"), (47, "47R", "C17713"),
+            (10, "10R", "C17415"), (22, "22R", "C17560"), (47, "47R", "C17713"),
             (100, "100R", "C17408"), (150, "150R", "C17471"), (220, "220R", "C17557"),
             (330, "330R", "C17630"), (470, "470R", "C17710"), (680, "680R", "C17796"),
             (1_000, "1K", "C17513"), (1_500, "1K5", "C4310"), (2_200, "2K2", "C17520"),
@@ -178,7 +178,7 @@ enum CuratedRealPartLibrary {
 
         // 1206 1/4W Medium-Power SMD resistors
         let r1206Series: [(ohms: Double, code: String, lcsc: String)] = [
-            (1, "1R", "C25122"), (10, "10R", "C17902"), (47, "47R", "C17946"),
+            (1, "1R", "C25122"), (10, "10R", "C17903"), (47, "47R", "C17946"),
             (100, "100R", "C17901"), (220, "220R", "C17956"), (330, "330R", "C17992"),
             (470, "470R", "C17945"), (1_000, "1K", "C4410"), (2_200, "2K2", "C17936"),
             (4_700, "4K7", "C17935"), (10_000, "10K", "C17902")
@@ -414,7 +414,7 @@ enum CuratedRealPartLibrary {
                     diode: RealDiodePreset(saturationCurrentA: 1.4e-8, emissionCoeff: 1.98, seriesResistanceOhm: 0.042),
                     thermal: RealThermalPreset(rthJAKPerW: 95, cthJPerK: 0.025, alphaPerK: 0)
                 ),
-                lcscCode: "C2480", typicalUnitPriceUSD: 0.025, tags: ["JLCPCB Basic", "Rectifier", "SMA"], source: .bundled, catalogRevision: catalogRevision
+                lcscCode: "C2489", typicalUnitPriceUSD: 0.025, tags: ["JLCPCB Basic", "Rectifier", "SMA"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-dio-ss14", mpn: "SS14", manufacturer: "Vishay / MDD", category: .diode,
@@ -547,7 +547,7 @@ enum CuratedRealPartLibrary {
                     bipolar: RealBipolarPreset(forwardBeta: 180, reverseBeta: 3.5, saturationCurrentA: 1.4e-14, earlyVoltageV: 60, cbeF: 10e-12, cbcF: 4.5e-12),
                     thermal: RealThermalPreset(rthJAKPerW: 357, cthJPerK: 0.01, alphaPerK: 0)
                 ),
-                lcscCode: "C2145", typicalUnitPriceUSD: 0.018, tags: ["JLCPCB Basic", "SMD Staple", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
+                lcscCode: "C2146", typicalUnitPriceUSD: 0.018, tags: ["JLCPCB Basic", "SMD Staple", "SOT-23"], source: .bundled, catalogRevision: catalogRevision
             ),
             RealPartSpec(
                 id: "smd-bjt-mmbt2222a", mpn: "MMBT2222A", manufacturer: "ON Semiconductor", category: .bjt,
@@ -711,10 +711,17 @@ enum CuratedRealPartLibrary {
     private static func smdOpAmpsAndAnalog() -> [RealPartSpec] {
         let soic8OpAmp = [
             RealPartPinMapping(pinNumber: 1, terminalName: "out", label: "OUT A"),
-            RealPartPinMapping(pinNumber: 2, terminalName: "in_neg", label: "IN- A"),
-            RealPartPinMapping(pinNumber: 3, terminalName: "in_pos", label: "IN+ A"),
-            RealPartPinMapping(pinNumber: 4, terminalName: "v_neg", label: "V- / GND"),
-            RealPartPinMapping(pinNumber: 8, terminalName: "v_pos", label: "V+")
+            RealPartPinMapping(pinNumber: 2, terminalName: "inverting", label: "IN- A"),
+            RealPartPinMapping(pinNumber: 3, terminalName: "noninverting", label: "IN+ A"),
+            RealPartPinMapping(pinNumber: 4, terminalName: "vminus", label: "V- / GND"),
+            RealPartPinMapping(pinNumber: 8, terminalName: "vplus", label: "V+")
+        ]
+        let soic8Comparator = [
+            RealPartPinMapping(pinNumber: 1, terminalName: "out", label: "OUT A"),
+            RealPartPinMapping(pinNumber: 2, terminalName: "inverting", label: "IN- A"),
+            RealPartPinMapping(pinNumber: 3, terminalName: "noninverting", label: "IN+ A"),
+            RealPartPinMapping(pinNumber: 4, terminalName: "gnd", label: "GND"),
+            RealPartPinMapping(pinNumber: 8, terminalName: "vcc", label: "VCC")
         ]
         return [
             RealPartSpec(
@@ -760,7 +767,7 @@ enum CuratedRealPartLibrary {
             RealPartSpec(
                 id: "smd-ic-lm393dr", mpn: "LM393DR", manufacturer: "Texas Instruments", category: .opampAnalog,
                 compatibleKinds: ["comparator"], summary: "Dual open-collector voltage comparator (2–36 V) for threshold detectors & zero-crossing circuits.",
-                packageCode: .soic8, fixedValue: nil, fixedUnit: nil, pinout: soic8OpAmp,
+                packageCode: .soic8, fixedValue: nil, fixedUnit: nil, pinout: soic8Comparator,
                 ratings: RealPartRatings(maxVoltageV: 36, maxCurrentA: 0.02, maxPowerW: 0.5, rthJA: 120, maxTjC: 125, materialNote: "Dual Open-Collector Comparator"),
                 simulation: .none, lcscCode: "C7953", typicalUnitPriceUSD: 0.08, tags: ["JLCPCB Basic", "Comparator", "SOIC-8"], source: .bundled, catalogRevision: catalogRevision
             )
@@ -825,12 +832,12 @@ enum CuratedRealPartLibrary {
     private static func smdLogicAndTimers() -> [RealPartSpec] {
         let timer555Pins = [
             RealPartPinMapping(pinNumber: 1, terminalName: "gnd", label: "GND"),
-            RealPartPinMapping(pinNumber: 2, terminalName: "trig", label: "TRIG"),
+            RealPartPinMapping(pinNumber: 2, terminalName: "trigger", label: "TRIG"),
             RealPartPinMapping(pinNumber: 3, terminalName: "out", label: "OUT"),
             RealPartPinMapping(pinNumber: 4, terminalName: "reset", label: "RST"),
-            RealPartPinMapping(pinNumber: 5, terminalName: "ctrl", label: "CTRL"),
-            RealPartPinMapping(pinNumber: 6, terminalName: "thresh", label: "THRES"),
-            RealPartPinMapping(pinNumber: 7, terminalName: "disch", label: "DISCH"),
+            RealPartPinMapping(pinNumber: 5, terminalName: "control", label: "CTRL"),
+            RealPartPinMapping(pinNumber: 6, terminalName: "threshold", label: "THRES"),
+            RealPartPinMapping(pinNumber: 7, terminalName: "discharge", label: "DISCH"),
             RealPartPinMapping(pinNumber: 8, terminalName: "vcc", label: "VCC")
         ]
         return [
@@ -1114,7 +1121,7 @@ final class PartsBinStore: ObservableObject {
     func exportBinCSV() -> String {
         func esc(_ s: String) -> String { "\"\(s.replacingOccurrences(of: "\"", with: "\"\""))\"" }
         var lines = ["MPN,Manufacturer,LCSC Part #,Package,Category,Quantity,Location,Notes"]
-        let partsByID = Dictionary(uniqueKeysWithValues: allParts.map { ($0.id, $0) })
+        let partsByID = Dictionary(allParts.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let sortedEntries = binEntries.values.filter { $0.quantityOnHand > 0 }.sorted {
             (partsByID[$0.partID]?.mpn ?? $0.partID) < (partsByID[$1.partID]?.mpn ?? $1.partID)
         }
@@ -1164,21 +1171,21 @@ final class PartsBinStore: ObservableObject {
 
     func setBinEntry(partID: String, quantity: Int, location: String? = nil, notes: String? = nil, isFavorite: Bool? = nil) {
         let clamped = max(0, quantity)
-        if clamped == 0 && (location?.isEmpty ?? true) && (notes?.isEmpty ?? true) && (isFavorite != true) {
+        let prev = binEntries[partID]
+        let finalLoc = location ?? prev?.locationLabel ?? ""
+        let finalNotes = notes ?? prev?.notes ?? ""
+        let finalFav = isFavorite ?? prev?.isFavorite ?? false
+
+        if clamped == 0 && finalLoc.isEmpty && finalNotes.isEmpty && !finalFav {
             binEntries.removeValue(forKey: partID)
         } else {
-            var existing = binEntries[partID] ?? PartsBinEntry(
+            binEntries[partID] = PartsBinEntry(
                 partID: partID,
-                quantityOnHand: 0,
-                locationLabel: "",
-                notes: "",
-                isFavorite: false
+                quantityOnHand: clamped,
+                locationLabel: finalLoc,
+                notes: finalNotes,
+                isFavorite: finalFav
             )
-            existing.quantityOnHand = clamped
-            if let location { existing.locationLabel = location }
-            if let notes { existing.notes = notes }
-            if let isFavorite { existing.isFavorite = isFavorite }
-            binEntries[partID] = existing
         }
         saveBin()
     }
@@ -1227,11 +1234,11 @@ final class PartsBinStore: ObservableObject {
         saveBin()
     }
 
-    func addCustomPart(_ part: RealPartSpec, addToBinQty: Int = 0, location: String = "Custom Drawer") {
+    func addCustomPart(_ part: RealPartSpec, addToBinQty: Int = 0, location: String = "Custom Drawer", syncZeroQuantity: Bool = false) {
         customParts.removeAll(where: { $0.id == part.id })
         customParts.append(part)
         saveCustomParts()
-        if addToBinQty > 0 {
+        if addToBinQty > 0 || syncZeroQuantity {
             setBinEntry(partID: part.id, quantity: addToBinQty, location: location)
         }
     }
@@ -1250,13 +1257,38 @@ final class PartsBinStore: ObservableObject {
         return try encoder.encode(customParts)
     }
 
-    /// Imports custom parts from a MacELab JSON library file (merges by part ID) and returns the count imported.
+    /// Imports custom parts from a MacELab JSON library file (merges by part ID, avoiding bundled ID collisions) and returns the count imported.
     @discardableResult
     func importCustomPartsJSON(_ data: Data) throws -> Int {
         let decoded = try JSONDecoder().decode([RealPartSpec].self, from: data)
-        for part in decoded {
-            customParts.removeAll(where: { $0.id == part.id })
-            customParts.append(part)
+        let bundledIDs = Set(CuratedRealPartLibrary.allBundledParts.map(\.id))
+        for rawPart in decoded {
+            let safePart: RealPartSpec
+            if bundledIDs.contains(rawPart.id) {
+                safePart = RealPartSpec(
+                    id: "custom-import-\(rawPart.id)",
+                    mpn: rawPart.mpn,
+                    manufacturer: rawPart.manufacturer,
+                    category: rawPart.category,
+                    compatibleKinds: rawPart.compatibleKinds,
+                    summary: rawPart.summary,
+                    packageCode: rawPart.packageCode,
+                    fixedValue: rawPart.fixedValue,
+                    fixedUnit: rawPart.fixedUnit,
+                    pinout: rawPart.pinout,
+                    ratings: rawPart.ratings,
+                    simulation: rawPart.simulation,
+                    lcscCode: rawPart.lcscCode,
+                    typicalUnitPriceUSD: rawPart.typicalUnitPriceUSD,
+                    tags: rawPart.tags,
+                    source: .custom,
+                    catalogRevision: rawPart.catalogRevision
+                )
+            } else {
+                safePart = rawPart
+            }
+            customParts.removeAll(where: { $0.id == safePart.id })
+            customParts.append(safePart)
         }
         saveCustomParts()
         return decoded.count
@@ -1271,7 +1303,12 @@ final class PartsBinStore: ObservableObject {
         }
         if let data = try? Data(contentsOf: customPartsURL),
            let decoded = try? JSONDecoder().decode([RealPartSpec].self, from: data) {
-            customParts = decoded
+            var seen = Set<String>()
+            var deduped: [RealPartSpec] = []
+            for p in decoded.reversed() where seen.insert(p.id).inserted {
+                deduped.append(p)
+            }
+            customParts = deduped.reversed()
         }
     }
 

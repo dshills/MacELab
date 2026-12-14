@@ -83,7 +83,7 @@ struct PCB3DCanvasView: View {
                             if let comp = store.snapshot?.components.first(where: { $0.id == partID }) {
                                 if comp.kind == "switch" || comp.kind == "spdt-switch" {
                                     store.toggleSwitch(partID)
-                                } else if comp.kind == "button" || comp.kind == "pushbutton" {
+                                } else if comp.kind == "button" || comp.kind == "pushbutton" || comp.kind == "bouncing-pushbutton" {
                                     store.pulseButton(partID)
                                 }
                             }
@@ -549,7 +549,17 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         }
 
         func applySolderMask(_ finish: SolderMaskFinish, thermalMode: Bool, xRayMode: Bool, grid: PCBThermalGrid) {
-            let tKey = thermalMode ? "\(grid.cols)x\(grid.rows):\(Int(grid.maxTempC.rounded()))" : "off"
+            let tKey: String = {
+                guard thermalMode else { return "off" }
+                var h = Hasher()
+                h.combine(grid.cols)
+                h.combine(grid.rows)
+                h.combine(Int((grid.maxTempC * 10).rounded()))
+                for i in stride(from: 0, to: grid.tempsC.count, by: max(1, grid.tempsC.count / 32)) {
+                    h.combine(Int((grid.tempsC[i] * 2).rounded()))
+                }
+                return "\(grid.cols)x\(grid.rows):\(h.finalize())"
+            }()
             guard lastMask != finish || lastThermalMode != thermalMode || lastXRayMode != xRayMode || lastThermalKey != tKey else { return }
             lastMask = finish
             lastThermalMode = thermalMode
@@ -650,7 +660,14 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         }
 
         func rebuildBoardGeometryIfNeeded(layout: PCBLayout, layoutRevision: UInt64, components: [ComponentModel], ledBrightness: [String: Double], xRayMode: Bool) {
-            let fastKey = "\(layoutRevision)|\(xRayMode)|\(components.count)"
+            var compHasher = Hasher()
+            compHasher.combine(components.count)
+            for c in components {
+                compHasher.combine(c.id)
+                compHasher.combine(c.kind)
+                compHasher.combine(c.value ?? 0)
+            }
+            let fastKey = "\(layoutRevision)|\(xRayMode)|\(compHasher.finalize())"
             if fastKey == lastFastGeometryKey { return }
             let sig = geometrySignature(layout: layout, components: components, xRayMode: xRayMode)
             lastFastGeometryKey = fastKey
@@ -765,11 +782,12 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
                 for pad in fp.pads {
                     let p = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
+                    let (hw, hh) = PhysicalNetlistHelper.padWorldHalfSize(pad: pad, placement: pl)
                     let padH: CGFloat = pad.isSMD ? 0.014 : (thickness + 0.018)
                     let padZ: CGFloat = pad.isSMD ? (pl.side == .back ? -(thickness * 0.5 + 0.007) : (thickness * 0.5 + 0.007)) : 0
                     let geom: SCNGeometry = (pad.isSquare || pad.isSMD)
-                        ? SCNBox(width: CGFloat(pad.padWidthMM) * s, height: padH, length: CGFloat(pad.padHeightMM) * s, chamferRadius: 0.004)
-                        : SCNCylinder(radius: CGFloat(pad.padWidthMM) * 0.5 * s, height: padH)
+                        ? SCNBox(width: CGFloat(hw * 2) * s, height: padH, length: CGFloat(hh * 2) * s, chamferRadius: 0.004)
+                        : SCNCylinder(radius: CGFloat(max(hw, hh)) * s, height: padH)
                     _ = add(geom, mat: goldMat, at: pos(p.x, p.y, z: padZ), to: staticCopperAndPadsGroup)
                 }
 
@@ -1136,17 +1154,11 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     if let name = node.name, name.hasPrefix("part:") {
                         let partID = String(name.dropFirst(5))
                         if let cap = buttonCapNodes[partID] {
-                            let baseY = cap.position.y
-                            SCNTransaction.begin()
-                            SCNTransaction.animationDuration = 0.06
-                            SCNTransaction.completionBlock = {
-                                SCNTransaction.begin()
-                                SCNTransaction.animationDuration = 0.09
-                                cap.position.y = baseY
-                                SCNTransaction.commit()
-                            }
-                            cap.position.y = baseY - 0.07
-                            SCNTransaction.commit()
+                            let restY: CGFloat = 0.29
+                            cap.removeAction(forKey: "press")
+                            let pressDown = SCNAction.move(to: SCNVector3(cap.position.x, restY - 0.07, cap.position.z), duration: 0.06)
+                            let popUp = SCNAction.move(to: SCNVector3(cap.position.x, restY, cap.position.z), duration: 0.09)
+                            cap.runAction(SCNAction.sequence([pressDown, popUp]), forKey: "press")
                         }
                         onSelectPart?(partID)
                         return

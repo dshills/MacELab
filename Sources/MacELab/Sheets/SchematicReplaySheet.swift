@@ -295,7 +295,7 @@ struct SchematicReplaySheet: View {
         // Draw parts
         for part in scene.parts {
             let center = map(part.position.x, part.position.y)
-            let isMeasured = activeProbe?.id.contains(part.id) == true
+            let isMeasured = store.componentID(forProbeID: activeProbe?.id) == part.id
             let transform = CGAffineTransform(translationX: center.x, y: center.y)
                 .scaledBy(x: scale, y: scale)
                 .rotated(by: Double(part.rotation) * .pi / 180.0)

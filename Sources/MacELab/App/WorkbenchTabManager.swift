@@ -20,6 +20,7 @@ final class WorkbenchTab: Identifiable, ObservableObject {
 /// while sharing the single bundled `elab-engine` process.
 @MainActor
 final class WorkbenchTabManager: ObservableObject {
+    let windowID: UUID
     let engineManager: EngineProcessManager
     @Published private(set) var tabs: [WorkbenchTab]
     @Published var activeTabID: UUID
@@ -33,9 +34,11 @@ final class WorkbenchTabManager: ObservableObject {
     }
 
     init(
+        windowID: UUID = UUID(),
         engineManager: EngineProcessManager? = nil,
         persistPrimaryCookie: Bool = true
     ) {
+        self.windowID = windowID
         let resolvedEngine = engineManager ?? EngineProcessManager.shared
         self.engineManager = resolvedEngine
         let initialStore = WorkbenchStore(

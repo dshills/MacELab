@@ -160,6 +160,11 @@ enum RealPartPackageUpgrader {
                 let ratio = max(curVal, candVal) / min(curVal, candVal)
                 if ratio > 1.25 { return false }
             }
+            // Never recommend a step-up candidate that violates voltage, power, or current operating stress
+            if workingVoltageV > 0, let candV = cand.ratings.maxVoltageV, candV < workingVoltageV * 1.05 { return false }
+            if powerW > 0, let candP = cand.ratings.maxPowerW, candP < powerW * 1.05 { return false }
+            if peakCurrentA > 0, let candI = cand.ratings.maxCurrentA, candI < peakCurrentA * 1.05 { return false }
+
             // Must actually improve whichever rating is stressed!
             let improvesPower = (cand.ratings.maxPowerW ?? 0) > max(curP, powerW * 1.25)
                 || (cand.ratings.rthJA ?? 999) < curRth * 0.80
@@ -184,8 +189,12 @@ enum RealPartPackageUpgrader {
         // Prefer SMD parts, then smallest sufficient step-up (lowest price / smallest safe footprint)
         return candidates.sorted { a, b in
             if a.isSMD != b.isSMD { return a.isSMD && !b.isSMD }
-            let aSafe = (a.ratings.maxPowerW ?? .infinity) >= powerW * 1.35 && (a.ratings.maxVoltageV ?? .infinity) >= workingVoltageV * 1.4
-            let bSafe = (b.ratings.maxPowerW ?? .infinity) >= powerW * 1.35 && (b.ratings.maxVoltageV ?? .infinity) >= workingVoltageV * 1.4
+            let aSafe = (a.ratings.maxPowerW ?? .infinity) >= powerW * 1.35
+                && (a.ratings.maxVoltageV ?? .infinity) >= workingVoltageV * 1.4
+                && (a.ratings.maxCurrentA ?? .infinity) >= peakCurrentA * 1.25
+            let bSafe = (b.ratings.maxPowerW ?? .infinity) >= powerW * 1.35
+                && (b.ratings.maxVoltageV ?? .infinity) >= workingVoltageV * 1.4
+                && (b.ratings.maxCurrentA ?? .infinity) >= peakCurrentA * 1.25
             if aSafe != bSafe { return aSafe && !bSafe }
             return a.typicalUnitPriceUSD < b.typicalUnitPriceUSD
         }.first

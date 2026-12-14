@@ -813,7 +813,7 @@ final class WorkbenchStore: ObservableObject {
     // MARK: - Interactive Physical Hardware Controls (3D & Breadboard)
 
     static let interactiveHardwareKinds: Set<String> = [
-        "switch", "spdt-switch", "button", "pushbutton", "potentiometer",
+        "switch", "spdt-switch", "button", "pushbutton", "bouncing-pushbutton", "potentiometer",
         "ldr", "photoresistor", "photodiode", "thermistor"
     ]
 
@@ -864,11 +864,19 @@ final class WorkbenchStore: ObservableObject {
     func setLightSensorLux(_ id: String, lux: Double) {
         let clamped = max(0.0, min(5000.0, lux))
         if isViewingLocalIndustrialPCB { return }
+        let kind = snapshot?.components.first(where: { $0.id == id })?.kind
         Task {
-            await runCommand("sensor.light.set", params: [
-                "id": .string(id),
-                "illuminance_lux": .number(clamped)
-            ], silentError: true)
+            if kind == "photodiode" {
+                await runCommand("photodiode.light.set", params: [
+                    "id": .string(id),
+                    "incident_light_uw": .number(clamped)
+                ], silentError: true)
+            } else {
+                await runCommand("sensor.light.set", params: [
+                    "id": .string(id),
+                    "illuminance_lux": .number(clamped)
+                ], silentError: true)
+            }
         }
     }
 
@@ -1027,11 +1035,18 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func stepSimulation() {
+        if isViewingRecording {
+            Task {
+                await runCommand("recording.step", params: ["direction": .string("next")])
+            }
+            return
+        }
+        let stepS = max(1e-6, snapshot?.transientSettings?.stepSeconds ?? 0.001)
         Task {
             if snapshot?.paused == false {
                 await runCommand("simulation.pause")
             }
-            await runCommand("simulation.step")
+            await runCommand("simulation.step", params: ["duration_s": .number(stepS)])
         }
     }
 
@@ -1253,26 +1268,39 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func toggleProbe(_ probeID: String) {
-        if isViewingRecording {
-            var selected = snapshot?.recording?.scope.selected ?? []
-            if let idx = selected.firstIndex(of: probeID) {
-                selected.remove(at: idx)
+        let previous = commandQueueTail
+        let ticket = Task<CommandEnvelope?, Never> { @MainActor in
+            if let previous { await previous.value }
+            if self.isViewingRecording {
+                var selected = self.snapshot?.recording?.scope.selected ?? []
+                if let idx = selected.firstIndex(of: probeID) {
+                    selected.remove(at: idx)
+                } else {
+                    selected.append(probeID)
+                }
+                return await self.executeCommandSerialized(
+                    "recording.probes.set",
+                    params: ["ids": .array(selected.map { .string($0) })],
+                    toastMessage: nil,
+                    silentError: false
+                )
             } else {
-                selected.append(probeID)
+                var selected = self.snapshot?.scope?.selected ?? []
+                if let idx = selected.firstIndex(of: probeID) {
+                    selected.remove(at: idx)
+                } else {
+                    selected.append(probeID)
+                }
+                return await self.executeCommandSerialized(
+                    "scope.probes.set",
+                    params: ["ids": .array(selected.map { .string($0) })],
+                    toastMessage: nil,
+                    silentError: false
+                )
             }
-            Task {
-                await runCommand("recording.probes.set", params: ["ids": .array(selected.map { .string($0) })])
-            }
-        } else {
-            var selected = snapshot?.scope?.selected ?? []
-            if let idx = selected.firstIndex(of: probeID) {
-                selected.remove(at: idx)
-            } else {
-                selected.append(probeID)
-            }
-            Task {
-                await runCommand("scope.probes.set", params: ["ids": .array(selected.map { .string($0) })])
-            }
+        }
+        commandQueueTail = Task<Void, Never> { @MainActor in
+            _ = await ticket.value
         }
     }
 
@@ -1404,6 +1432,7 @@ final class WorkbenchStore: ObservableObject {
             breadboardLayout = saved.breadboard
             pcbLayout = saved.pcb
             optimizingIndustrialSignature = nil
+            isOptimizingPCB = false
             clearPCBUndoHistory()
             notify("Loaded \(exInfo.title) — 6-Layer PCB ready")
             return
@@ -1503,8 +1532,9 @@ final class WorkbenchStore: ObservableObject {
         }
     }
 
-    func performProjectSave(name: String, existingID: String?) async {
-        guard let client, let guards = currentGuards else { return }
+    @discardableResult
+    func performProjectSave(name: String, existingID: String?) async -> Bool {
+        guard let client, let guards = currentGuards else { return false }
         do {
             let env = try await client.projectAction(
                 action: "save",
@@ -1519,8 +1549,10 @@ final class WorkbenchStore: ObservableObject {
                 RecentCircuitsStore.shared.recordLibraryProject(id: savedID, name: name)
             }
             notify("Saved “\(name)”")
+            return true
         } catch {
             notify(error.localizedDescription, isError: true)
+            return false
         }
     }
 
@@ -1530,11 +1562,6 @@ final class WorkbenchStore: ObservableObject {
             message: "Your current circuit has unsaved changes. It will be archived in Recovery History before opening."
         ) { [weak self] in
             guard let self, let client = self.client, let guards = self.currentGuards else { return }
-            if self.isViewingLocalIndustrialPCB {
-                self.isViewingLocalIndustrialPCB = false
-                self.optimizingIndustrialSignature = nil
-                self.forceAcceptNextBackendEnvelope = true
-            }
             do {
                 let env = try await client.projectAction(
                     action: isRecovery ? "recover" : "open",
@@ -1545,6 +1572,12 @@ final class WorkbenchStore: ObservableObject {
                     revision: guards.revision,
                     generation: guards.generation
                 )
+                if self.isViewingLocalIndustrialPCB {
+                    self.isViewingLocalIndustrialPCB = false
+                    self.optimizingIndustrialSignature = nil
+                    self.isOptimizingPCB = false
+                    self.forceAcceptNextBackendEnvelope = true
+                }
                 self.applyEnvelope(env, forceFit: true)
                 await self.refreshProjects()
                 self.activeModal = nil
@@ -1599,11 +1632,6 @@ final class WorkbenchStore: ObservableObject {
             message: "Your current circuit has unsaved changes. A recovery copy will be archived before importing."
         ) { [weak self] in
             guard let self, let client = self.client, let guards = self.currentGuards else { return }
-            if self.isViewingLocalIndustrialPCB {
-                self.isViewingLocalIndustrialPCB = false
-                self.optimizingIndustrialSignature = nil
-                self.forceAcceptNextBackendEnvelope = true
-            }
             do {
                 let data = try Data(contentsOf: url)
                 _ = try await client.uploadProject(
@@ -1613,6 +1641,12 @@ final class WorkbenchStore: ObservableObject {
                     revision: guards.revision,
                     generation: guards.generation
                 )
+                if self.isViewingLocalIndustrialPCB {
+                    self.isViewingLocalIndustrialPCB = false
+                    self.optimizingIndustrialSignature = nil
+                    self.isOptimizingPCB = false
+                    self.forceAcceptNextBackendEnvelope = true
+                }
                 await self.pollOnce(force: true)
                 self.fitRequestCounter += 1
                 RecentCircuitsStore.shared.recordFile(url: url)
@@ -1770,6 +1804,7 @@ final class WorkbenchStore: ObservableObject {
         do {
             let wavData = try await client.downloadArtifact(kind: "audio-wav", id: id, revision: guards.revision, generation: guards.generation)
             await pollOnce(force: true)
+            guard self.loadedAudioID == id else { return }
             self.cachedAudioWAV = wavData
             self.audioWaveformPeaks = Self.extractWAVPeaks(from: wavData, buckets: 72)
         } catch {
@@ -1786,26 +1821,29 @@ final class WorkbenchStore: ObservableObject {
         while offset + 8 <= data.count {
             let chunkID = data.subdata(in: offset..<(offset + 4))
             let size = data.subdata(in: (offset + 4)..<(offset + 8)).withUnsafeBytes {
-                Int(UInt32(littleEndian: $0.load(as: UInt32.self)))
+                Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)))
             }
             if chunkID == Data("data".utf8) {
                 dataStart = offset + 8
                 dataSize = min(size, max(0, data.count - dataStart))
                 break
             }
-            offset += 8 + size + (size % 2)
+            let step = 8 + size + (size % 2)
+            guard step > 0 else { break }
+            offset += step
         }
-        let sampleCount = dataSize / 2
+        let sampleCount = max(0, min(dataSize, data.count - dataStart)) / 2
         guard sampleCount > 0, buckets > 0 else { return [] }
         var peaks = Array(repeating: Float(0), count: buckets)
         data.withUnsafeBytes { raw in
-            let base = raw.baseAddress!.advanced(by: dataStart).assumingMemoryBound(to: Int16.self)
             for b in 0..<buckets {
                 let start = b * sampleCount / buckets
                 let end = max(start + 1, (b + 1) * sampleCount / buckets)
                 var maxAbs: Int32 = 0
                 for i in start..<min(end, sampleCount) {
-                    let v = abs(Int32(Int16(littleEndian: base[i])))
+                    let byteOffset = dataStart + i * 2
+                    let rawSample = raw.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self)
+                    let v = abs(Int32(Int16(littleEndian: rawSample)))
                     if v > maxAbs { maxAbs = v }
                 }
                 peaks[b] = min(1.0, Float(maxAbs) / 32767.0)
@@ -2072,16 +2110,17 @@ final class WorkbenchStore: ObservableObject {
                 ])
             }
 
-            // 4. Passive ESR / leakage / inductor winding DCR
+            // 4. Passive ESR / leakage / inductor winding DCR (zero out kind-inapplicable fields per ELab validator)
             if let p = part.simulation.passive, (comp.kind == "capacitor" || comp.kind == "inductor") {
+                let isCap = comp.kind == "capacitor"
                 _ = await runCommand("passive.configure", params: [
                     "id": .string(cid),
                     "enabled": .bool(true),
                     "parameters": .object([
                         "version": .string("elab.passive-loss.v1"),
-                        "esr_ohm": .number(p.esrOhm),
-                        "leakage_resistance_ohm": .number(p.leakageOhm),
-                        "winding_resistance_ohm": .number(p.windingOhm)
+                        "esr_ohm": .number(isCap ? max(0, p.esrOhm) : 0),
+                        "leakage_resistance_ohm": .number(isCap ? max(0, p.leakageOhm) : 0),
+                        "winding_resistance_ohm": .number(isCap ? 0 : max(0, p.windingOhm))
                     ])
                 ])
             }
@@ -2269,7 +2308,7 @@ final class WorkbenchStore: ObservableObject {
         switch fix {
         case .addJumper(let from, let to, let colorHex, let netID):
             let nextNum = breadboardLayout.jumpers.count + 1
-            let jid = "JF\(nextNum)"
+            let jid = "JF\(nextNum)-\(UUID().uuidString.prefix(4))"
             breadboardLayout.jumpers.append(BreadboardJumper(id: jid, from: from, to: to, colorHex: colorHex, netID: netID))
             breadboardMismatchNetID = nil
             savePhysicalLayouts()
@@ -2477,17 +2516,30 @@ final class WorkbenchStore: ObservableObject {
 
     func setPCBStackup(_ nextStack: PCBStackup) {
         guard pcbLayout.stackup != nextStack else { return }
-        mutatePCBLayout { $0.stackup = nextStack }
-        autoRoutePCB()
+        pushPCBUndo()
+        pcbLayout.stackup = nextStack
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        if pcbLayout.placements.isEmpty {
+            pcbLayout = PCBAutoLayoutEngine.autoPlace(from: snapshot, existing: pcbLayout, strategy: pcbLayoutStrategy)
+        }
+        pcbLayout = PCBAutoLayoutEngine.autoRoute(layout: pcbLayout, snapshot: snapshot)
+        savePhysicalLayouts()
+        let remaining = pcbAnalysis.ratsnest.count
+        notify("Switched to \(nextStack.shortLabel) · \(pcbLayout.traces.count) traces, \(pcbLayout.vias.count) vias (\(remaining) unrouted)")
     }
 
     func setPCBAssemblyMode(_ nextMode: PCBAssemblyMode) {
         guard pcbLayout.assemblyMode != nextMode else { return }
-        mutatePCBLayout {
-            $0.assemblyMode = nextMode
-            $0.isUserCustomized = false
-        }
-        autoOptimizePCB(strategy: pcbLayoutStrategy)
+        pushPCBUndo()
+        pcbLayout.assemblyMode = nextMode
+        pcbLayout.isUserCustomized = false
+        pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: snapshot, existing: pcbLayout, strategy: pcbLayoutStrategy)
+        pcbLayout.isUserCustomized = false
+        savePhysicalLayouts()
+        let analysis = pcbAnalysis
+        let report = analysis.physicsReport
+        notify("\(nextMode.rawValue): Score \(report.overallScore)/100 (\(analysis.ratsnest.count) unrouted)")
     }
 
     func flipPCBSide(componentID: String) {

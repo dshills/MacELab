@@ -75,11 +75,11 @@ struct CircuitExplanationReport: Equatable, Sendable {
 enum CircuitExplainerEngine {
 
     private static let powerKinds: Set<String> = [
-        "dc-source", "ground", "linear-regulator", "ldo-regulator", "zener"
+        "dc-source", "battery", "ground", "linear-regulator", "ldo-regulator", "zener"
     ]
     private static let inputKinds: Set<String> = [
-        "sine-source", "pulse-source", "ideal-pulse-source", "ac-source",
-        "switch", "spst-switch", "spdt-switch", "pushbutton", "potentiometer",
+        "sine-source", "pulse-source", "ideal-pulse-source", "finite-pulse-source", "ac-source",
+        "switch", "spst-switch", "spdt-switch", "pushbutton", "bouncing-pushbutton", "potentiometer",
         "ldr", "thermistor", "photodiode"
     ]
     private static let passiveTimingKinds: Set<String> = [
@@ -95,7 +95,7 @@ enum CircuitExplainerEngine {
     ]
     private static let outputKinds: Set<String> = [
         "led", "red-led", "green-led", "blue-led", "yellow-led", "white-led",
-        "seven-segment", "lamp", "motor", "speaker", "buzzer",
+        "seven-segment", "lamp", "motor", "dc-motor", "speaker", "buzzer", "active-buzzer", "piezo",
         "diode", "schottky"
     ]
 
@@ -193,11 +193,13 @@ enum CircuitExplainerEngine {
 
         let bPeak = max(abs(bMin), abs(bMax))
         let aPeak = max(abs(aMin), abs(aMax))
+        let bDominant = abs(bMin) > abs(bMax) ? bMin : bMax
+        let aDominant = abs(aMin) > abs(aMax) ? aMin : aMax
         let pct: Double? = bPeak > 1e-12 ? ((aPeak - bPeak) / bPeak) * 100.0 : nil
 
         let unit = res.probe.unit
-        let bPeakStr = EngineeringFormat.value(bMax, unit: unit, digits: 3)
-        let aPeakStr = EngineeringFormat.value(aMax, unit: unit, digits: 3)
+        let bPeakStr = EngineeringFormat.value(bDominant, unit: unit, digits: 3)
+        let aPeakStr = EngineeringFormat.value(aDominant, unit: unit, digits: 3)
         let summary: String
         if let pct, abs(pct) >= 1.5 {
             let dir = pct > 0 ? "increased" : "dropped"
@@ -1332,9 +1334,9 @@ struct CircuitExplainerPopover: View {
             height: max(10, size.height - topPad - bottomPad)
         )
 
-        let tMin = allRows.map(\.timeS).min() ?? 0
-        let tMax = max(tMin + 1e-9, allRows.map(\.timeS).max() ?? 1)
-        let vals = allRows.compactMap(\.values.first)
+        let tMin = allRows.map(\.timeS).filter(\.isFinite).min() ?? 0
+        let tMax = max(tMin + 1e-9, allRows.map(\.timeS).filter(\.isFinite).max() ?? 1)
+        let vals = allRows.compactMap(\.values.first).filter(\.isFinite)
         let vRawMin = vals.min() ?? 0
         let vRawMax = vals.max() ?? 1
         let span = max(1e-9, vRawMax - vRawMin)

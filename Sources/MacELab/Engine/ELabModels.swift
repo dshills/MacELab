@@ -521,9 +521,9 @@ struct CircuitLimits: Codable, Equatable, Sendable {
     let maxSheets: Int?
 
     enum CodingKeys: String, CodingKey {
-        case maxComponents = "max_simulated_components"
-        case maxNodes = "max_nodes"
-        case maxWires = "max_wires"
+        case maxComponents = "simulated_components"
+        case maxNodes = "electrical_nodes_including_ground"
+        case maxWires = "wires"
         case maxSheets = "max_child_sheets"
     }
 }
@@ -951,7 +951,7 @@ struct VerificationSettings: Codable, Equatable, Sendable {
         case durationS = "duration_s"
         case stepS = "sample_step_s"
         case inputMode = "input_mode"
-        case initialCapacitorVoltage = "initial_capacitor_voltage_v"
+        case initialCapacitorVoltage = "initial_voltage_v"
     }
 }
 
@@ -986,6 +986,12 @@ struct VerificationReading: Codable, Identifiable, Equatable, Sendable {
     let maximum: Double?
 
     var id: String { probe.id }
+
+    enum CodingKeys: String, CodingKey {
+        case probe, value
+        case minimum = "min"
+        case maximum = "max"
+    }
 }
 
 struct RecordingOverlay: Codable, Equatable, Sendable {
@@ -1465,10 +1471,11 @@ struct SweepState: Codable, Equatable, Sendable {
     let result: SweepResultModel?
 
     enum CodingKeys: String, CodingKey {
-        case settings, targets, operations, visible, cursor, result
+        case settings, targets, operations, visible, result
         case available = "available_probes"
         case selected = "selected_operation"
         case traceID = "trace_id"
+        case cursor = "cursor_index"
     }
 }
 

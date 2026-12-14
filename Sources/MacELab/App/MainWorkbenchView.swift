@@ -15,6 +15,8 @@ struct MainWorkbenchView: View {
     @State private var showThemePopover = false
     @State private var showCalcPopover = false
     @State private var showToolsPopover = false
+    @State private var isHoveringInstrumentSplitter = false
+    @State private var isHoveringSplitDivider = false
 
     private var palette: StudioPalette {
         StudioPalette.resolve(store.appearance, systemScheme: systemScheme)
@@ -70,6 +72,7 @@ struct MainWorkbenchView: View {
                 }
             }
         }
+        .navigationTitle(store.isDirty ? "\(store.documentTitle) — Edited" : store.documentTitle)
         .preferredColorScheme(store.appearance.preferredColorScheme)
         .background(palette.windowBackground)
         .background(KeyboardShortcutCatcher(store: store))
@@ -149,7 +152,16 @@ struct MainWorkbenchView: View {
                             Rectangle().fill(palette.borderStrong).frame(height: 1)
                         }
                         .onHover { hovering in
-                            if hovering { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+                            if hovering != isHoveringInstrumentSplitter {
+                                isHoveringInstrumentSplitter = hovering
+                                if hovering { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+                            }
+                        }
+                        .onDisappear {
+                            if isHoveringInstrumentSplitter {
+                                isHoveringInstrumentSplitter = false
+                                NSCursor.pop()
+                            }
                         }
                         .gesture(
                             DragGesture(minimumDistance: 1)
@@ -239,7 +251,16 @@ struct MainWorkbenchView: View {
                         Rectangle().fill(palette.borderSubtle).frame(width: 1)
                     }
                     .onHover { hovering in
-                        if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                        if hovering != isHoveringSplitDivider {
+                            isHoveringSplitDivider = hovering
+                            if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                        }
+                    }
+                    .onDisappear {
+                        if isHoveringSplitDivider {
+                            isHoveringSplitDivider = false
+                            NSCursor.pop()
+                        }
                     }
                     .onTapGesture(count: 2) {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -755,7 +776,7 @@ struct MainWorkbenchView: View {
             }
             toolsPopoverRow(
                 title: store.isFocusMode ? "Exit Focus Canvas" : "Focus Canvas Mode",
-                subtitle: "Hide sidebars & dock for distraction-free editing (⌘.)",
+                subtitle: "Hide sidebars & dock for distraction-free editing (⇧⌘.)",
                 icon: "arrow.up.left.and.arrow.down.right",
                 badge: store.isFocusMode ? "ON" : nil,
                 badgeColor: palette.accent
@@ -1087,7 +1108,11 @@ private struct KeyboardShortcutCatcher: NSViewRepresentable {
                         store.fitRequestCounter += 1
                         return nil
                     case "r":
-                        store.rotateSelected()
+                        if store.canvasMode == .pcb, let cid = store.selectedComponent?.id {
+                            store.rotatePCBPart(componentID: cid)
+                        } else {
+                            store.rotateSelected()
+                        }
                         return nil
                     case "?":
                         store.activeModal = .helpAndShortcuts

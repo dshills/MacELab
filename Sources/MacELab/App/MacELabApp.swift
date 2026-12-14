@@ -96,31 +96,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// Hosts a tabbed multi-schematic WorkbenchTabManager per macOS window, sharing a single local ELab Go engine.
 private struct WorkbenchWindowHostView: View {
-    private let windowID: UUID
     @StateObject private var tabManager: WorkbenchTabManager
     @Environment(\.controlActiveState) private var controlActiveState
 
     init() {
-        let id = UUID()
-        let isPrimary = WindowSessionRegistry.shared.claimSlot(for: id)
-        self.windowID = id
-        self._tabManager = StateObject(
-            wrappedValue: WorkbenchTabManager(
+        self._tabManager = StateObject(wrappedValue: {
+            let id = UUID()
+            let isPrimary = WindowSessionRegistry.shared.claimSlot(for: id)
+            return WorkbenchTabManager(
+                windowID: id,
                 engineManager: EngineProcessManager.shared,
                 persistPrimaryCookie: isPrimary
             )
-        )
+        }())
     }
 
     var body: some View {
         let activeStore = tabManager.activeStore
         MainWorkbenchView(store: activeStore, tabManager: tabManager)
             .frame(minWidth: 1120, minHeight: 700)
-            .navigationTitle(activeStore.isDirty ? "\(activeStore.documentTitle) — Edited" : activeStore.documentTitle)
             .focusedSceneValue(\.activeWorkbenchStore, activeStore)
             .focusedSceneValue(\.activeTabManager, tabManager)
             .onAppear {
-                WindowSessionRegistry.shared.register(tabManager: tabManager, for: windowID)
+                WindowSessionRegistry.shared.register(tabManager: tabManager, for: tabManager.windowID)
                 Task { await tabManager.bootstrapInitialTabIfNeeded() }
             }
             .onChange(of: controlActiveState) { _, active in
@@ -131,7 +129,7 @@ private struct WorkbenchWindowHostView: View {
             }
             .onDisappear {
                 tabManager.detachAllTabs()
-                WindowSessionRegistry.shared.release(windowID: windowID)
+                WindowSessionRegistry.shared.release(windowID: tabManager.windowID)
             }
     }
 }
@@ -360,24 +358,24 @@ private struct MacELabCommands: Commands {
             }
             Divider()
             Button("Auto-Build Breadboard") {
-                store?.canvasMode = .breadboard
+                store?.setPrimaryCanvasMode(.breadboard)
                 store?.autoBuildBreadboard()
             }
             Button("Auto-Optimize PCB (EMI & Thermal)") {
-                store?.canvasMode = .pcb
+                store?.setPrimaryCanvasMode(.pcb)
                 store?.autoOptimizePCB()
             }
             .keyboardShortcut("l", modifiers: [.command, .shift])
             Button("Auto-Place PCB Footprints") {
-                store?.canvasMode = .pcb
+                store?.setPrimaryCanvasMode(.pcb)
                 store?.autoPlacePCB()
             }
             Button("Auto-Route PCB Traces") {
-                store?.canvasMode = .pcb
+                store?.setPrimaryCanvasMode(.pcb)
                 store?.autoRoutePCB()
             }
             Button("Stitch Thermal & GND Vias") {
-                store?.canvasMode = .pcb
+                store?.setPrimaryCanvasMode(.pcb)
                 store?.stitchPCBVias()
             }
             Divider()
@@ -408,7 +406,7 @@ private struct MacELabCommands: Commands {
             Button(store?.isFocusMode == true ? "Exit Focus Canvas" : "Focus Canvas Mode") {
                 store?.toggleFocusMode()
             }
-            .keyboardShortcut(".", modifiers: .command)
+            .keyboardShortcut(".", modifiers: [.command, .shift])
             Button(store?.showLiveTelemetryBadges == true ? "Hide Live Telemetry Badges" : "Show Live Telemetry Badges") {
                 store?.showLiveTelemetryBadges.toggle()
             }

@@ -48,8 +48,9 @@ struct SaveProjectSheet: View {
         guard !trimmed.isEmpty else { return }
         let existingID = isCopy ? nil : store.workspace.projectID
         Task {
-            await store.performProjectSave(name: trimmed, existingID: existingID)
-            dismiss()
+            if await store.performProjectSave(name: trimmed, existingID: existingID) {
+                dismiss()
+            }
         }
     }
 }
@@ -165,6 +166,7 @@ struct DiagnosticReportSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var report: SupportReport?
+    @State private var loadError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -206,6 +208,19 @@ struct DiagnosticReportSheet: View {
                     .frame(height: 150)
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                 }
+            } else if let loadError {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 22))
+                        .foregroundStyle(.orange)
+                    Text("Could not load diagnostic report")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(loadError)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, minHeight: 160)
             } else {
                 ProgressView("Loading diagnostic report…")
                     .frame(maxWidth: .infinity, minHeight: 160)
@@ -228,8 +243,14 @@ struct DiagnosticReportSheet: View {
         .padding(18)
         .frame(width: 540)
         .task {
-            if let client = store.client {
-                report = try? await client.fetchDiagnosticReport()
+            guard let client = store.client else {
+                loadError = "Simulation engine is not connected."
+                return
+            }
+            do {
+                report = try await client.fetchDiagnosticReport()
+            } catch {
+                loadError = error.localizedDescription
             }
         }
     }

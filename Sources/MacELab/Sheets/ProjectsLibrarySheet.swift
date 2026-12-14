@@ -47,7 +47,9 @@ struct ProjectsLibrarySheet: View {
                 }
                 Button("Save Current…") {
                     dismiss()
-                    store.activeModal = .saveProject(isCopy: false)
+                    DispatchQueue.main.async {
+                        store.activeModal = .saveProject(isCopy: false)
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 Button("Close") { dismiss() }
@@ -165,6 +167,7 @@ struct ProjectsLibrarySheet: View {
             } else {
                 if onOpenInNewTab != nil {
                     Button("Replace") {
+                        dismiss()
                         store.openSavedProject(entry, isRecovery: isRecovery)
                     }
                     .buttonStyle(.bordered)
@@ -177,6 +180,7 @@ struct ProjectsLibrarySheet: View {
                         dismiss()
                         onOpenInNewTab(entry, isRecovery)
                     } else {
+                        dismiss()
                         store.openSavedProject(entry, isRecovery: isRecovery)
                     }
                 }

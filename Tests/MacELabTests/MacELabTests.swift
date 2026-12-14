@@ -2876,7 +2876,7 @@ final class MacELabTests: XCTestCase {
 
         let jlcCPL = SmartBOMGenerator.jlcpcbCPLCSV(pcb: pcb, snapshot: snap)
         XCTAssertTrue(jlcCPL.hasPrefix("Designator,Mid X,Mid Y,Layer,Rotation"))
-        XCTAssertTrue(jlcCPL.contains("R1,15.000mm,28.000mm,Top,90"))
+        XCTAssertTrue(jlcCPL.contains("R1,15.000mm,28.000mm,Top,270"))
         XCTAssertTrue(jlcCPL.contains("Q1,32.000mm,18.000mm,Bottom,0"))
     }
 
@@ -3491,5 +3491,95 @@ final class MacELabTests: XCTestCase {
         reloaded.deleteCustomPart(id: editedSpec.id)
         XCTAssertNil(reloaded.part(id: editedSpec.id))
         XCTAssertEqual(reloaded.quantityInBin(partID: editedSpec.id), 0)
+    }
+
+    @MainActor
+    func testCodeReviewSweepRegressions() throws {
+        // 1. Every bundled LCSC part number must be unique (no copy-paste duplicates)
+        var seenLCSC: [String: String] = [:]
+        for part in CuratedRealPartLibrary.allBundledParts {
+            if let lcsc = part.lcscCode?.uppercased(), !lcsc.isEmpty {
+                XCTAssertNil(seenLCSC[lcsc], "Duplicate LCSC code \(lcsc) on \(part.id) and \(seenLCSC[lcsc] ?? "")")
+                seenLCSC[lcsc] = part.id
+            }
+        }
+
+        // 2. SOIC-8 real-part footprint must preserve all 8 physical pads in exact DIP/SOIC pin slots
+        let lm358 = try XCTUnwrap(CuratedRealPartLibrary.allBundledParts.first(where: { $0.packageCode == .soic8 && $0.compatibleKinds.contains("opamp") }))
+        let opAmpComp = ComponentModel(
+            id: "U1", kind: "powered-op-amp", name: "Op-Amp",
+            terminals: ["noninverting", "inverting", "out", "vplus", "vminus"],
+            position: ELabPoint(x: 0, y: 0), value: nil, unit: nil, model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let pl = PCBPlacement(componentID: "U1", xMM: 30, yMM: 30, rotationDeg: 0, footprintStyle: .smd, side: .front, realPartID: lm358.id)
+        let fp = PhysicalFootprintLibrary.footprint(for: opAmpComp, placement: pl)
+        XCTAssertEqual(fp.pads.count, 8, "SOIC-8 real part footprint must always have 8 physical pads")
+        XCTAssertEqual(fp.pads[0].terminalName, "out", "Pin 1 of LM358 SOIC-8 must be out")
+        XCTAssertEqual(fp.pads[1].terminalName, "inverting", "Pin 2 of LM358 SOIC-8 must be inverting")
+        XCTAssertEqual(fp.pads[2].terminalName, "noninverting", "Pin 3 of LM358 SOIC-8 must be noninverting")
+        XCTAssertEqual(fp.pads[3].terminalName, "vminus", "Pin 4 of LM358 SOIC-8 must be vminus")
+        XCTAssertEqual(fp.pads[7].terminalName, "vplus", "Pin 8 of LM358 SOIC-8 must be vplus")
+
+        // 3. SVGPathParser must terminate on malformed tokens and support smooth quadratic T/t
+        let malformed = SVGPathParser.parse("M 0 0 L 10 abc Z")
+        XCTAssertFalse(malformed.isEmpty)
+        let smoothQ = SVGPathParser.parse("M 0 0 Q 10 20 20 0 T 40 0")
+        XCTAssertGreaterThan(smoothQ.boundingRect.width, 35.0, "Smooth quadratic T command must draw second curve to x=40")
+
+        // 4. JSONValue.intValue must never crash on NaN / Inf / out-of-range doubles
+        XCTAssertNil(JSONValue.number(.nan).intValue)
+        XCTAssertNil(JSONValue.number(.infinity).intValue)
+        XCTAssertNil(JSONValue.number(1e30).intValue)
+        XCTAssertEqual(JSONValue.number(42.0).intValue, 42)
+
+        // 5. SPICE parser must handle comma-separated params and trailing units (pF, ns, V)
+        let spice = try XCTUnwrap(SpiceModelParser.parse(".model Q1 NPN(IS=14.34f,BF=255.9,CJE=11.5pF,BV=40V)"))
+        XCTAssertEqual(spice.params["IS"] ?? 0, 14.34e-15, accuracy: 1e-18)
+        XCTAssertEqual(spice.params["BF"] ?? 0, 255.9, accuracy: 1e-3)
+        XCTAssertEqual(spice.params["CJE"] ?? 0, 11.5e-12, accuracy: 1e-15)
+        XCTAssertEqual(spice.params["BV"] ?? 0, 40.0, accuracy: 1e-3)
+
+        // 6. SMD marking decoders handle rounding carry and non-finite inputs cleanly
+        XCTAssertEqual(SMDTopMarkingDecoder.resistorEIA3Digit(ohms: 99.6), "101")
+        XCTAssertEqual(SMDTopMarkingDecoder.resistorEIA3Digit(ohms: 0.996), "1R0")
+        XCTAssertEqual(SMDTopMarkingDecoder.inductorCode(henries: .nan), "—")
+        XCTAssertEqual(SMDTopMarkingDecoder.inductorCode(henries: 47e-9), "47N")
+
+        // 7. LED resistor calculator must report 0 Ω (not bogus 10 Ω) when supply <= Vf
+        let badLED = ElectronicsCalculatorEngine.ledResistor(supplyV: 2.0, forwardV: 3.1, currentMA: 15.0)
+        XCTAssertEqual(badLED.e24Ohms, 0)
+        XCTAssertEqual(badLED.exactOhms, 0)
+
+        // 8. Gerber GND pour emits %LPC*% clear-polarity anti-pads, and DXF emits LAYER count + clips Detail A
+        var layout = PCBLayout()
+        layout.widthMM = 60
+        layout.heightMM = 45
+        layout.groundPourEnabled = true
+        layout.placements = [pl]
+        layout.traces = [PCBTrace(id: "t1", netID: "SIG", layer: .frontCopper, widthMM: 0.35, points: [PCBPointMM(x: 10, y: 10), PCBPointMM(x: 50, y: 35)])]
+        layout.vias = [PCBVia(id: "v1", netID: "SIG", xMM: 25, yMM: 25, drillMM: 0.4, outerMM: 0.9)]
+        let gerberBundle = ManufacturingExporter.generateGerbers(title: "SweepTest", layout: layout, snapshot: nil)
+        let backGerberData = try XCTUnwrap(gerberBundle.files.first(where: { $0.name.hasSuffix("B_Cu.gbr") })?.data)
+        let backGerber = String(decoding: backGerberData, as: UTF8.self)
+        XCTAssertTrue(backGerber.contains("%LPC*%"), "2-layer solid GND pour on B_Cu must carve %LPC*% clear-polarity anti-pads around non-GND copper")
+
+        var opts = PCBDrawingOptions()
+        opts.showDetailView = true
+        let drawing = PCBShopDrawingEngine.render(
+            options: opts,
+            sheets: [.fabrication],
+            documentTitle: "SweepTest",
+            layout: layout,
+            snapshot: nil,
+            scene: nil,
+            physics: PCBPhysicsReport.empty,
+            assignedRealParts: [:]
+        )
+        let fabPage = try XCTUnwrap(drawing.vectorPages.first)
+        let dxfString = String(decoding: PCBShopDrawingEngine.encodeDXF(page: fabPage), as: UTF8.self)
+        XCTAssertTrue(dxfString.contains("TABLE\n2\nLAYER\n70\n\(PCBDrawingVectorPage.Layer.allCases.count)"), "DXF LAYER table must include group 70 count")
     }
 }

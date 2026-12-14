@@ -252,10 +252,21 @@ struct ManageSheetsSheet: View {
             }
         }
         .frame(width: 620, height: 540)
-        .onAppear {
+        .onAppear { syncPickerDefaults() }
+        .onChange(of: activeSheetID) { _, _ in syncPickerDefaults() }
+        .onChange(of: store.snapshot?.sheets?.count ?? 0) { _, _ in syncPickerDefaults() }
+    }
+
+    private func syncPickerDefaults() {
+        if !localTerminals.contains(localTerminal) {
             localTerminal = localTerminals.first ?? ""
+        }
+        if !otherTerminals.contains(otherTerminal) {
             otherTerminal = otherTerminals.first ?? ""
-            linkedSourceID = (store.snapshot?.sheets ?? []).first(where: { ($0.template ?? "").isEmpty })?.id ?? ""
+        }
+        let leaves = (store.snapshot?.sheets ?? []).filter { ($0.template ?? "").isEmpty }
+        if !leaves.contains(where: { $0.id == linkedSourceID }) {
+            linkedSourceID = leaves.first?.id ?? ""
         }
     }
 }

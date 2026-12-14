@@ -289,6 +289,13 @@ enum IndustrialPCBExamples {
         snap.mixed = nil
         snap.result = nil
         snap.selected = nil
+        snap.display = nil
+        snap.scope = nil
+        snap.measurementInspection = nil
+        snap.transient = nil
+        snap.dcSweep = nil
+        snap.spectrum = nil
+        snap.pinnedReadings = nil
         snap.paused = true
         snap.status = "paused"
         snap.example = ExampleContext(

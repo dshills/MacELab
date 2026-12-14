@@ -77,7 +77,7 @@ struct LiveHardwareBenchHUD: View {
                 .buttonStyle(.plain)
             }
 
-        case "button", "pushbutton":
+        case "button", "pushbutton", "bouncing-pushbutton":
             HStack(spacing: 8) {
                 Text(comp.id)
                     .font(.system(size: 11, weight: .bold, design: .monospaced))

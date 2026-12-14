@@ -274,9 +274,12 @@ struct CommandPaletteSheet: View {
                 if field.type == "boolean" {
                     if let b = boolValues[field.name] {
                         params[field.name] = .bool(b)
+                    } else if field.required {
+                        params[field.name] = .bool(false)
                     }
                 } else {
-                    let raw = (fieldValues[field.name] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let fallback = field.enumOptions?.first ?? ""
+                    let raw = (fieldValues[field.name] ?? fallback).trimmingCharacters(in: .whitespacesAndNewlines)
                     if raw.isEmpty { continue }
                     if field.type == "integer", let iv = Int(raw) {
                         params[field.name] = .int(iv)

@@ -182,9 +182,21 @@ enum PhysicalFootprintLibrary {
                 if lower == "gate", let t = terms.first(where: { $0.lowercased().hasPrefix("g") }) { return t }
                 if lower == "drain", let t = terms.first(where: { $0.lowercased().hasPrefix("d") }) { return t }
                 if lower == "source", let t = terms.first(where: { $0.lowercased().hasPrefix("s") }) { return t }
-                if lower == "in", let t = terms.first(where: { $0.lowercased().hasPrefix("in") }) { return t }
-                if lower == "out", let t = terms.first(where: { $0.lowercased().hasPrefix("out") }) { return t }
-                if lower == "gnd", let t = terms.first(where: { $0.lowercased().contains("gnd") || $0.lowercased().contains("ground") || $0.lowercased().contains("adj") }) { return t }
+                if lower == "in" || lower == "input", let t = terms.first(where: { $0.lowercased() == "in" || $0.lowercased().hasPrefix("in") }) { return t }
+                if lower == "out" || lower == "output", let t = terms.first(where: { $0.lowercased() == "out" || $0.lowercased().hasPrefix("out") }) { return t }
+                if lower == "gnd" || lower == "ground", let t = terms.first(where: { $0.lowercased().contains("gnd") || $0.lowercased().contains("ground") || $0.lowercased().contains("adj") }) { return t }
+                if lower == "in_pos" || lower == "noninverting" || lower == "in+",
+                   let t = terms.first(where: { $0.lowercased().contains("noninv") || $0.lowercased() == "in_pos" || $0 == "+" }) { return t }
+                if lower == "in_neg" || lower == "inverting" || lower == "in-",
+                   let t = terms.first(where: { ($0.lowercased().contains("inv") && !$0.lowercased().contains("non")) || $0.lowercased() == "in_neg" || $0 == "-" }) { return t }
+                if lower == "v_pos" || lower == "vplus" || lower == "vdd" || lower == "vcc",
+                   let t = terms.first(where: { $0.lowercased() == "vplus" || $0.lowercased() == "vcc" || $0.lowercased() == "vdd" || $0.lowercased() == "v_pos" }) { return t }
+                if lower == "v_neg" || lower == "vminus" || lower == "vss",
+                   let t = terms.first(where: { $0.lowercased() == "vminus" || $0.lowercased() == "gnd" || $0.lowercased() == "vss" || $0.lowercased() == "v_neg" }) { return t }
+                if lower == "trig" || lower == "trigger", let t = terms.first(where: { $0.lowercased().hasPrefix("trig") }) { return t }
+                if lower == "thresh" || lower == "threshold", let t = terms.first(where: { $0.lowercased().hasPrefix("thr") }) { return t }
+                if lower == "disch" || lower == "discharge", let t = terms.first(where: { $0.lowercased().hasPrefix("disch") }) { return t }
+                if lower == "ctrl" || lower == "control", let t = terms.first(where: { $0.lowercased().hasPrefix("c") && ($0.lowercased().contains("trl") || $0.lowercased().contains("ontrol")) }) { return t }
             }
             return terms[safe: fallbackIndex] ?? "\(pinNum)"
         }
@@ -280,14 +292,36 @@ enum PhysicalFootprintLibrary {
                 ]
             )
         case .soic8, .tssop8, .soic14, .soic16:
+            let pkgPinCount: Int = {
+                switch realPart.packageCode {
+                case .soic16: return 16
+                case .soic14: return 14
+                default: return 8
+                }
+            }()
             let orderedTerms: [String] = {
                 if !realPart.pinout.isEmpty {
+                    var slots = (1...pkgPinCount).map { "NC\($0)" }
                     var seen = Set<String>()
-                    var mapped = realPart.pinout.sorted(by: { $0.pinNumber < $1.pinNumber }).map { pin in
-                        terminal(forPin: pin.pinNumber, fallbackIndex: max(0, pin.pinNumber - 1))
-                    }.filter { seen.insert($0).inserted }
-                    for t in terms where !seen.contains(t) { mapped.append(t) }
-                    return mapped
+                    for pin in realPart.pinout.sorted(by: { $0.pinNumber < $1.pinNumber }) {
+                        let idx = pin.pinNumber - 1
+                        guard idx >= 0 && idx < pkgPinCount else { continue }
+                        let mapped = terminal(forPin: pin.pinNumber, fallbackIndex: idx)
+                        if seen.insert(mapped).inserted {
+                            slots[idx] = mapped
+                        }
+                    }
+                    // Place any remaining unmapped ELab terminals into the first available NC slots
+                    for t in terms where !seen.contains(t) {
+                        if let ncIdx = slots.firstIndex(where: { $0.hasPrefix("NC") }) {
+                            slots[ncIdx] = t
+                            seen.insert(t)
+                        }
+                    }
+                    return slots
+                }
+                if terms.count < pkgPinCount {
+                    return terms + ((terms.count + 1)...pkgPinCount).map { "NC\($0)" }
                 }
                 return terms
             }()
@@ -1073,12 +1107,14 @@ struct PCBLayout: Codable, Equatable, Sendable {
     ) -> Bool {
         let isoMidX = widthMM * 0.5
         let holes = mountingHoleCenters
+        guard !pts.isEmpty else { return true }
         for pt in pts {
             if pt.x < edgeMargin || pt.x > widthMM - edgeMargin || pt.y < edgeMargin || pt.y > heightMM - edgeMargin {
                 return false
             }
             if protectIsoMoat && abs(pt.x - isoMidX) < 2.2 { return false }
         }
+        guard pts.count >= 2 else { return true }
         for i in 0..<(pts.count - 1) {
             let a = pts[i], b = pts[i + 1]
             for hole in holes where PCBAutoLayoutEngine.distToSegment(p: hole, a: a, b: b) < mountClearance {

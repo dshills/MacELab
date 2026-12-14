@@ -70,7 +70,7 @@ struct PCBInspectorView: View {
         }
         .background(palette.inspectorBackground)
         .onChange(of: store.snapshot?.selected) { _, newSel in
-            if newSel != nil && selectedTab != .part {
+            if newSel != nil && selectedTab != .part && selectedTab != .audit {
                 selectedTab = .part
             }
             if let id = newSel, let t = physicsReport.thermalEstimates[id] {

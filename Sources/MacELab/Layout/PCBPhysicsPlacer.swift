@@ -87,7 +87,10 @@ enum PCBPhysicsPlacer {
             return layout
         }
 
-        let existingStyles = Dictionary(uniqueKeysWithValues: (existing?.placements ?? []).map { ($0.componentID, $0.footprintStyle) })
+        let existingStyles = Dictionary((existing?.placements ?? []).map { ($0.componentID, $0.footprintStyle) }, uniquingKeysWith: { _, latest in latest })
+        let existingRealParts: [String: String] = Dictionary((existing?.placements ?? []).compactMap { pl in
+            pl.realPartID.map { (pl.componentID, $0) }
+        }, uniquingKeysWith: { _, latest in latest })
         let idToIdx = Dictionary(uniqueKeysWithValues: physicalComps.enumerated().map { ($0.element.id, $0.offset) })
 
         let horizPairs: [(Int, Int)] = topo.horizontalMatchedPairs.compactMap { p in
@@ -151,8 +154,16 @@ enum PCBPhysicsPlacer {
 
         // Build part specifications enriched with signal-flow stage & multi-archetype physics metadata
         var parts: [PartSpec] = physicalComps.map { comp in
-            let style = resolvedStyle(for: comp)
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: style)
+            let rpID = existingRealParts[comp.id]
+            let style: FootprintStyle
+            let fp: FootprintSpec
+            if let rpID, let rp = CuratedRealPartLibrary.partByID[rpID] {
+                style = rp.packageCode.mountingStyle
+                fp = PhysicalFootprintLibrary.footprint(for: comp, realPart: rp)
+            } else {
+                style = resolvedStyle(for: comp)
+                fp = PhysicalFootprintLibrary.footprint(for: comp, style: style)
+            }
             let domain = cls.componentDomains[comp.id] ?? .general
             let watts = cls.powerByComponentW[comp.id] ?? 0.015
             let isTracker = topo.thermalTrackerIDs.contains(comp.id)
@@ -1115,7 +1126,8 @@ enum PCBPhysicsPlacer {
                 yMM: ys[i],
                 rotationDeg: rots[i],
                 footprintStyle: parts[i].style,
-                side: .front
+                side: .front,
+                realPartID: existingRealParts[parts[i].id]
             )
         }
 
@@ -1437,7 +1449,7 @@ enum PCBPhysicsPlacer {
                 let candRect = CGRect(x: cx - hw, y: cy - hh, width: hw * 2, height: hh * 2)
                 if backRects.contains(where: { $0.insetBy(dx: -1.2, dy: -1.2).intersects(candRect) }) { continue }
 
-                let candPl = PCBPlacement(componentID: p.id, xMM: cx, yMM: cy, rotationDeg: rot, footprintStyle: .smd, side: .back)
+                let candPl = PCBPlacement(componentID: p.id, xMM: cx, yMM: cy, rotationDeg: rot, footprintStyle: .smd, side: .back, realPartID: placements[i].realPartID)
                 // Verify both SMD pads clear every THT pad on the back side!
                 var padClash = false
                 for smdPad in smdFP.pads {
@@ -1784,7 +1796,7 @@ enum PCBStitchingEngine {
         let padBaseReach = outerMM * 0.5 + clearMM
         for pl in next.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
-            let fp = PhysicalFootprintLibrary.footprint(for: comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             for pad in fp.pads {
                 allPads.append((
                     PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl),

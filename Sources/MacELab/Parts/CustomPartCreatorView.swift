@@ -387,33 +387,41 @@ enum DatasheetSpecExtractor {
         case "ldo-regulator", "linear-regulator", "regulator":
             if package == .sot223 || package == .dpak || package == .d2pak {
                 return [
-                    RealPartPinMapping(pinNumber: 1, terminalName: "ground", label: "GND/ADJ"),
-                    RealPartPinMapping(pinNumber: 2, terminalName: "output", label: "VOUT (Tab)"),
-                    RealPartPinMapping(pinNumber: 3, terminalName: "input", label: "VIN")
+                    RealPartPinMapping(pinNumber: 1, terminalName: "gnd", label: "GND/ADJ"),
+                    RealPartPinMapping(pinNumber: 2, terminalName: "out", label: "VOUT (Tab)"),
+                    RealPartPinMapping(pinNumber: 3, terminalName: "in", label: "VIN")
                 ]
             }
             return [
-                RealPartPinMapping(pinNumber: 1, terminalName: "input", label: "VIN"),
-                RealPartPinMapping(pinNumber: 2, terminalName: "ground", label: "GND"),
-                RealPartPinMapping(pinNumber: 3, terminalName: "output", label: "VOUT")
+                RealPartPinMapping(pinNumber: 1, terminalName: "in", label: "VIN"),
+                RealPartPinMapping(pinNumber: 2, terminalName: "gnd", label: "GND"),
+                RealPartPinMapping(pinNumber: 3, terminalName: "out", label: "VOUT")
             ]
-        case "opamp", "comparator":
+        case "opamp":
             return [
-                RealPartPinMapping(pinNumber: 1, terminalName: "output", label: "OUT"),
+                RealPartPinMapping(pinNumber: 1, terminalName: "out", label: "OUT"),
                 RealPartPinMapping(pinNumber: 2, terminalName: "inverting", label: "IN−"),
                 RealPartPinMapping(pinNumber: 3, terminalName: "noninverting", label: "IN+"),
-                RealPartPinMapping(pinNumber: 4, terminalName: "vss", label: "V−"),
-                RealPartPinMapping(pinNumber: 8, terminalName: "vdd", label: "V+")
+                RealPartPinMapping(pinNumber: 4, terminalName: "vminus", label: "V−"),
+                RealPartPinMapping(pinNumber: 8, terminalName: "vplus", label: "V+")
+            ]
+        case "comparator":
+            return [
+                RealPartPinMapping(pinNumber: 1, terminalName: "out", label: "OUT"),
+                RealPartPinMapping(pinNumber: 2, terminalName: "inverting", label: "IN−"),
+                RealPartPinMapping(pinNumber: 3, terminalName: "noninverting", label: "IN+"),
+                RealPartPinMapping(pinNumber: 4, terminalName: "gnd", label: "GND"),
+                RealPartPinMapping(pinNumber: 8, terminalName: "vcc", label: "VCC")
             ]
         case "timer555", "555-timer":
             return [
                 RealPartPinMapping(pinNumber: 1, terminalName: "gnd", label: "GND"),
-                RealPartPinMapping(pinNumber: 2, terminalName: "trig", label: "TRIG"),
+                RealPartPinMapping(pinNumber: 2, terminalName: "trigger", label: "TRIG"),
                 RealPartPinMapping(pinNumber: 3, terminalName: "out", label: "OUT"),
                 RealPartPinMapping(pinNumber: 4, terminalName: "reset", label: "RST"),
-                RealPartPinMapping(pinNumber: 5, terminalName: "ctrl", label: "CTRL"),
-                RealPartPinMapping(pinNumber: 6, terminalName: "thresh", label: "THRS"),
-                RealPartPinMapping(pinNumber: 7, terminalName: "disch", label: "DISC"),
+                RealPartPinMapping(pinNumber: 5, terminalName: "control", label: "CTRL"),
+                RealPartPinMapping(pinNumber: 6, terminalName: "threshold", label: "THRS"),
+                RealPartPinMapping(pinNumber: 7, terminalName: "discharge", label: "DISC"),
                 RealPartPinMapping(pinNumber: 8, terminalName: "vcc", label: "VCC")
             ]
         default:
@@ -494,7 +502,7 @@ enum DatasheetSpecExtractor {
         ]
         for (pat, pkg) in checks {
             if firstCapture(pat, in: upper) != nil {
-                if upper.contains("LED") {
+                if firstCapture(#"\bLED\b"#, in: upper) != nil {
                     if pkg == .r0603 { return .led0603 }
                     if pkg == .r0805 { return .led0805 }
                 }
@@ -535,7 +543,7 @@ enum DatasheetSpecExtractor {
         if lower.contains("schottky") {
             return (.diode, "schottky", "")
         }
-        if lower.contains("led") || lower.contains("light emitting") {
+        if firstCapture(#"\bled\b"#, in: lower) != nil || lower.contains("light emitting") {
             return (.led, "led", "")
         }
         if lower.contains("diode") || lower.contains("rectifier") {
@@ -993,9 +1001,15 @@ struct PackagePinoutPreviewView: View {
                     ctx.fill(bodyPath, with: .color(bodyFill))
                     ctx.stroke(bodyPath, with: .color(.white.opacity(0.65)), lineWidth: 1.0)
 
-                    // Pin-1 Dot or Cathode Polarity Band
+                    // Pin-1 Dot or Cathode / Negative Polarity Band (aligned to actual cathode/negative pin)
                     if isPolarizedTwoPin {
-                        let band = CGRect(x: bodyRect.minX + 3, y: bodyRect.minY + 1.5, width: 5, height: bodyRect.height - 3)
+                        let pin2IsNegative = pinout.first(where: { $0.pinNumber == 2 }).map { p in
+                            let t = p.terminalName.lowercased()
+                            let l = p.label.lowercased()
+                            return t.contains("cath") || t == "negative" || l.contains("k") || l.contains("-") || l.contains("−")
+                        } ?? false
+                        let bandX = pin2IsNegative ? (bodyRect.maxX - 8) : (bodyRect.minX + 3)
+                        let band = CGRect(x: bandX, y: bodyRect.minY + 1.5, width: 5, height: bodyRect.height - 3)
                         ctx.fill(Path(band), with: .color(Color.white.opacity(0.85)))
                     } else if isIC {
                         let notch = CGRect(x: cx - 5, y: bodyRect.minY - 4, width: 10, height: 8)
@@ -1587,14 +1601,20 @@ struct CustomPartCreatorSheet: View {
                                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                                     .frame(width: 42, alignment: .leading)
                                 TextField("Terminal", text: Binding(
-                                    get: { pinout[idx].terminalName },
-                                    set: { pinout[idx] = RealPartPinMapping(pinNumber: p.pinNumber, terminalName: $0, label: pinout[idx].label) }
+                                    get: { pinout.indices.contains(idx) ? pinout[idx].terminalName : "" },
+                                    set: { nextVal in
+                                        guard pinout.indices.contains(idx) else { return }
+                                        pinout[idx] = RealPartPinMapping(pinNumber: pinout[idx].pinNumber, terminalName: nextVal, label: pinout[idx].label)
+                                    }
                                 ))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11, design: .monospaced))
                                 TextField("Label", text: Binding(
-                                    get: { pinout[idx].label },
-                                    set: { pinout[idx] = RealPartPinMapping(pinNumber: p.pinNumber, terminalName: pinout[idx].terminalName, label: $0) }
+                                    get: { pinout.indices.contains(idx) ? pinout[idx].label : "" },
+                                    set: { nextVal in
+                                        guard pinout.indices.contains(idx) else { return }
+                                        pinout[idx] = RealPartPinMapping(pinNumber: pinout[idx].pinNumber, terminalName: pinout[idx].terminalName, label: nextVal)
+                                    }
                                 ))
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11, design: .monospaced))
@@ -1891,6 +1911,7 @@ struct CustomPartCreatorSheet: View {
         tolText = part.ratings.tolerancePct.map { String(format: "%g", $0) } ?? ""
         pinout = part.pinout.isEmpty ? DatasheetSpecExtractor.defaultPinout(for: elabKind, package: packageCode) : part.pinout
 
+        enableSolverSync = part.simulation.hasSolverParameters
         if let b = part.simulation.bipolar {
             bjtBetaText = String(format: "%.0f", b.forwardBeta)
             bjtEarlyVText = String(format: "%.0f", b.earlyVoltageV)
@@ -1901,7 +1922,7 @@ struct CustomPartCreatorSheet: View {
         }
         if let d = part.simulation.diode {
             // Back-calculate Vf at 10 mA from Shockley equation: Vf = n * Vt * ln(0.01 / Is)
-            let vfEst = min(6.0, max(0.15, d.emissionCoeff * 0.02585 * log(max(1.0, 0.01 / max(1e-18, d.saturationCurrentA)))))
+            let vfEst = min(6.0, max(0.15, d.emissionCoeff * 0.02585 * log(max(1.0, 0.01 / max(1e-30, d.saturationCurrentA)))))
             diodeVfText = String(format: "%.2f", vfEst)
             diodeRsText = String(format: "%g", d.seriesResistanceOhm)
         }
@@ -1914,11 +1935,14 @@ struct CustomPartCreatorSheet: View {
             regIlimText = String(format: "%g", reg.currentLimitA)
         }
         if let p = part.simulation.passive {
-            passiveESRText = String(format: "%g", p.esrOhm)
+            let lossOhm = part.category == .inductor ? p.windingOhm : p.esrOhm
+            passiveESRText = String(format: "%g", lossOhm)
         }
         if let entry = binStore.entry(for: part.id) {
             binQty = entry.quantityOnHand
             binLocation = entry.locationLabel.isEmpty ? "Custom SMD Drawer" : entry.locationLabel
+        } else if !asDuplicate {
+            binQty = 0
         }
         DispatchQueue.main.async { isHydrating = false }
     }
@@ -1947,7 +1971,7 @@ struct CustomPartCreatorSheet: View {
                 let rs = max(0.01, Double(diodeRsText) ?? 0.2)
                 let n = category == .led ? 2.0 : (vf < 0.48 || elabKind == "schottky" ? 1.08 : 1.7)
                 let vt = 0.02585
-                let isA = min(1e-4, max(1e-18, 0.01 * exp(-vf / (n * vt))))
+                let isA = min(1e-2, max(1e-30, 0.01 * exp(-vf / (n * vt))))
                 sim.diode = RealDiodePreset(saturationCurrentA: isA, emissionCoeff: n, seriesResistanceOhm: rs)
             case .opampAnalog:
                 let gbw = max(100, Double(opampGBWText) ?? 1_000_000)
@@ -1957,9 +1981,12 @@ struct CustomPartCreatorSheet: View {
                 let drop = max(0.05, Double(regDropText) ?? 1.1)
                 let ilim = max(0.05, Double(regIlimText) ?? 1.0)
                 sim.regulator = RealRegulatorPreset(dropoutV: drop, outputResistanceOhm: 0.05, currentLimitA: ilim)
-            case .capacitor, .inductor:
+            case .capacitor:
                 let esr = max(0, Double(passiveESRText) ?? 0.05)
-                sim.passive = RealPassivePreset(esrOhm: esr, leakageOhm: 1e9, windingOhm: category == .inductor ? esr : 0)
+                sim.passive = RealPassivePreset(esrOhm: esr, leakageOhm: 1e9, windingOhm: 0)
+            case .inductor:
+                let dcr = max(0, Double(passiveESRText) ?? 0.05)
+                sim.passive = RealPassivePreset(esrOhm: 0, leakageOhm: 0, windingOhm: dcr)
             default:
                 break
             }
@@ -1995,7 +2022,7 @@ struct CustomPartCreatorSheet: View {
             catalogRevision: 1
         )
 
-        binStore.addCustomPart(spec, addToBinQty: binQty, location: binLocation)
+        binStore.addCustomPart(spec, addToBinQty: binQty, location: binLocation, syncZeroQuantity: !partID.isEmpty)
         onSaved?(spec)
         dismiss()
     }
@@ -2007,7 +2034,7 @@ struct CustomPartCreatorSheet: View {
             packageCode: spicePackage,
             lcscCode: spiceLCSC.isEmpty ? nil : spiceLCSC.uppercased()
         )
-        binStore.addCustomPart(spec, addToBinQty: binQty, location: binLocation)
+        binStore.addCustomPart(spec, addToBinQty: binQty, location: binLocation, syncZeroQuantity: !partID.isEmpty)
         onSaved?(spec)
         dismiss()
     }

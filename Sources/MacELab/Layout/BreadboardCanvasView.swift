@@ -210,6 +210,17 @@ struct BreadboardCanvasView: View {
                         focusOnColumn(targetCol, columns: store.breadboardLayout.size.columns)
                     }
                 }
+                .onKeyPress(.escape) {
+                    if wireStartHole != nil {
+                        wireStartHole = nil
+                        return .handled
+                    }
+                    if wireMode {
+                        wireMode = false
+                        return .handled
+                    }
+                    return .ignored
+                }
             }
             .clipped()
         }
@@ -1390,7 +1401,7 @@ struct BreadboardCanvasView: View {
         let guideOn = store.breadboardGuideMode
         let activeStep = activeBuildStep
         let activeIdx = store.breadboardActiveStepIndex
-        let stepOrderByID: [String: Int] = Dictionary(uniqueKeysWithValues: buildPlan.steps.enumerated().map { ($1.id, $0) })
+        let stepOrderByID: [String: Int] = Dictionary(buildPlan.steps.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         func opacityFor(stepID: String) -> Double {
             guard guideOn else { return 1.0 }
@@ -1993,6 +2004,7 @@ private struct BreadboardViewportCatcher: NSViewRepresentable {
                         if event.modifierFlags.contains(.shift) {
                             self.onTiltYaw?(dx * 0.5, dy * 0.5)
                         } else if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option) || !event.hasPreciseScrollingDeltas {
+                            guard abs(dy) > 0.001 else { return nil }
                             let factor = dy > 0 ? 1.07 : 0.935
                             self.onZoom?(factor, pt)
                         } else {

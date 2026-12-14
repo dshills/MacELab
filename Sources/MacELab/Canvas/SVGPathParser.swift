@@ -102,20 +102,20 @@ enum SVGPathParser {
         }
 
         var cmd: Character = " "
-        while i < n {
+        parseLoop: while i < n {
             skipSeparators()
-            if i >= n { break }
+            if i >= n { break parseLoop }
 
             if isCommand(chars[i]) {
                 cmd = chars[i]
                 i += 1
             } else if cmd == " " {
-                break
+                break parseLoop
             }
 
             switch cmd {
             case "M", "m":
-                guard let x = readNumber(), let y = readNumber() else { break }
+                guard let x = readNumber(), let y = readNumber() else { break parseLoop }
                 let pt = cmd == "m" ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
                 path.move(to: pt)
                 current = pt
@@ -125,7 +125,7 @@ enum SVGPathParser {
                 cmd = cmd == "m" ? "l" : "L"
 
             case "L", "l":
-                guard let x = readNumber(), let y = readNumber() else { break }
+                guard let x = readNumber(), let y = readNumber() else { break parseLoop }
                 let pt = cmd == "l" ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
                 path.addLine(to: pt)
                 current = pt
@@ -133,7 +133,7 @@ enum SVGPathParser {
                 lastCommand = cmd
 
             case "H", "h":
-                guard let x = readNumber() else { break }
+                guard let x = readNumber() else { break parseLoop }
                 let pt = CGPoint(x: cmd == "h" ? current.x + x : x, y: current.y)
                 path.addLine(to: pt)
                 current = pt
@@ -141,7 +141,7 @@ enum SVGPathParser {
                 lastCommand = cmd
 
             case "V", "v":
-                guard let y = readNumber() else { break }
+                guard let y = readNumber() else { break parseLoop }
                 let pt = CGPoint(x: current.x, y: cmd == "v" ? current.y + y : y)
                 path.addLine(to: pt)
                 current = pt
@@ -151,7 +151,7 @@ enum SVGPathParser {
             case "C", "c":
                 guard let x1 = readNumber(), let y1 = readNumber(),
                       let x2 = readNumber(), let y2 = readNumber(),
-                      let x = readNumber(), let y = readNumber() else { break }
+                      let x = readNumber(), let y = readNumber() else { break parseLoop }
                 let rel = cmd == "c"
                 let c1 = CGPoint(x: rel ? current.x + x1 : x1, y: rel ? current.y + y1 : y1)
                 let c2 = CGPoint(x: rel ? current.x + x2 : x2, y: rel ? current.y + y2 : y2)
@@ -163,7 +163,7 @@ enum SVGPathParser {
 
             case "S", "s":
                 guard let x2 = readNumber(), let y2 = readNumber(),
-                      let x = readNumber(), let y = readNumber() else { break }
+                      let x = readNumber(), let y = readNumber() else { break parseLoop }
                 let rel = cmd == "s"
                 let c1: CGPoint
                 if lastCommand == "C" || lastCommand == "c" || lastCommand == "S" || lastCommand == "s" {
@@ -180,9 +180,24 @@ enum SVGPathParser {
 
             case "Q", "q":
                 guard let x1 = readNumber(), let y1 = readNumber(),
-                      let x = readNumber(), let y = readNumber() else { break }
+                      let x = readNumber(), let y = readNumber() else { break parseLoop }
                 let rel = cmd == "q"
                 let c1 = CGPoint(x: rel ? current.x + x1 : x1, y: rel ? current.y + y1 : y1)
+                let pt = CGPoint(x: rel ? current.x + x : x, y: rel ? current.y + y : y)
+                path.addQuadCurve(to: pt, control: c1)
+                current = pt
+                lastControl = c1
+                lastCommand = cmd
+
+            case "T", "t":
+                guard let x = readNumber(), let y = readNumber() else { break parseLoop }
+                let rel = cmd == "t"
+                let c1: CGPoint
+                if lastCommand == "Q" || lastCommand == "q" || lastCommand == "T" || lastCommand == "t" {
+                    c1 = CGPoint(x: 2 * current.x - lastControl.x, y: 2 * current.y - lastControl.y)
+                } else {
+                    c1 = current
+                }
                 let pt = CGPoint(x: rel ? current.x + x : x, y: rel ? current.y + y : y)
                 path.addQuadCurve(to: pt, control: c1)
                 current = pt
@@ -193,7 +208,7 @@ enum SVGPathParser {
                 guard let rx = readNumber(), let ry = readNumber(),
                       let xAxisRotation = readNumber(),
                       let largeArc = readFlag(), let sweep = readFlag(),
-                      let x = readNumber(), let y = readNumber() else { break }
+                      let x = readNumber(), let y = readNumber() else { break parseLoop }
                 let rel = cmd == "a"
                 let end = CGPoint(x: rel ? current.x + x : x, y: rel ? current.y + y : y)
                 addSVGArc(to: &path, from: current, to: end, rx: rx, ry: ry, angleDeg: xAxisRotation, largeArc: largeArc, sweep: sweep)

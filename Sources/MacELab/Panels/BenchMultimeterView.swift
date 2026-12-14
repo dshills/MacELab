@@ -39,6 +39,8 @@ struct DMMProbeTarget: Equatable, Sendable {
     let terminalRef: String?
     let breadboardStripID: String?
 
+    var isGround: Bool { source == .groundReference }
+
     static let ground = DMMProbeTarget(
         source: .groundReference,
         label: "GND (0 V)",
@@ -184,20 +186,25 @@ enum BenchMultimeterEngine {
             return false
         }()
 
-        // Detect probing across the two pins of the same component (e.g. R1.1 <-> R1.2 or D1.anode <-> D1.cathode)
+        // Detect probing across two DISTINCT pins of the same component (e.g. R1.1 <-> R1.2)
+        func acStats(from vals: [Double]) -> (rms: Double, pkPk: Double)? {
+            guard !vals.isEmpty, let lo = vals.min(), let hi = vals.max() else { return nil }
+            let mean = vals.reduce(0.0, +) / Double(vals.count)
+            let acSq = vals.reduce(0.0) { $0 + ($1 - mean) * ($1 - mean) } / Double(vals.count)
+            return (sqrt(max(0.0, acSq)), hi - lo)
+        }
+
         var compSummary: String?
         var scopeRMS: Double?
         var scopePkPk: Double?
-        if let rRef = red.terminalRef, let bRef = effectiveBlack.terminalRef {
+        if let rRef = red.terminalRef, let bRef = effectiveBlack.terminalRef, rRef != bRef {
             let rComp = String(rRef.split(separator: ".").first ?? "")
             let bComp = String(bRef.split(separator: ".").first ?? "")
             if !rComp.isEmpty && rComp == bComp {
-                if let tr = snapshot?.scope?.traces?.first(where: { $0.probe.id == "v:\(rComp)" }) {
-                    let vals = tr.points.compactMap(\.value).filter(\.isFinite)
-                    if let lo = vals.min(), let hi = vals.max(), !vals.isEmpty {
-                        scopePkPk = hi - lo
-                        scopeRMS = sqrt(vals.reduce(0.0) { $0 + $1 * $1 } / Double(vals.count))
-                    }
+                if let tr = snapshot?.scope?.traces?.first(where: { $0.probe.id == "v:\(rComp)" }),
+                   let stats = acStats(from: tr.points.map(\.value).filter(\.isFinite)) {
+                    scopePkPk = stats.pkPk
+                    scopeRMS = stats.rms
                 }
                 if let dv = deltaV {
                     var summary = "Across \(rComp): ΔV = \(EngineeringFormat.value(dv, unit: "V", digits: 4))"
@@ -208,15 +215,13 @@ enum BenchMultimeterEngine {
                 }
             }
         }
-        // Fallback AC RMS/Pk-Pk from single-component scope trace if Red touches a probed part
-        if scopeRMS == nil, let rRef = red.terminalRef {
-            let rComp = String(rRef.split(separator: ".").first ?? "")
-            if let tr = snapshot?.scope?.traces?.first(where: { $0.probe.id == "v:\(rComp)" }) {
-                let vals = tr.points.compactMap(\.value).filter(\.isFinite)
-                if let lo = vals.min(), let hi = vals.max(), !vals.isEmpty {
-                    scopePkPk = hi - lo
-                    scopeRMS = sqrt(vals.reduce(0.0) { $0 + $1 * $1 } / Double(vals.count))
-                }
+        // Fallback AC RMS/Pk-Pk only when Black is on GND and Red matches a node-to-ground trace
+        let blackIsOnGround = effectiveBlack.isGround || (blkNet != nil && blkNet == netInfo.groundNetID)
+        if scopeRMS == nil, !continuous, blackIsOnGround, let rRef = red.terminalRef {
+            if let tr = snapshot?.scope?.traces?.first(where: { $0.probe.positive == rRef && ($0.probe.reference == nil || $0.probe.reference == "GND" || $0.probe.reference == "ground") }),
+               let stats = acStats(from: tr.points.map(\.value).filter(\.isFinite)) {
+                scopePkPk = stats.pkPk
+                scopeRMS = stats.rms
             }
         }
 
@@ -233,17 +238,19 @@ enum BenchMultimeterEngine {
                 secondary = "Node floating or simulation paused — run simulation to sample"
             }
         case .voltsAC:
-            let rms = scopeRMS ?? deltaV.map { abs($0) }
-            if let r = rms {
+            if continuous {
+                primary = "0.000 V AC"
+                secondary = "Probes on same node (ΔV = 0 V)"
+            } else if let r = scopeRMS {
                 primary = "\(EngineeringFormat.value(r, unit: "V", digits: 4)) RMS"
                 if let pp = scopePkPk {
-                    secondary = "Pk-Pk \(EngineeringFormat.value(pp, unit: "V", digits: 3))  ·  DC \(EngineeringFormat.value(deltaV, unit: "V"))"
+                    secondary = "AC Pk-Pk \(EngineeringFormat.value(pp, unit: "V", digits: 3))  ·  DC \(EngineeringFormat.value(deltaV, unit: "V"))"
                 } else {
-                    secondary = "Pin probe to Scope for live AC Pk-Pk · DC \(EngineeringFormat.value(deltaV, unit: "V"))"
+                    secondary = "DC \(EngineeringFormat.value(deltaV, unit: "V"))"
                 }
             } else {
-                primary = "0.000 V"
-                secondary = "No AC waveform detected on probed node"
+                primary = "0.000 V AC"
+                secondary = "Plot node on Scope for AC RMS · DC \(EngineeringFormat.value(deltaV, unit: "V"))"
             }
         case .continuity:
             primary = continuous ? "SHORT · 0.0 Ω" : "OPEN (OL)"
@@ -421,8 +428,8 @@ struct BenchMultimeterHUD: View {
 
                 Button {
                     let prevRed = store.dmmRedProbe
-                    store.dmmRedProbe = store.dmmBlackProbe
-                    store.dmmBlackProbe = prevRed
+                    store.dmmRedProbe = store.dmmBlackProbe ?? .ground
+                    store.dmmBlackProbe = prevRed ?? .ground
                 } label: {
                     Label("Swap", systemImage: "arrow.left.arrow.right")
                 }

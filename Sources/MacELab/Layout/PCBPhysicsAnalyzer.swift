@@ -718,18 +718,22 @@ enum PCBPhysicsAnalyzer {
         // 4a-real. Datasheet-Driven Real Part Thermal Tj & Capacitor 70% Voltage Derating DRC
         var compWorkingV: [String: Double] = [:]
         if let wires = snap.display?.wires {
-            var perCompV: [String: [Double]] = [:]
+            var perCompTermV: [String: [String: Double]] = [:]
             for w in wires {
                 guard let v = w.voltage, v.isFinite else { continue }
                 for ep in [w.from, w.to].compactMap({ $0 }) {
                     if let dot = ep.firstIndex(of: ".") {
-                        perCompV[String(ep[..<dot]), default: []].append(v)
+                        let cid = String(ep[..<dot])
+                        perCompTermV[cid, default: [:]][ep] = v
                     }
                 }
             }
-            for (cid, vs) in perCompV {
-                if let lo = vs.min(), let hi = vs.max() {
-                    compWorkingV[cid] = max(abs(hi - lo), max(abs(lo), abs(hi)))
+            for (cid, termMap) in perCompTermV {
+                let vs = Array(termMap.values)
+                if vs.count >= 2, let lo = vs.min(), let hi = vs.max() {
+                    compWorkingV[cid] = abs(hi - lo)
+                } else if let only = vs.first {
+                    compWorkingV[cid] = abs(only)
                 }
             }
         }
@@ -1009,11 +1013,16 @@ enum PCBPhysicsAnalyzer {
             let isRot = (abs(pl.rotationDeg) % 180) == 90
             let w = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) + 4.4
             let h = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) + 4.4
+            let edge = layout.designRules.edgeClearanceMM
+            let x1 = max(edge, pl.xMM - w * 0.5)
+            let y1 = max(edge, pl.yMM - h * 0.5)
+            let x2 = min(max(edge, layout.widthMM - edge), pl.xMM + w * 0.5)
+            let y2 = min(max(edge, layout.heightMM - edge), pl.yMM + h * 0.5)
             let r = CGRect(
-                x: max(layout.designRules.edgeClearanceMM, pl.xMM - w * 0.5),
-                y: max(layout.designRules.edgeClearanceMM, pl.yMM - h * 0.5),
-                width: min(w, layout.widthMM - 2 * layout.designRules.edgeClearanceMM),
-                height: min(h, layout.heightMM - 2 * layout.designRules.edgeClearanceMM)
+                x: x1,
+                y: y1,
+                width: max(0, x2 - x1),
+                height: max(0, y2 - y1)
             )
             thermalIslands.append(PCBThermalIsland(
                 componentID: pl.componentID,
@@ -1456,12 +1465,14 @@ enum PCBPhysicsAnalyzer {
         var heatSource = [Double](repeating: 0, count: n)
         var sinkBoost = [Double](repeating: 1.0, count: n)
 
-        let cellW = layout.widthMM / Double(cols - 1)
-        let cellH = layout.heightMM / Double(rows - 1)
+        let safeW = max(10.0, layout.widthMM)
+        let safeH = max(10.0, layout.heightMM)
+        let cellW = safeW / Double(cols - 1)
+        let cellH = safeH / Double(rows - 1)
 
         // Deposit component power dissipation onto grid cells
         for pl in layout.placements {
-            guard let est = thermalEstimates[pl.componentID], est.powerW > 0.005 else { continue }
+            guard pl.xMM.isFinite, pl.yMM.isFinite, let est = thermalEstimates[pl.componentID], est.powerW > 0.005 else { continue }
             let cx = max(0, min(cols - 1, Int((pl.xMM / cellW).rounded())))
             let cy = max(0, min(rows - 1, Int((pl.yMM / cellH).rounded())))
             // Spread slightly across 3x3 package footprint kernel

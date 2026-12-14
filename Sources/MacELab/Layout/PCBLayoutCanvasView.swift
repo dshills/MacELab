@@ -50,6 +50,7 @@ struct PCBLayoutCanvasView: View {
     // Caliper measure tool state
     @State private var measureStartMM: PCBPointMM?
     @State private var measureEndMM: PCBPointMM?
+    @State private var isMeasuringDrag = false
 
     // Hover & selection state
     @State private var hoverMM: PCBPointMM?
@@ -331,6 +332,14 @@ struct PCBLayoutCanvasView: View {
         }
         .onAppear {
             highlightedNetID = store.highlightedNetID
+            if !availableRoutingLayers.contains(activeLayer) {
+                activeLayer = .frontCopper
+            }
+        }
+        .onChange(of: store.pcbLayout.stackup) { _, _ in
+            if !availableRoutingLayers.contains(activeLayer) {
+                activeLayer = .frontCopper
+            }
         }
         .onChange(of: store.highlightedNetID) { _, nextNet in
             if highlightedNetID != nextNet {
@@ -1181,56 +1190,63 @@ struct PCBLayoutCanvasView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Inspect \(issues.count) DRC issue\(issues.count == 1 ? "" : "s")")
+                    .popover(isPresented: $showDRCEndpoints, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("DRC Findings (\(issues.count))")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                Spacer()
+                                if issues.count > 24 {
+                                    Text("Showing first 24")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    ForEach(issues.prefix(24)) { v in
+                                        Button {
+                                            jumpToDRCViolation(v)
+                                        } label: {
+                                            HStack(alignment: .top, spacing: 6) {
+                                                Circle()
+                                                    .fill(v.severity == "error" ? palette.danger : palette.warning)
+                                                    .frame(width: 6, height: 6)
+                                                    .padding(.top, 4)
+                                                VStack(alignment: .leading, spacing: 1.5) {
+                                                    Text(v.title)
+                                                        .font(.system(size: 11, weight: .semibold))
+                                                        .foregroundStyle(.primary)
+                                                    Text(v.action)
+                                                        .font(.system(size: 10))
+                                                        .foregroundStyle(.secondary)
+                                                        .fixedSize(horizontal: false, vertical: true)
+                                                }
+                                                Spacer()
+                                                if v.locationMM != nil {
+                                                    Image(systemName: "scope")
+                                                        .font(.system(size: 10))
+                                                        .foregroundStyle(palette.accent)
+                                                }
+                                            }
+                                            .padding(6)
+                                            .background(palette.surfaceSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: 260)
+                        }
+                        .padding(10)
+                        .frame(width: 370, alignment: .leading)
+                    }
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke((issues.isEmpty ? palette.borderSubtle : drcTone.opacity(0.45)), lineWidth: 1))
-
-            if showDRCEndpoints && !issues.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 5) {
-                            ForEach(issues.prefix(12)) { v in
-                                Button {
-                                    jumpToDRCViolation(v)
-                                } label: {
-                                    HStack(alignment: .top, spacing: 6) {
-                                        Circle()
-                                            .fill(v.severity == "error" ? palette.danger : palette.warning)
-                                            .frame(width: 6, height: 6)
-                                            .padding(.top, 4)
-                                        VStack(alignment: .leading, spacing: 1.5) {
-                                            Text(v.title)
-                                                .font(.system(size: 11, weight: .semibold))
-                                                .foregroundStyle(.primary)
-                                            Text(v.action)
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(.secondary)
-                                                .fixedSize(horizontal: false, vertical: true)
-                                        }
-                                        Spacer()
-                                        if v.locationMM != nil {
-                                            Image(systemName: "scope")
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(palette.accent)
-                                        }
-                                    }
-                                    .padding(6)
-                                    .background(palette.surfaceSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .frame(maxHeight: 200)
-                }
-                .padding(8)
-                .frame(maxWidth: 370, alignment: .leading)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(drcTone.opacity(0.45), lineWidth: 1))
-            }
         }
     }
 
@@ -1286,7 +1302,8 @@ struct PCBLayoutCanvasView: View {
 
                 if activeTool == .measure {
                     let startPt = geom.screenToMM(value.startLocation)
-                    if measureStartMM == nil {
+                    if !isMeasuringDrag {
+                        isMeasuringDrag = true
                         measureStartMM = hitTestPad(at: startPt)?.point ?? startPt
                     }
                     measureEndMM = hitTestPad(at: ptMM)?.point ?? ptMM
@@ -1318,6 +1335,7 @@ struct PCBLayoutCanvasView: View {
                 let moved = hypot(value.translation.width, value.translation.height)
 
                 if activeTool == .measure {
+                    isMeasuringDrag = false
                     if moved <= 3 {
                         measureStartMM = nil
                         measureEndMM = nil
@@ -1364,9 +1382,14 @@ struct PCBLayoutCanvasView: View {
 
                 switch activeTool {
                 case .via:
+                    guard endMM.x >= 0, endMM.x <= store.pcbLayout.widthMM,
+                          endMM.y >= 0, endMM.y <= store.pcbLayout.heightMM else { break }
+                    let margin = max(store.pcbLayout.designRules.edgeClearanceMM + 0.5, 1.0)
+                    let clampedX = min(max(endMM.x, margin), max(margin, store.pcbLayout.widthMM - margin))
+                    let clampedY = min(max(endMM.y, margin), max(margin, store.pcbLayout.heightMM - margin))
                     let snapped = PCBPointMM(
-                        x: PCBAutoLayoutEngine.snapToGrid(endMM.x, grid: store.pcbLayout.gridMM),
-                        y: PCBAutoLayoutEngine.snapToGrid(endMM.y, grid: store.pcbLayout.gridMM)
+                        x: PCBAutoLayoutEngine.snapToGrid(clampedX, grid: store.pcbLayout.gridMM),
+                        y: PCBAutoLayoutEngine.snapToGrid(clampedY, grid: store.pcbLayout.gridMM)
                     )
                     store.addPCBVia(netID: routingNetID ?? highlightedNetID ?? netInfo.groundNetID ?? "GND", at: snapped)
 
@@ -1492,9 +1515,20 @@ struct PCBLayoutCanvasView: View {
     }
 
     private func hitTestTrace(at ptMM: PCBPointMM) -> PCBTrace? {
+        let stackup = store.pcbLayout.stackup
         for tr in store.pcbLayout.traces.reversed() where tr.points.count >= 2 {
-            if tr.layer == .frontCopper && !visibility.frontCopper { continue }
-            if tr.layer == .backCopper && !visibility.backCopper { continue }
+            switch tr.layer {
+            case .frontCopper:
+                if !visibility.frontCopper { continue }
+            case .backCopper:
+                if !visibility.backCopper { continue }
+            case .innerPower:
+                if !(stackup.hasDedicatedGroundPlane && visibility.innerPower) { continue }
+            case .innerSignal3, .innerPower4:
+                if !(stackup == .sixLayer && visibility.innerPower) { continue }
+            case .innerGround:
+                if !(stackup.hasDedicatedGroundPlane && visibility.innerPower) { continue }
+            }
             for i in 0..<(tr.points.count - 1) {
                 if PCBAutoLayoutEngine.distToSegment(p: ptMM, a: tr.points[i], b: tr.points[i + 1]) <= max(0.95, tr.widthMM) {
                     return tr
@@ -2502,8 +2536,9 @@ struct PCBLayoutCanvasView: View {
 
             for pad in fp.pads {
                 let pt = geom.mmToScreen(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: effective))
-                let pw = max(5.0, CGFloat(pad.padWidthMM) * geom.pxPerMM)
-                let ph = max(5.0, CGFloat(pad.padHeightMM) * geom.pxPerMM)
+                let (padHW, padHH) = PhysicalNetlistHelper.padWorldHalfSize(pad: pad, placement: effective)
+                let pw = max(5.0, CGFloat(padHW * 2.0) * geom.pxPerMM)
+                let ph = max(5.0, CGFloat(padHH * 2.0) * geom.pxPerMM)
                 let pr = CGRect(x: pt.x - pw * 0.5, y: pt.y - ph * 0.5, width: pw, height: ph)
 
                 let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]

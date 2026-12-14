@@ -1013,9 +1013,9 @@ enum PCBShopDrawingEngine {
         let scaleRatio: Double = {
             if let fixed = options.scale.fixedRatio {
                 if fixed > autoRatio * 1.01 {
-                    warnings.append("Fixed scale \(options.scale.rawValue) exceeds available viewport on \(options.paper.rawValue); consider Automatic or a larger paper size.")
+                    warnings.append("Fixed scale \(options.scale.rawValue) exceeds available viewport on \(options.paper.rawValue); clamped to fit.")
                 }
-                return min(fixed, autoRatio * 1.15)
+                return min(fixed, autoRatio)
             }
             return autoRatio
         }()
@@ -1043,8 +1043,9 @@ enum PCBShopDrawingEngine {
                     let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
                     for pad in fp.pads {
                         let p = pt(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl))
-                        let pw = max(1.4, CGFloat(pad.padWidthMM) * pxPerMM)
-                        let ph = max(1.4, CGFloat(pad.padHeightMM) * pxPerMM)
+                        let (padHW, padHH) = PhysicalNetlistHelper.padWorldHalfSize(pad: pad, placement: pl)
+                        let pw = max(1.4, CGFloat(padHW * 2.0) * pxPerMM)
+                        let ph = max(1.4, CGFloat(padHH * 2.0) * pxPerMM)
                         if pad.isSMD || pad.isSquare {
                             canvas.fillRect(CGRect(x: p.x - pw * 0.5, y: p.y - ph * 0.5, width: pw, height: ph), color: BlueprintColors.padFill)
                         } else {
@@ -1240,7 +1241,8 @@ enum PCBShopDrawingEngine {
             canvas.drawText("QTY", at: CGPoint(x: rightRect.maxX - 4, y: cursorY + 1), size: 6.8, bold: true, alignment: .right, color: BlueprintColors.inkMuted)
             cursorY -= 14
 
-            for (rowIdx, entry) in drillTable.prefix(7).enumerated() {
+            let maxVisibleDrills = drillTable.count > 7 ? 6 : 7
+            for (rowIdx, entry) in drillTable.prefix(maxVisibleDrills).enumerated() {
                 if rowIdx % 2 == 1 {
                     canvas.fillRect(CGRect(x: rightRect.minX, y: cursorY - 3, width: rightRect.width, height: 12), color: .init(r: 0.975, g: 0.984, b: 0.994, a: 1))
                 }
@@ -1249,6 +1251,13 @@ enum PCBShopDrawingEngine {
                 canvas.drawText(entry.plated ? "PTH" : "NPTH", at: CGPoint(x: rightRect.minX + 86, y: cursorY), size: 7.2, bold: true, color: entry.plated ? BlueprintColors.blueprint : BlueprintColors.inkMuted)
                 canvas.drawText(entry.role, at: CGPoint(x: rightRect.minX + 126, y: cursorY), size: 7.2, color: BlueprintColors.inkMuted)
                 canvas.drawText("\(entry.count)", at: CGPoint(x: rightRect.maxX - 4, y: cursorY), size: 7.5, bold: true, mono: true, alignment: .right, color: BlueprintColors.inkPrimary)
+                cursorY -= 12.2
+            }
+            if drillTable.count > maxVisibleDrills {
+                let extraEntries = drillTable.dropFirst(maxVisibleDrills)
+                let extraHoleCount = extraEntries.reduce(0) { $0 + $1.count }
+                canvas.drawText("+\(extraEntries.count) more drill size\(extraEntries.count == 1 ? "" : "s") (see Excellon .drl)", at: CGPoint(x: rightRect.minX + 30, y: cursorY), size: 6.9, color: BlueprintColors.inkMuted)
+                canvas.drawText("\(extraHoleCount)", at: CGPoint(x: rightRect.maxX - 4, y: cursorY), size: 7.2, bold: true, mono: true, alignment: .right, color: BlueprintColors.inkMuted)
                 cursorY -= 12.2
             }
         }
@@ -1463,7 +1472,16 @@ enum PCBShopDrawingEngine {
         let bw = max(10.0, layout.widthMM)
         let bh = max(10.0, layout.heightMM)
         let autoRatio = min(Double(drawArea.width) / (bw * Double(ptsPerMM)), Double(drawArea.height) / (bh * Double(ptsPerMM)))
-        let scaleRatio = options.scale.fixedRatio.map { min($0, autoRatio * 1.1) } ?? autoRatio
+        let scaleRatio: Double = {
+            if let fixed = options.scale.fixedRatio {
+                if fixed > autoRatio * 1.01 {
+                    let msg = "Fixed scale \(options.scale.rawValue) exceeds assembly viewport on \(options.paper.rawValue); clamped to fit."
+                    if !warnings.contains(msg) { warnings.append(msg) }
+                }
+                return min(fixed, autoRatio)
+            }
+            return autoRatio
+        }()
         let pxPerMM = ptsPerMM * CGFloat(scaleRatio)
 
         let boardW = CGFloat(bw) * pxPerMM
@@ -1497,8 +1515,9 @@ enum PCBShopDrawingEngine {
                 let padStroke = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.62, g: 0.70, b: 0.79, a: 0.85, width: 0.45, dash: [])
                 for pad in fp.pads {
                     let p = pt(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl))
-                    let pw = max(1.8, CGFloat(pad.padWidthMM) * pxPerMM)
-                    let ph = max(1.8, CGFloat(pad.padHeightMM) * pxPerMM)
+                    let (padHW, padHH) = PhysicalNetlistHelper.padWorldHalfSize(pad: pad, placement: pl)
+                    let pw = max(1.8, CGFloat(padHW * 2.0) * pxPerMM)
+                    let ph = max(1.8, CGFloat(padHH * 2.0) * pxPerMM)
                     if pad.isSMD || pad.isSquare {
                         let pr = CGRect(x: p.x - pw * 0.5, y: p.y - ph * 0.5, width: pw, height: ph)
                         canvas.fillRect(pr, color: BlueprintColors.padFill)
@@ -1912,8 +1931,9 @@ enum PCBShopDrawingEngine {
 
                     for pad in fp.pads {
                         let p = dPt(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl))
-                        let pw = max(2.2, CGFloat(pad.padWidthMM) * magPxPerMM)
-                        let ph = max(2.2, CGFloat(pad.padHeightMM) * magPxPerMM)
+                        let (padHW, padHH) = PhysicalNetlistHelper.padWorldHalfSize(pad: pad, placement: pl)
+                        let pw = max(2.2, CGFloat(padHW * 2.0) * magPxPerMM)
+                        let ph = max(2.2, CGFloat(padHH * 2.0) * magPxPerMM)
                         if pad.isSMD || pad.isSquare {
                             canvas.fillRect(CGRect(x: p.x - pw * 0.5, y: p.y - ph * 0.5, width: pw, height: ph), color: BlueprintColors.padFill)
                         } else {
@@ -2203,7 +2223,8 @@ enum PCBShopDrawingEngine {
             "0", "SECTION",
             "2", "TABLES",
             "0", "TABLE",
-            "2", "LAYER"
+            "2", "LAYER",
+            "70", "\(PCBDrawingVectorPage.Layer.allCases.count)"
         ]
 
         for layer in PCBDrawingVectorPage.Layer.allCases {
@@ -2223,23 +2244,61 @@ enum PCBShopDrawingEngine {
             "2", "ENTITIES"
         ])
 
+        // Liang-Barsky line segment clipper so clipped Detail A traces never escape their box in DXF viewers
+        func clipSegment(_ a: CGPoint, _ b: CGPoint, to rect: CGRect) -> (CGPoint, CGPoint)? {
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            var t0: CGFloat = 0.0
+            var t1: CGFloat = 1.0
+            let checks: [(CGFloat, CGFloat)] = [
+                (-dx, a.x - rect.minX),
+                (dx,  rect.maxX - a.x),
+                (-dy, a.y - rect.minY),
+                (dy,  rect.maxY - a.y)
+            ]
+            for (p, q) in checks {
+                if abs(p) < 1e-9 {
+                    if q < 0 { return nil }
+                } else {
+                    let r = q / p
+                    if p < 0 {
+                        if r > t1 { return nil }
+                        if r > t0 { t0 = r }
+                    } else {
+                        if r < t0 { return nil }
+                        if r < t1 { t1 = r }
+                    }
+                }
+            }
+            return (
+                CGPoint(x: a.x + t0 * dx, y: a.y + t0 * dy),
+                CGPoint(x: a.x + t1 * dx, y: a.y + t1 * dy)
+            )
+        }
+
+        func emitLine(_ a: CGPoint, _ b: CGPoint, layerName: String, clip: CGRect?) {
+            let seg: (CGPoint, CGPoint)? = clip.map { clipSegment(a, b, to: $0) } ?? (a, b)
+            guard let (p0, p1) = seg else { return }
+            dxf.append(contentsOf: [
+                "0", "LINE",
+                "8", layerName,
+                "10", mm(p0.x), "20", mm(p0.y), "30", "0.0",
+                "11", mm(p1.x), "21", mm(p1.y), "31", "0.0"
+            ])
+        }
+
         for item in page.items {
             let layerName = item.layer.rawValue
+            let clip = item.clipRect
             switch item.primitive {
             case .stroke(let pts, let closed, _):
                 guard pts.count >= 2 else { continue }
                 let count = closed ? pts.count : (pts.count - 1)
                 for i in 0..<count {
-                    let a = pts[i]
-                    let b = pts[(i + 1) % pts.count]
-                    dxf.append(contentsOf: [
-                        "0", "LINE",
-                        "8", layerName,
-                        "10", mm(a.x), "20", mm(a.y), "30", "0.0",
-                        "11", mm(b.x), "21", mm(b.y), "31", "0.0"
-                    ])
+                    emitLine(pts[i], pts[(i + 1) % pts.count], layerName: layerName, clip: clip)
                 }
             case .circleStroke(let center, let rad, _), .circleFill(let center, let rad, _):
+                if let clip, !clip.insetBy(dx: -rad, dy: -rad).contains(center) { continue }
                 dxf.append(contentsOf: [
                     "0", "CIRCLE",
                     "8", layerName,
@@ -2247,7 +2306,11 @@ enum PCBShopDrawingEngine {
                     "40", mm(rad)
                 ])
             case .text(let t):
-                let cleanText = t.value.replacingOccurrences(of: "\n", with: " ")
+                if let clip, !clip.contains(t.origin) { continue }
+                let cleanText = t.value
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
                 let deg = t.rotationRad * 180.0 / .pi
                 dxf.append(contentsOf: [
                     "0", "TEXT",
@@ -2257,8 +2320,30 @@ enum PCBShopDrawingEngine {
                     "50", String(format: "%.1f", deg),
                     "1", cleanText
                 ])
-            case .rectFill, .polyFill:
-                break
+                if t.alignment == .center || t.alignment == .right {
+                    let hJust = t.alignment == .center ? "1" : "2"
+                    dxf.append(contentsOf: [
+                        "72", hJust,
+                        "11", mm(t.origin.x), "21", mm(t.origin.y), "31", "0.0"
+                    ])
+                }
+            case .rectFill(let rect, _):
+                // Emit copper pads and structural rects as closed LINE outlines; skip subtle zebra/panel shading
+                guard item.layer == .copper || item.layer == .outline || item.layer == .silkscreen else { continue }
+                let corners = [
+                    CGPoint(x: rect.minX, y: rect.minY),
+                    CGPoint(x: rect.maxX, y: rect.minY),
+                    CGPoint(x: rect.maxX, y: rect.maxY),
+                    CGPoint(x: rect.minX, y: rect.maxY)
+                ]
+                for i in 0..<4 {
+                    emitLine(corners[i], corners[(i + 1) % 4], layerName: layerName, clip: clip)
+                }
+            case .polyFill(let pts, _):
+                guard pts.count >= 2 else { continue }
+                for i in 0..<pts.count {
+                    emitLine(pts[i], pts[(i + 1) % pts.count], layerName: layerName, clip: clip)
+                }
             }
         }
 

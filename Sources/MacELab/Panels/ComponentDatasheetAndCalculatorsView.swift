@@ -427,7 +427,10 @@ enum ElectronicsCalculatorEngine {
 
     static func ledResistor(supplyV: Double, forwardV: Double, currentMA: Double) -> (exactOhms: Double, e24Ohms: Double, actualCurrentMA: Double, powerW: Double) {
         let iA = max(0.0001, currentMA / 1000.0)
-        let drop = max(0.0, supplyV - forwardV)
+        let drop = supplyV - forwardV
+        guard drop > 0 else {
+            return (0, 0, 0, 0)
+        }
         let exact = drop / iA
         let e24 = max(10.0, nearestE24(exact, roundUp: true))
         let actualI = drop / e24
@@ -535,11 +538,21 @@ struct ElectronicsCalculatorsPopover: View {
                     }
                 }
                 resultBox {
-                    resultLine("Nearest E24 Resistor", EngineeringFormat.value(res.e24Ohms, unit: "Ω"), accent: true)
-                    resultLine("Exact Value", EngineeringFormat.value(res.exactOhms, unit: "Ω"))
-                    resultLine("Actual Current", String(format: "%.1f mA", res.actualCurrentMA))
-                    resultLine("Resistor Power", "\(EngineeringFormat.value(res.powerW, unit: "W")) (\(res.powerW > 0.25 ? "use 1/2 W" : "1/4 W OK"))")
-                    applyResistorButton(ohms: res.e24Ohms)
+                    if res.e24Ohms <= 0 {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("Supply voltage must exceed LED forward voltage Vf to light the LED.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        resultLine("Nearest E24 Resistor", EngineeringFormat.value(res.e24Ohms, unit: "Ω"), accent: true)
+                        resultLine("Exact Value", EngineeringFormat.value(res.exactOhms, unit: "Ω"))
+                        resultLine("Actual Current", String(format: "%.1f mA", res.actualCurrentMA))
+                        resultLine("Resistor Power", "\(EngineeringFormat.value(res.powerW, unit: "W")) (\(res.powerW > 0.25 ? "use 1/2 W" : "1/4 W OK"))")
+                        applyResistorButton(ohms: res.e24Ohms)
+                    }
                 }
 
             case .divider:
