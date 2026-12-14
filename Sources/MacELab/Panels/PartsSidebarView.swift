@@ -255,25 +255,42 @@ struct PartsSidebarView: View {
                 Button {
                     store.activeModal = .examples
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Image(systemName: "sparkles.rectangle.stack")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.accent)
                         Text("Examples")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                         Text("\(store.totalExampleCount)")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, 4.5)
                             .padding(.vertical, 1)
                             .background(palette.surfaceSubtle, in: Capsule())
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 5)
                     .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
                 }
                 .buttonStyle(.plain)
                 .help("Browse \(store.totalExampleCount) example circuits")
+
+                Button {
+                    store.activeModal = .designWizard
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.accent)
+                        Text("Wizard")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 5)
+                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .help("Design From Goal Wizard (⇧⌘W) — auto-calculate & wire real circuits")
 
                 Spacer()
 

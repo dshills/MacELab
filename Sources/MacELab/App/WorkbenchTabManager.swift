@@ -159,6 +159,26 @@ final class WorkbenchTabManager: ObservableObject {
         return openNewTab(blank: false, exampleID: id, exampleTitle: title)
     }
 
+    /// Builds a Design-From-Goal wizard blueprint in a fresh tab (or reuses an empty blank active tab).
+    @discardableResult
+    func openWizardBlueprintInTab(_ blueprint: CircuitDesignBlueprint, assignRealParts: Bool = true) -> WorkbenchTab {
+        if activeStore.isConnected && activeStore.isEmptyBlankCircuit {
+            let targetStore = activeStore
+            Task { @MainActor in
+                _ = await targetStore.buildCircuitFromBlueprint(blueprint, assignRealParts: assignRealParts)
+            }
+            return activeTab
+        }
+        let tab = openNewTab(blank: false)
+        let priorTask = tab.bootstrapTask
+        tab.bootstrapTask = Task { @MainActor [weak tab] in
+            await priorTask?.value
+            guard !Task.isCancelled, let tab, tab.store.isConnected else { return }
+            _ = await tab.store.buildCircuitFromBlueprint(blueprint, assignRealParts: assignRealParts)
+        }
+        return tab
+    }
+
     /// Opens a saved project or recovery snapshot in a new tab by default (reusing an empty blank tab if active).
     @discardableResult
     func openProjectInTab(entry: ProjectEntry, isRecovery: Bool = false) -> WorkbenchTab {

@@ -677,6 +677,16 @@ struct MainWorkbenchView: View {
         VStack(alignment: .leading, spacing: 10) {
             toolsSectionHeader("BENCH INSTRUMENTS & LEARNING")
             toolsPopoverRow(
+                title: "Design From Goal Wizard…",
+                subtitle: "Synthesize LED, LDO, 555, MOSFET, Filter & Op-Amp circuits",
+                icon: "wand.and.stars",
+                badge: "⇧⌘W",
+                badgeColor: palette.accent
+            ) {
+                showToolsPopover = false
+                store.activeModal = .designWizard
+            }
+            toolsPopoverRow(
                 title: "Digital Multimeter (DMM)",
                 subtitle: "Dual-probe ΔV, AC RMS, Current & Continuity",
                 icon: "gauge.with.dots.needle.33percent",
@@ -1024,6 +1034,8 @@ struct MainWorkbenchView: View {
             PartsBinManagerSheet(store: store, assigningToComponentID: cid)
         case .shopDrawing:
             PCBShopDrawingSheet(store: store)
+        case .designWizard:
+            CircuitDesignWizardSheet(store: store, tabManager: tabManager)
         }
     }
 }

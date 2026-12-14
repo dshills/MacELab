@@ -223,6 +223,8 @@ private struct MacELabCommands: Commands {
                 .keyboardShortcut("n", modifiers: [.command, .option])
             Button("Explore Examples…") { store?.activeModal = .examples }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
+            Button("Design From Goal…") { store?.activeModal = .designWizard }
+                .keyboardShortcut("w", modifiers: [.command, .shift])
             Divider()
             Button("Open .elab File…") {
                 if let mgr = tabManager {

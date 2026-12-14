@@ -3730,4 +3730,73 @@ final class MacELabTests: XCTestCase {
         XCTAssertNil(CustomPartCreatorSheet.parseEngineeringValueWithUnits("0"))
         XCTAssertNil(CustomPartCreatorSheet.parseEngineeringValueWithUnits("-100"))
     }
+
+    @MainActor
+    func testDesignFromGoalWizardsSynthesizeAndSimulateAll8Goals() async throws {
+        // 1. Offline synthesis math, bin preference & safety diagnostics
+        var badLEDParams = CircuitWizardParameters()
+        badLEDParams.ledSupplyV = 2.0
+        badLEDParams.ledForwardV = 3.1
+        badLEDParams.ledColorName = "Blue/W"
+        let badLEDBP = CircuitDesignWizardEngine.synthesize(goal: .ledDriver, params: badLEDParams)
+        XCTAssertTrue(badLEDBP.hasBlockingError, "LED supply below Vf must surface a blocking error")
+
+        var binParams = CircuitWizardParameters()
+        binParams.ledSupplyV = 5.0
+        binParams.ledForwardV = 2.0
+        binParams.ledCurrentMA = 14.0 // exact ~214 Ω -> 220 Ω in bin!
+        let r220 = try XCTUnwrap(CuratedRealPartLibrary.allBundledParts.first(where: { $0.id == "smd-r-0805-220r" }))
+        let ledBP = CircuitDesignWizardEngine.synthesize(
+            goal: .ledDriver,
+            params: binParams,
+            allParts: CuratedRealPartLibrary.allBundledParts,
+            binQuantities: [r220.id: 50]
+        )
+        let r1Part = try XCTUnwrap(ledBP.parts.first(where: { $0.id == "R1" }))
+        XCTAssertEqual(r1Part.numericValue ?? 0, 220.0, accuracy: 0.1)
+        XCTAssertEqual(r1Part.matchedRealPart?.id, r220.id, "LED wizard must match stocked 220 Ω resistor from My Parts Bin")
+        XCTAssertEqual(r1Part.matchedInBinQty, 50)
+
+        var clipOpParams = CircuitWizardParameters()
+        clipOpParams.opTargetGain = 20.0
+        clipOpParams.opInputAmplitudeV = 1.0
+        clipOpParams.opSupplyRailV = 5.0
+        let clipBP = CircuitDesignWizardEngine.synthesize(goal: .opampGain, params: clipOpParams)
+        XCTAssertTrue(clipBP.diagnostics.contains(where: { $0.severity == .warning }), "Op-amp exceeding rail headroom must emit clipping warning")
+
+        // 2. Live ELab Engine end-to-end build & simulation check across ALL 8 goals!
+        let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
+        guard FileManager.default.isExecutableFile(atPath: enginePath) else {
+            throw XCTSkip("elab-engine binary not built yet")
+        }
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macelab-wizard-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        setenv("MACELAB_DATA_DIR", tmpDir.path, 1)
+        setenv("MACELAB_ENGINE_BIN", enginePath, 1)
+
+        let store = WorkbenchStore()
+        await store.bootstrap()
+        defer { store.shutdown() }
+        XCTAssertTrue(store.isConnected)
+
+        let defaultParams = CircuitWizardParameters()
+        for goal in CircuitWizardGoal.allCases {
+            let bp = CircuitDesignWizardEngine.synthesize(goal: goal, params: defaultParams)
+            XCTAssertFalse(bp.hasBlockingError, "Default params for \(goal.rawValue) must have no blocking errors")
+            let ok = await store.buildCircuitFromBlueprint(bp, assignRealParts: true)
+            XCTAssertTrue(ok, "buildCircuitFromBlueprint must succeed cleanly for \(goal.rawValue)")
+
+            let snap = try XCTUnwrap(store.snapshot)
+            XCTAssertEqual(snap.components.count, bp.parts.count, "\(goal.rawValue) must place all \(bp.parts.count) parts")
+            XCTAssertEqual(snap.wires.count, bp.wires.count, "\(goal.rawValue) must connect all \(bp.wires.count) wires")
+
+            let diags = snap.diagnostics ?? []
+            XCTAssertNotEqual(snap.status, "error", "\(goal.rawValue) must not fail simulation, diagnostics: \(diags.map(\.message))")
+            XCTAssertTrue(diags.isEmpty, "\(goal.rawValue) must compile cleanly with 0 diagnostics, got: \(diags.map(\.message))")
+            XCTAssertFalse((snap.scope?.selected ?? []).isEmpty, "\(goal.rawValue) must auto-pin Scope probes")
+            XCTAssertFalse(store.assignedRealParts.isEmpty, "\(goal.rawValue) must attach matched real parts")
+        }
+    }
 }

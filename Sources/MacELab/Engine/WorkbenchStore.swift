@@ -51,6 +51,7 @@ enum ActiveSheetModal: Identifiable, Equatable {
     case labReport
     case partsBin(assigningToComponentID: String? = nil)
     case shopDrawing
+    case designWizard
 
     var id: String {
         switch self {
@@ -71,6 +72,7 @@ enum ActiveSheetModal: Identifiable, Equatable {
         case .labReport: return "labreport"
         case .partsBin(let cid): return "partsbin-\(cid ?? "all")"
         case .shopDrawing: return "shopdrawing"
+        case .designWizard: return "designwizard"
         }
     }
 }
@@ -1338,6 +1340,185 @@ final class WorkbenchStore: ObservableObject {
         }
         await assignRealPart(part, toComponentID: cid, syncSolver: true)
         return cid
+    }
+
+    /// Synthesizes a complete working schematic directly from a `CircuitDesignBlueprint`, configures sources/timing,
+    /// connects all wires, optionally attaches matched real parts from My Parts Bin, pins Scope probes, and starts live simulation.
+    @discardableResult
+    func buildCircuitFromBlueprint(_ blueprint: CircuitDesignBlueprint, assignRealParts: Bool = true) async -> Bool {
+        guard isConnected else { return false }
+        if isViewingLocalIndustrialPCB {
+            isViewingLocalIndustrialPCB = false
+            forceAcceptNextBackendEnvelope = true
+        }
+        canvasMode = .schematic
+        activeTool = .select
+        wireStartPin = nil
+        armedRealPart = nil
+
+        let cleared = await runCommand(
+            "project.clear",
+            params: ["discard_changes": .bool(true)],
+            toastMessage: nil,
+            silentError: false
+        )
+        guard cleared != nil else { return false }
+
+        let posix = Locale(identifier: "en_US_POSIX")
+        func fmtNum(_ v: Double, unit: String = "") -> String {
+            let s = String(format: "%.6g", locale: posix, v)
+            return unit.isEmpty ? s : "\(s) \(unit)"
+        }
+
+        // 1. Place all synthesized components letting ELab assign session-unique IDs (avoids `s.usedIDs` collisions after project.clear!)
+        var idMap: [String: String] = [:]
+        for part in blueprint.parts {
+            let beforeIDs = Set(snapshot?.components.map(\.id) ?? [])
+            var placeParams: [String: JSONValue] = [
+                "kind": .string(part.kind),
+                "position": .object([
+                    "x": .number((part.position.x / 10.0).rounded() * 10.0),
+                    "y": .number((part.position.y / 10.0).rounded() * 10.0)
+                ])
+            ]
+            if let val = part.valueString, !val.isEmpty {
+                placeParams["value"] = .string(val)
+            }
+            let res = await runCommand("component.place", params: placeParams, silentError: false)
+            guard res != nil else { return false }
+
+            let actualID: String? = {
+                if let sel = snapshot?.selected, !sel.isEmpty, !beforeIDs.contains(sel) { return sel }
+                return snapshot?.components.first(where: { !beforeIDs.contains($0.id) })?.id ?? snapshot?.selected
+            }()
+            guard let cid = actualID, !cid.isEmpty else { return false }
+            idMap[part.id] = cid
+
+            let turns = ((part.rotationDeg / 90) % 4 + 4) % 4
+            if turns > 0 {
+                for _ in 0..<turns {
+                    _ = await runCommand("component.rotate", params: ["id": .string(cid)], silentError: true)
+                }
+            }
+            if let closed = part.switchClosed {
+                _ = await runCommand("switch.set", params: ["id": .string(cid), "closed": .bool(closed)], silentError: true)
+            }
+        }
+
+        func remapTerminal(_ ref: String) -> String {
+            let parts = ref.split(separator: ".", maxSplits: 1).map(String.init)
+            guard parts.count == 2, let mapped = idMap[parts[0]] else { return ref }
+            return "\(mapped).\(parts[1])"
+        }
+
+        func remapProbe(_ probe: String) -> String {
+            let comps = probe.split(separator: ":", maxSplits: 1).map(String.init)
+            guard comps.count == 2 else { return probe }
+            let prefix = comps[0]
+            let body = comps[1]
+            let sub = body.split(separator: ".", maxSplits: 1).map(String.init)
+            guard let first = sub.first, let mapped = idMap[first] else { return probe }
+            if sub.count == 2 {
+                return "\(prefix):\(mapped).\(sub[1])"
+            }
+            return "\(prefix):\(mapped)"
+        }
+
+        // 2. Connect all wires using remapped actual IDs
+        for wire in blueprint.wires {
+            let res = await runCommand(
+                "wire.connect",
+                params: [
+                    "from": .string(remapTerminal(wire.from)),
+                    "to": .string(remapTerminal(wire.to))
+                ],
+                silentError: false
+            )
+            guard res != nil else { return false }
+        }
+
+        // 3. Configure transient step BEFORE setting pulse/sine waveforms so high-frequency pulses validate cleanly
+        if let hint = blueprint.transientHint {
+            let baseTS = snapshot?.transientSettings
+            _ = await runCommand("simulation.transient.set", params: [
+                "step_s": .number(hint.stepS),
+                "high_s": .number(max(hint.stepS * 4.0, baseTS?.highSeconds ?? 0.05)),
+                "low_s": .number(max(hint.stepS * 4.0, baseTS?.lowSeconds ?? 0.05)),
+                "initial_voltage_v": .number(baseTS?.initialVoltage ?? 0.0),
+                "seconds_per_wall_second": .number(hint.speedSecPerWallSec)
+            ], silentError: true)
+        }
+
+        // 4. Configure live AC sine & pulse waveforms
+        for part in blueprint.parts {
+            guard let cid = idMap[part.id] else { continue }
+            if let sine = part.sineConfig {
+                _ = await runCommand("source.sine.set", params: [
+                    "id": .string(cid),
+                    "waveform": .object([
+                        "amplitude_v": .string(fmtNum(sine.ampV, unit: "V")),
+                        "offset_v": .string(fmtNum(sine.offsetV, unit: "V")),
+                        "frequency_hz": .string(fmtNum(sine.freqHz, unit: "Hz")),
+                        "phase_degrees": .string("0")
+                    ])
+                ], silentError: true)
+            }
+            if let pulse = part.pulseConfig {
+                let dur = FunctionGeneratorEngine.pulseDurations(frequencyHz: pulse.freqHz, dutyPercent: pulse.dutyPct)
+                let curStep = snapshot?.transientSettings?.stepSeconds ?? 0.001
+                let minEdge = min(dur.highS, dur.lowS)
+                if minEdge < curStep {
+                    let step = max(1e-6, minEdge / 10.0)
+                    _ = await runCommand("simulation.transient.set", params: [
+                        "step_s": .number(step),
+                        "high_s": .number(max(step, dur.highS)),
+                        "low_s": .number(max(step, dur.lowS)),
+                        "initial_voltage_v": .number(0.0),
+                        "seconds_per_wall_second": .number(min(1.0, (dur.highS + dur.lowS) * 3.0))
+                    ], silentError: true)
+                }
+                _ = await runCommand("simulation.pulse.timing.set", params: [
+                    "id": .string(cid),
+                    "frequency_hz": .string(fmtNum(pulse.freqHz, unit: "Hz")),
+                    "duty_percent": .string(String(format: "%.1f", locale: posix, pulse.dutyPct))
+                ], silentError: true)
+            }
+        }
+
+        // 5. Attach matched real parts (never overwriting a passive whose synthesized E24 value differs >3% from catalog fixedValue!)
+        if assignRealParts {
+            for part in blueprint.parts {
+                guard let cid = idMap[part.id], let rp = part.matchedRealPart else { continue }
+                if let fixedV = rp.fixedValue, let synthV = part.numericValue, synthV > 0 {
+                    if abs(fixedV - synthV) / synthV > 0.03 {
+                        continue
+                    }
+                }
+                await assignRealPart(rp, toComponentID: cid, syncSolver: true)
+            }
+        }
+
+        // 6. Pin curated Scope probes & restart live simulation
+        let availableProbes = Set((snapshot?.scope?.available ?? []).map(\.id))
+        var chosenProbes = blueprint.recommendedProbes.map(remapProbe).filter { availableProbes.contains($0) }
+        if chosenProbes.isEmpty {
+            chosenProbes = Array((snapshot?.scope?.available ?? []).prefix(3).map(\.id))
+        }
+        if !chosenProbes.isEmpty {
+            _ = await runCommand("scope.probes.set", params: ["ids": .array(chosenProbes.prefix(6).map { .string($0) })], silentError: true)
+        }
+
+        _ = await runCommand("component.select", params: ["id": .string("")], silentError: true)
+        _ = await runCommand("simulation.restart", params: [:], silentError: true)
+        if snapshot?.paused == true {
+            _ = await runCommand("simulation.resume", params: [:], silentError: true)
+        }
+
+        showInstruments = true
+        instrumentTab = .scope
+        fitRequestCounter += 1
+        notify("Built \(blueprint.title) — \(blueprint.nextStepTip)")
+        return true
     }
 
     func connectWire(from: String, to: String) {
