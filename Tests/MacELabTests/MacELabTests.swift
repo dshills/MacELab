@@ -3732,9 +3732,9 @@ final class MacELabTests: XCTestCase {
     }
 
     @MainActor
-    func testDesignFromGoalWizardsSynthesizeAndSimulateAll12Goals() async throws {
+    func testDesignFromGoalWizardsSynthesizeAndSimulateAll13Goals() async throws {
         // 1. Offline synthesis math, bin preference, missingBinParts & safety diagnostics
-        XCTAssertEqual(CircuitWizardGoal.allCases.count, 12, "Must provide all 12 real-world circuit wizards")
+        XCTAssertEqual(CircuitWizardGoal.allCases.count, 13, "Must provide all 13 real-world circuit wizards")
 
         var badLEDParams = CircuitWizardParameters()
         badLEDParams.ledSupplyV = 2.0
@@ -3767,11 +3767,34 @@ final class MacELabTests: XCTestCase {
         let clipBP = CircuitDesignWizardEngine.synthesize(goal: .opampGain, params: clipOpParams)
         XCTAssertTrue(clipBP.diagnostics.contains(where: { $0.severity == .warning }), "Op-amp exceeding rail headroom must emit clipping warning")
 
-        // 2. Natural-Language Goal Parser verification across diverse real-world prompts
+        // 2. Weighted, Typo-Tolerant Natural-Language Goal Matcher + Honest No-Match Verification
+        let pNPNAmpTypo = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("Simple NPN amplier"))
+        XCTAssertEqual(pNPNAmpTypo.goal, .npnAmplifier, "\"Simple NPN amplier\" (with typo) must match NPN Common-Emitter Amp, NOT NPN Switch")
+
+        let pNPNAmpFull = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("NPN transistor amplifier 10x from 12V"))
+        XCTAssertEqual(pNPNAmpFull.goal, .npnAmplifier)
+        XCTAssertEqual(pNPNAmpFull.params.npnAmpTargetGain, 10.0, accuracy: 0.1)
+        XCTAssertEqual(pNPNAmpFull.params.npnAmpSupplyV, 12.0, accuracy: 0.1)
+
+        // Ambiguous prompt should surface BOTH Op-Amp Preamp and NPN Common-Emitter Amp
+        if case .matched(let primaryAmp, let altAmps) = CircuitDesignWizardEngine.matchNaturalLanguageGoal("simple amplifier") {
+            let allGoals = [primaryAmp.goal] + altAmps.map(\.goal)
+            XCTAssertTrue(allGoals.contains(.opampGain) && allGoals.contains(.npnAmplifier), "\"simple amplifier\" must surface both Op-Amp and NPN Amp choices")
+        } else {
+            XCTFail("\"simple amplifier\" must match")
+        }
+
+        let pNPNSwitch = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("NPN switch 50mA"))
+        XCTAssertEqual(pNPNSwitch.goal, .bjtSwitch)
+        XCTAssertEqual(pNPNSwitch.params.bjtLoadMA, 50.0, accuracy: 1.0)
+
         let pBlink = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("blink red LED at 2 Hz from 9V"))
         XCTAssertEqual(pBlink.goal, .timer555Blinker)
         XCTAssertEqual(pBlink.params.timerSupplyV, 9.0, accuracy: 0.1)
         XCTAssertEqual(pBlink.params.timerFrequencyHz, 2.0, accuracy: 0.01)
+
+        let pBlinkTypo = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("555 bliker 4 Hz"))
+        XCTAssertEqual(pBlinkTypo.goal, .timer555Blinker)
 
         let pReg = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("step 12V down to 3.3V at 200mA"))
         XCTAssertEqual(pReg.goal, .linearRegulator)
@@ -3779,7 +3802,7 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(pReg.params.regOutputV, 3.3, accuracy: 0.1)
         XCTAssertEqual(pReg.params.regLoadMA, 200.0, accuracy: 1.0)
 
-        let pHPF = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("1 kHz high-pass filter"))
+        let pHPF = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("1 kHz high-pass fliter"))
         XCTAssertEqual(pHPF.goal, .rcFilter)
         XCTAssertTrue(pHPF.params.rcIsHighPass)
         XCTAssertEqual(pHPF.params.rcCutoffHz, 1000.0, accuracy: 1.0)
@@ -3804,7 +3827,34 @@ final class MacELabTests: XCTestCase {
         let pFade = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("soft fade breathing LED"))
         XCTAssertEqual(pFade.goal, .rcSoftFade)
 
-        // 3. Live ELab Engine end-to-end build & simulation check across ALL 12 goals!
+        // Unsupported / out-of-scope prompts must explicitly return .noMatch (never force a misleading wizard!)
+        if case .noMatch(_, let closest, let exampleHint) = CircuitDesignWizardEngine.matchNaturalLanguageGoal("buck converter 12V to 5V") {
+            XCTAssertNotNil(exampleHint, "Buck converter noMatch should point to Example Explorer")
+            XCTAssertTrue(closest.contains(.linearRegulator))
+        } else {
+            XCTFail("Buck converter must report .noMatch instead of forcing a linear regulator")
+        }
+
+        if case .noMatch(_, let closest, let exampleHint) = CircuitDesignWizardEngine.matchNaturalLanguageGoal("Class AB audio amplifier") {
+            XCTAssertNotNil(exampleHint)
+            XCTAssertTrue(closest.contains(.npnAmplifier))
+        } else {
+            XCTFail("Class-AB amplifier must report .noMatch with closest wizards + example hint")
+        }
+
+        if case .noMatch = CircuitDesignWizardEngine.matchNaturalLanguageGoal("FM radio transmitter") {
+            // Expected
+        } else {
+            XCTFail("FM radio transmitter must return .noMatch")
+        }
+
+        if case .noMatch = CircuitDesignWizardEngine.matchNaturalLanguageGoal("make me a grilled cheese sandwich") {
+            // Expected
+        } else {
+            XCTFail("Unrelated prompt must return .noMatch")
+        }
+
+        // 3. Live ELab Engine end-to-end build & simulation check across ALL 13 goals!
         let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
         guard FileManager.default.isExecutableFile(atPath: enginePath) else {
             throw XCTSkip("elab-engine binary not built yet")

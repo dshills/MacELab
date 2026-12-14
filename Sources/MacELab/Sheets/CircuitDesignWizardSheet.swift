@@ -59,29 +59,26 @@ struct CircuitDesignWizardSheet: View {
         )
     }
 
-    private var liveNLPPreview: WizardNLPParseResult? {
+    private var liveNLPOutcome: WizardNLPMatchOutcome? {
         let trimmed = nlpPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 3 else { return nil }
-        return CircuitDesignWizardEngine.parseNaturalLanguageGoal(trimmed, base: params)
+        return CircuitDesignWizardEngine.matchNaturalLanguageGoal(trimmed, base: params)
     }
 
     private var filteredGoals: [CircuitWizardGoal] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return CircuitWizardGoal.allCases }
         return CircuitWizardGoal.allCases.filter {
-            $0.title.lowercased().contains(q)
-                || $0.subtitle.lowercased().contains(q)
-                || $0.plainExplainer.lowercased().contains(q)
-                || $0.group.rawValue.lowercased().contains(q)
+            CircuitDesignWizardEngine.fuzzyMatchesGoal(q, goal: $0)
         }
     }
 
     private static let samplePrompts: [String] = [
+        "Simple NPN amplifier 5x",
         "Blink red LED at 2 Hz from 9V",
         "Step 12V down to 3.3V at 200mA",
         "1 kHz low-pass filter",
         "Overheat alarm at 55°C",
-        "Amplify 10x inverting",
         "Automatic dusk night light"
     ]
 
@@ -246,14 +243,24 @@ struct CircuitDesignWizardSheet: View {
     // MARK: - Natural-Language Prompt Bar
 
     private var nlpPromptBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let outcome = liveNLPOutcome
+        let isMatched: Bool = {
+            if case .matched = outcome { return true }
+            return false
+        }()
+        let isNoMatch: Bool = {
+            if case .noMatch = outcome { return true }
+            return false
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: "sparkles")
+                Image(systemName: isNoMatch ? "questionmark.circle.fill" : "sparkles")
                     .font(.system(size: 12.5, weight: .bold))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(isNoMatch ? palette.warning : palette.accent)
 
                 TextField(
-                    "Describe your circuit in plain English — e.g. \"blink red LED at 2 Hz from 9V\" or \"12V to 3.3V at 200mA\"",
+                    "Describe your circuit in plain English — e.g. \"Simple NPN amplifier 5x\" or \"12V to 3.3V at 200mA\"",
                     text: $nlpPrompt
                 )
                 .textFieldStyle(.plain)
@@ -262,7 +269,7 @@ struct CircuitDesignWizardSheet: View {
                     applyNLPPrompt()
                 }
 
-                if let parsed = liveNLPPreview {
+                if case .matched(let parsed, _) = outcome {
                     HStack(spacing: 5) {
                         Image(systemName: parsed.goal.icon)
                             .font(.system(size: 10.5))
@@ -276,11 +283,18 @@ struct CircuitDesignWizardSheet: View {
                     .background(palette.accentSoft, in: Capsule())
 
                     Button("Apply") {
-                        applyNLPPrompt()
+                        applyNLPResult(parsed)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(palette.accent)
                     .controlSize(.small)
+                } else if case .noMatch = outcome {
+                    Text("No matching wizard")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.warning)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(palette.warning.opacity(0.14), in: Capsule())
                 } else if let note = nlpAppliedNote {
                     HStack(spacing: 4) {
                         Image(systemName: "checkmark.circle.fill")
@@ -311,29 +325,109 @@ struct CircuitDesignWizardSheet: View {
             .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(liveNLPPreview != nil ? palette.accent.opacity(0.65) : palette.borderSubtle, lineWidth: 1)
+                    .stroke(
+                        isMatched ? palette.accent.opacity(0.65)
+                            : (isNoMatch ? palette.warning.opacity(0.65) : palette.borderSubtle),
+                        lineWidth: 1
+                    )
             )
 
-            // Instant 1-click sample prompt pills
-            ScrollView(.horizontal, showsIndicators: false) {
+            // Context-sensitive sub-strip: runner-up alternatives, honest no-match guidance, or 1-click sample pills
+            if case .matched(_, let alternatives) = outcome, !alternatives.isEmpty {
                 HStack(spacing: 6) {
-                    Text("Try:")
+                    Text("Also fits:")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    ForEach(Self.samplePrompts, id: \.self) { sample in
+                    ForEach(alternatives, id: \.goal) { alt in
                         Button {
-                            nlpPrompt = sample
-                            applyNLPPrompt()
+                            applyNLPResult(alt)
                         } label: {
-                            Text(sample)
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(palette.surfaceSubtle, in: Capsule())
-                                .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 0.8))
+                            HStack(spacing: 4) {
+                                Image(systemName: alt.goal.icon)
+                                    .font(.system(size: 9.5))
+                                Text(alt.summary)
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(palette.accentSoft.opacity(0.7), in: Capsule())
                         }
                         .buttonStyle(.plain)
+                    }
+                }
+            } else if case .noMatch(let reason, let closest, let exampleHint) = outcome {
+                HStack(spacing: 8) {
+                    Text(reason)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    ForEach(closest) { g in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                selectedGoal = g
+                                nlpPrompt = ""
+                                nlpAppliedNote = "Opened closest: \(g.title)"
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: g.icon)
+                                    .font(.system(size: 9.5))
+                                Text(g.title)
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(palette.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if exampleHint != nil {
+                        Button {
+                            dismiss()
+                            DispatchQueue.main.async {
+                                store.activeModal = .examples
+                            }
+                        } label: {
+                            Label("Browse Examples", systemImage: "books.vertical")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(palette.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.warning.opacity(0.3), lineWidth: 0.8))
+            } else {
+                // Instant 1-click sample prompt pills
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("Try:")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(Self.samplePrompts, id: \.self) { sample in
+                            Button {
+                                nlpPrompt = sample
+                                applyNLPPrompt()
+                            } label: {
+                                Text(sample)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(palette.surfaceSubtle, in: Capsule())
+                                    .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 0.8))
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
             }
@@ -341,9 +435,11 @@ struct CircuitDesignWizardSheet: View {
     }
 
     private func applyNLPPrompt() {
-        let trimmed = nlpPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let parsed = CircuitDesignWizardEngine.parseNaturalLanguageGoal(trimmed, base: params) else { return }
+        guard case .matched(let parsed, _) = liveNLPOutcome else { return }
+        applyNLPResult(parsed)
+    }
+
+    private func applyNLPResult(_ parsed: WizardNLPParseResult) {
         withAnimation(.easeInOut(duration: 0.16)) {
             selectedGoal = parsed.goal
             params = parsed.params
@@ -361,7 +457,7 @@ struct CircuitDesignWizardSheet: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                TextField("Filter 12 goals (zener, fade, alarm…)", text: $searchText)
+                TextField("Filter \(CircuitWizardGoal.allCases.count) goals (amp, zener, alarm…)", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                 if !searchText.isEmpty {
@@ -867,6 +963,14 @@ struct CircuitDesignWizardSheet: View {
             Toggle("Drive with 0–5 V square step (watch exponential τ curve)", isOn: $params.rcUseStepInput)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))
+
+        case .npnAmplifier:
+            presetRow("Supply", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.npnAmpSupplyV = $0 }
+            sliderRow("Supply Voltage (VCC)", value: $params.npnAmpSupplyV, range: 5.0...12.0, step: 0.5, format: "%.1f V")
+            presetRow("Voltage Gain", [("3×", 3.0), ("5×", 5.0), ("10×", 10.0), ("15×", 15.0)]) { params.npnAmpTargetGain = $0 }
+            sliderRow("Target AC Gain (|Av|)", value: $params.npnAmpTargetGain, range: 2.0...18.0, step: 0.5, format: "%.1f×")
+            sliderRow("Input Sine Peak (100 Hz)", value: $params.npnAmpInputPeakV, range: 0.05...0.50, step: 0.01, format: "%.2f V")
+            sliderRow("Quiescent Bias Current (Ic)", value: $params.npnAmpBiasMA, range: 1.0...10.0, step: 0.5, format: "%.1f mA")
 
         case .opampGain:
             Picker("Topology", selection: $params.opInverting) {

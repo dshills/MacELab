@@ -14,6 +14,7 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
     case darkSensorLight
     case comparatorAlert
     case rcFilter
+    case npnAmplifier
     case opampGain
 
     var id: String { rawValue }
@@ -35,7 +36,7 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
             return .timingAndSwitching
         case .darkSensorLight, .comparatorAlert:
             return .sensorsAndAlerts
-        case .rcFilter, .opampGain:
+        case .rcFilter, .npnAmplifier, .opampGain:
             return .analogAndFilters
         }
     }
@@ -53,6 +54,7 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
         case .darkSensorLight: return "Automatic Night-Light"
         case .comparatorAlert: return "Temperature / Limit Alarm"
         case .rcFilter:        return "RC Low/High-Pass Filter"
+        case .npnAmplifier:    return "NPN Common-Emitter Amp"
         case .opampGain:       return "Op-Amp Signal Preamp"
         }
     }
@@ -70,6 +72,7 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
         case .darkSensorLight: return "Turn an LED on automatically when ambient light drops"
         case .comparatorAlert: return "Trigger an LED alarm when temperature crosses a setpoint"
         case .rcFilter:        return "Smooth PWM, cut hum/noise, or block DC offset"
+        case .npnAmplifier:    return "Classic single-transistor AC audio & signal amplifier"
         case .opampGain:       return "Amplify a small audio/sensor signal by 2× to 50×"
         }
     }
@@ -98,6 +101,8 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
             return "An NTC thermistor's resistance falls as it warms up. A comparator with built-in hysteresis watches the thermistor bridge and snaps an alarm LED on cleanly above your exact trip temperature."
         case .rcFilter:
             return "A resistor and capacitor form a first-order filter with a −3 dB corner at fc = 1/(2πRC). Low-pass filters smooth PWM and remove high-frequency hiss; high-pass filters pass AC audio while blocking DC bias."
+        case .npnAmplifier:
+            return "A voltage-divider biased NPN common-emitter stage is the classic single-transistor amplifier. R1 & R2 center the transistor halfway between ground and VCC, RC and RE set a predictable inverted gain (−RC/RE), and CIN/COUT pass AC signals while blocking DC bias."
         case .opampGain:
             return "Negative feedback around a split-supply op-amp sets exact, rock-solid voltage gain from just two resistors. This wizard picks low-noise E24 resistor pairs and checks output rail headroom so your waveform never clips."
         }
@@ -116,6 +121,7 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
         case .darkSensorLight: return "moon.stars.fill"
         case .comparatorAlert: return "thermometer.high"
         case .rcFilter:        return "waveform.path.ecg"
+        case .npnAmplifier:    return "speaker.wave.2.fill"
         case .opampGain:       return "triangle.fill"
         }
     }
@@ -202,7 +208,13 @@ struct CircuitWizardParameters: Equatable, Sendable {
     var rcImpedanceTierOhms: Double = 4_700.0
     var rcUseStepInput: Bool = false
 
-    // 12. Op-Amp Preamp
+    // 12. NPN Common-Emitter Amplifier
+    var npnAmpSupplyV: Double = 9.0
+    var npnAmpTargetGain: Double = 5.0
+    var npnAmpInputPeakV: Double = 0.15
+    var npnAmpBiasMA: Double = 2.0
+
+    // 13. Op-Amp Preamp
     var opInverting: Bool = false
     var opTargetGain: Double = 5.0
     var opInputAmplitudeV: Double = 0.5
@@ -332,6 +344,14 @@ struct WizardNLPParseResult: Equatable, Sendable {
     let goal: CircuitWizardGoal
     let params: CircuitWizardParameters
     let summary: String
+    let confidence: Double // 0.0 ... 1.0
+}
+
+enum WizardNLPMatchOutcome: Equatable, Sendable {
+    /// Confident match (with optional close runner-up alternatives when a prompt could fit more than one topology).
+    case matched(primary: WizardNLPParseResult, alternatives: [WizardNLPParseResult])
+    /// Honest no-match with plain-English explanation, optional closest wizards, and optional Example Explorer hint.
+    case noMatch(reason: String, closestWizards: [CircuitWizardGoal], exampleHint: String?)
 }
 
 // MARK: - Synthesis Engine
@@ -365,13 +385,28 @@ enum CircuitDesignWizardEngine {
         10e-6, 22e-6, 47e-6, 100e-6
     ]
 
-    // MARK: - Natural-Language Goal Parser (Offline, Instant)
+    // MARK: - Weighted Natural-Language Goal Matcher (Offline, Typo-Tolerant, Confidence-Scored)
 
-    /// Parses plain-English prompts like "blink red LED at 2 Hz from 9V", "step 12V down to 3.3V at 200mA",
-    /// "1 kHz low-pass filter", "amplify 10x inverting", or "dark night light" into a ready goal + parameters.
+    /// Returns the primary matched goal when confidence clears threshold, or `nil` when there is no reliable match.
     static func parseNaturalLanguageGoal(_ rawPrompt: String, base: CircuitWizardParameters = CircuitWizardParameters()) -> WizardNLPParseResult? {
-        let lower = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard lower.count >= 3 else { return nil }
+        if case .matched(let primary, _) = matchNaturalLanguageGoal(rawPrompt, base: base) {
+            return primary
+        }
+        return nil
+    }
+
+    /// Evaluates every wizard using weighted domain signals, typo-tolerant edit distance, and compound intent synergy.
+    /// Explicitly returns `.noMatch(...)` for unrecognized or unsupported topologies instead of forcing a bad guess.
+    static func matchNaturalLanguageGoal(_ rawPrompt: String, base: CircuitWizardParameters = CircuitWizardParameters()) -> WizardNLPMatchOutcome {
+        let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.count >= 2 else {
+            return .noMatch(
+                reason: "Describe a circuit goal — e.g. \"Simple NPN amplifier\", \"blink LED at 2 Hz from 9V\", or \"12V to 3.3V at 200mA\".",
+                closestWizards: [],
+                exampleHint: nil
+            )
+        }
 
         // Extract numeric tokens with units
         let voltages = extractNumbers(pattern: #"(?:±|\+/-)?\s*(\d+(?:\.\d+)?)\s*v(?:olts?)?\b"#, in: lower)
@@ -383,167 +418,406 @@ enum CircuitDesignWizardEngine {
         }
         let gainsX = extractNumbers(pattern: #"\b(\d+(?:\.\d+)?)\s*[x×]\b"#, in: lower)
         let tempsC = extractNumbers(pattern: #"\b(\d+(?:\.\d+)?)\s*°?\s*c\b"#, in: lower)
+        let mVolts = extractNumbers(pattern: #"\b(\d+(?:\.\d+)?)\s*mv\b"#, in: lower)
 
-        // Score each goal by domain keywords
-        let detectedGoal: CircuitWizardGoal? = {
-            if lower.contains("night") || lower.contains("dark") || lower.contains("ldr") || lower.contains("dusk") || lower.contains("photoresistor") {
-                return .darkSensorLight
-            }
-            if lower.contains("temp") || lower.contains("thermostat") || lower.contains("thermistor") || lower.contains("overheat") || lower.contains("alarm") || lower.contains("comparator") {
-                return .comparatorAlert
-            }
-            if lower.contains("zener") || lower.contains("clamp") || lower.contains("overvoltage") || lower.contains("ripple") {
-                return .zenerClamp
-            }
-            if lower.contains("fade") || lower.contains("breath") || lower.contains("soft") || lower.contains("glow") {
-                return .rcSoftFade
-            }
-            if lower.contains("555") || lower.contains("blink") || lower.contains("flash") || lower.contains("strobe") || lower.contains("clock") || lower.contains("oscillator") {
-                return .timer555Blinker
-            }
-            if lower.contains("motor") || lower.contains("mosfet") || lower.contains("nmos") || lower.contains("flyback") || lower.contains("heavy load") {
-                return .mosfetDriver
-            }
-            if lower.contains("npn") || lower.contains("bjt") || lower.contains("transistor") {
-                return .bjtSwitch
-            }
-            if lower.contains("filter") || lower.contains("low-pass") || lower.contains("low pass") || lower.contains("high-pass") || lower.contains("high pass") || lower.contains("smooth pwm") || lower.contains("hum") || lower.contains("cutoff") {
-                return .rcFilter
-            }
-            if lower.contains("opamp") || lower.contains("op-amp") || lower.contains("op amp") || lower.contains("preamp") || lower.contains("amplif") || lower.contains("gain") || lower.contains("mic") || !gainsX.isEmpty {
-                return .opampGain
-            }
-            if lower.contains("regulator") || lower.contains("ldo") || lower.contains("7805") || lower.contains("1117") || lower.contains("step down") || lower.contains("power supply") || lower.contains("rail") {
-                return .linearRegulator
-            }
-            if lower.contains("divider") || lower.contains("divide") || lower.contains("scale") || lower.contains("adc") || lower.contains("bias") {
-                return .voltageDivider
-            }
-            if lower.contains("led") || lower.contains("light") || lower.contains("indicator") {
-                return .ledDriver
-            }
-            // Fallback inference from "12V to 3.3V" pattern
-            if voltages.count >= 2 && (lower.contains(" to ") || lower.contains("->") || lower.contains("→")) {
-                return currentsMA.isEmpty ? .voltageDivider : .linearRegulator
-            }
-            return nil
-        }()
+        let words = lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let wordSet = Set(words)
 
-        guard let goal = detectedGoal else { return nil }
-        var p = base
-        var notes: [String] = [goal.title]
-
-        func pickColor() -> (String, Double)? {
-            if lower.contains("blue") || lower.contains("white") { return ("Blue/W", 3.1) }
-            if lower.contains("green") { return ("Green", 2.1) }
-            if lower.contains("amber") || lower.contains("yellow") { return ("Amber", 2.0) }
-            if lower.contains("red") { return ("Red", 1.9) }
-            return nil
+        func hasExactWord(_ list: [String]) -> Bool {
+            list.contains { wordSet.contains($0) }
+        }
+        func hasPhrase(_ phrases: [String]) -> Bool {
+            phrases.contains { lower.contains($0) }
+        }
+        func hasFuzzy(_ targets: [String]) -> Bool {
+            for target in targets {
+                if wordSet.contains(target) { return true }
+                if target.count >= 5 && lower.contains(target) { return true }
+                guard target.count >= 4 else { continue }
+                let maxDist = target.count >= 7 ? 2 : 1
+                for w in words where w.count >= 4 && abs(w.count - target.count) <= maxDist && w.first == target.first {
+                    if editDistance(w, target) <= maxDist { return true }
+                }
+            }
+            return false
         }
 
-        switch goal {
-        case .ledDriver:
-            if let v = voltages.first { p.ledSupplyV = clamp(v, 2.5, 12.0); notes.append("\(String(format: "%.1f V", p.ledSupplyV))") }
-            if let c = pickColor() { p.ledColorName = c.0; p.ledForwardV = c.1; notes.append(c.0) }
-            if let i = currentsMA.first { p.ledCurrentMA = clamp(i, 2, 25); notes.append("\(Int(p.ledCurrentMA)) mA") }
+        // 1. Detect explicit unsupported / advanced topologies BEFORE scoring wizards so we never force a misleading match!
+        struct UnsupportedTopic {
+            let matches: Bool
+            let label: String
+            let exampleHint: String?
+            let closest: [CircuitWizardGoal]
+            let detail: String
+        }
+        let unsupportedTopics: [UnsupportedTopic] = [
+            UnsupportedTopic(
+                matches: hasPhrase(["class ab", "class-ab", "class b", "class-b", "class d", "class-d", "push pull", "push-pull", "darlington"]),
+                label: "Class-AB / Push-Pull power amplifier",
+                exampleHint: "Class-AB",
+                closest: [.npnAmplifier, .opampGain],
+                detail: "No wizard for multi-stage Class-AB / push-pull power amplifiers yet — open the Full Hi-Fi Class-AB example in Example Explorer, or start with a single-stage NPN Common-Emitter Amp."
+            ),
+            UnsupportedTopic(
+                matches: hasExactWord(["buck", "smps", "flyback", "sepic", "cuk"]) || hasPhrase(["buck boost", "buck-boost", "step up", "step-up", "boost converter", "switching regulator", "switching supply", "dc-dc", "dcdc"]),
+                label: "Switching DC-DC converter",
+                exampleHint: "Buck",
+                closest: [.linearRegulator],
+                detail: "No wizard for switching SMPS (Buck/Boost/Flyback) converters yet — try our Buck & Flyback circuits in Example Explorer, or use Regulated Power Supply for a linear/LDO rail."
+            ),
+            UnsupportedTopic(
+                matches: hasPhrase(["h-bridge", "hbridge", "h bridge", "bidirectional motor", "reverse motor"]),
+                label: "H-Bridge motor controller",
+                exampleHint: "H-Bridge",
+                closest: [.mosfetDriver],
+                detail: "No wizard for bidirectional H-Bridge drivers yet — open the Discrete H-Bridge example in Example Explorer, or use MOSFET Motor & Load Switch for single-direction PWM drive."
+            ),
+            UnsupportedTopic(
+                matches: hasPhrase(["bridge rectifier", "full wave", "half wave"]) || hasFuzzy(["rectifier", "transformer"]),
+                label: "AC-DC Rectifier / Transformer PSU",
+                exampleHint: "Rectifier",
+                closest: [.linearRegulator, .zenerClamp],
+                detail: "No wizard for AC-DC rectifiers or transformers yet — open Rectifier or Transformer Power Supply in Example Explorer."
+            ),
+            UnsupportedTopic(
+                matches: hasExactWord(["jfet", "pmos", "pnp", "scr", "triac", "igbt", "tube", "vacuum"]),
+                label: "JFET / PNP / specialty semiconductor",
+                exampleHint: "JFET",
+                closest: [.npnAmplifier, .mosfetDriver],
+                detail: "Wizards currently synthesize NPN BJT and N-MOSFET topologies — check Example Explorer for JFET Preamp, PNP, and specialty semiconductor circuits."
+            ),
+            UnsupportedTopic(
+                matches: hasExactWord(["radio", "fm", "am", "rf", "antenna", "transmitter", "receiver", "bluetooth", "wifi", "zigbee", "lora", "gps", "radar", "pll"]),
+                label: "RF / Wireless / Radio circuit",
+                exampleHint: nil,
+                closest: [.rcFilter, .npnAmplifier],
+                detail: "No wizard for RF / radio / wireless circuits — MacELab wizards focus on baseband analog, power, timing, switching, and sensor circuits."
+            ),
+            UnsupportedTopic(
+                matches: hasExactWord(["arduino", "esp32", "stm32", "mcu", "microcontroller", "fpga", "cpld", "usb", "hdmi", "ethernet", "canbus", "i2c", "spi", "uart"]) && !hasFuzzy(["switch", "driver", "motor", "regulator", "divider", "led"]),
+                label: "Digital bus / MCU firmware system",
+                exampleHint: "Counter",
+                closest: [.linearRegulator, .mosfetDriver],
+                detail: "No wizard for full MCU/protocol boards — try describing the analog or power interface you need (e.g. \"12V motor MOSFET from 3.3V\", \"5V to 3.3V LDO\", or \"ADC voltage divider\")."
+            ),
+            UnsupportedTopic(
+                matches: hasExactWord(["charger", "solar", "mppt", "inverter", "ups", "bms", "lipo", "lithium"]),
+                label: "Battery charger / Inverter / Solar",
+                exampleHint: nil,
+                closest: [.linearRegulator, .zenerClamp],
+                detail: "No wizard for battery chargers, solar MPPT, or DC-AC inverters yet."
+            ),
+            UnsupportedTopic(
+                matches: hasExactWord(["counter", "flipflop", "latch", "register", "adder", "multiplexer", "decoder", "7segment"]) || hasPhrase(["flip flop", "flip-flop", "shift register", "seven segment", "7-segment", "logic gate"]),
+                label: "Sequential / Combinational Logic",
+                exampleHint: "Counter",
+                closest: [.timer555Blinker],
+                detail: "No wizard for digital logic counters/decoders yet — browse Binary Counter & 7-Segment Display circuits in Example Explorer, or build a 555 Clock here."
+            ),
+            UnsupportedTopic(
+                matches: hasPhrase(["guitar pedal", "overdrive", "fuzz", "chorus", "reverb", "equalizer", "bandpass", "band-pass", "notch filter", "active filter", "sallen", "butterworth", "crossover", "mixer", "subwoofer"]),
+                label: "Multi-stage audio / active filter",
+                exampleHint: "Amplifier",
+                closest: [.opampGain, .npnAmplifier, .rcFilter],
+                detail: "No dedicated wizard for that audio/active-filter topology yet — you can start with an NPN Common-Emitter Amp, Op-Amp Signal Preamp, or RC Filter."
+            )
+        ]
 
-        case .linearRegulator:
-            if voltages.count >= 2 {
-                let hi = max(voltages[0], voltages[1])
-                let lo = min(voltages[0], voltages[1])
-                p.regInputV = clamp(hi, 3.5, 12.0)
-                p.regOutputV = clamp(lo, 1.5, 10.5)
-                notes.append("\(String(format: "%.1f→%.1f V", p.regInputV, p.regOutputV))")
-            } else if let v = voltages.first {
-                p.regOutputV = clamp(v, 1.5, 9.0)
-                p.regInputV = clamp(max(p.regInputV, p.regOutputV + 2.5), 4.5, 12.0)
-                notes.append("\(String(format: "%.1f V out", p.regOutputV))")
-            }
-            if let i = currentsMA.first { p.regLoadMA = clamp(i, 10, 500); notes.append("\(Int(p.regLoadMA)) mA") }
-            if lower.contains("7805") || lower.contains("78xx") { p.regUseLDO = false }
-            if lower.contains("ldo") || lower.contains("1117") { p.regUseLDO = true }
-
-        case .zenerClamp:
-            if voltages.count >= 2 {
-                p.zenerInputV = clamp(max(voltages[0], voltages[1]), 4.5, 12.0)
-                p.zenerVoltageV = clamp(min(voltages[0], voltages[1]), 2.7, 9.5)
-                notes.append("\(String(format: "%.1f V clamp", p.zenerVoltageV))")
-            } else if let v = voltages.first {
-                p.zenerVoltageV = clamp(v, 2.7, 9.5)
-                p.zenerInputV = clamp(max(9.0, p.zenerVoltageV + 3.0), 5.0, 12.0)
-                notes.append("\(String(format: "%.1f V clamp", p.zenerVoltageV))")
-            }
-            if let i = currentsMA.first { p.zenerLoadMA = clamp(i, 2, 30); notes.append("\(Int(p.zenerLoadMA)) mA") }
-
-        case .voltageDivider:
-            if voltages.count >= 2 {
-                p.divInputV = clamp(max(voltages[0], voltages[1]), 2.0, 12.0)
-                p.divTargetOutV = clamp(min(voltages[0], voltages[1]), 0.5, p.divInputV - 0.3)
-                notes.append("\(String(format: "%.1f→%.1f V", p.divInputV, p.divTargetOutV))")
-            }
-
-        case .timer555Blinker:
-            if let f = freqsHz.first { p.timerFrequencyHz = clamp(f, 0.5, 1000.0); notes.append(EngineeringFormat.frequency(p.timerFrequencyHz)) }
-            if let v = voltages.first { p.timerSupplyV = clamp(v, 5.0, 12.0); notes.append("\(String(format: "%.1f V", p.timerSupplyV))") }
-            if lower.contains("clock") && !lower.contains("led") { p.timerIncludeLED = false }
-
-        case .rcSoftFade:
-            if let v = voltages.first { p.fadeSupplyV = clamp(v, 4.0, 12.0); notes.append("\(String(format: "%.1f V", p.fadeSupplyV))") }
-            if let f = freqsHz.first { p.fadePulseHz = clamp(f, 0.3, 4.0); notes.append(EngineeringFormat.frequency(p.fadePulseHz)) }
-            if let c = pickColor() { p.fadeColorName = c.0; notes.append(c.0) }
-
-        case .mosfetDriver:
-            if voltages.count >= 2 {
-                p.mosSupplyV = clamp(max(voltages[0], voltages[1]), 3.3, 12.0)
-                p.mosControlV = min(voltages[0], voltages[1]) <= 3.6 ? 3.3 : 5.0
-                notes.append("\(String(format: "%.0f V load / %.1f V logic", p.mosSupplyV, p.mosControlV))")
-            } else if let v = voltages.first {
-                if v <= 3.6 { p.mosControlV = 3.3 } else { p.mosSupplyV = clamp(v, 3.3, 12.0) }
-                notes.append("\(String(format: "%.1f V", v))")
-            }
-            if lower.contains("resistor") || lower.contains("heater") || lower.contains("lamp") { p.mosDriveMotor = false }
-            if lower.contains("motor") { p.mosDriveMotor = true }
-
-        case .bjtSwitch:
-            if voltages.count >= 2 {
-                p.bjtSupplyV = clamp(max(voltages[0], voltages[1]), 3.3, 12.0)
-                p.bjtControlV = min(voltages[0], voltages[1]) <= 3.6 ? 3.3 : 5.0
-            } else if let v = voltages.first {
-                p.bjtSupplyV = clamp(v, 3.3, 12.0)
-            }
-            if let i = currentsMA.first { p.bjtLoadMA = clamp(i, 5, 150); notes.append("\(Int(p.bjtLoadMA)) mA") }
-
-        case .darkSensorLight:
-            if let v = voltages.first { p.darkSupplyV = clamp(v, 4.5, 12.0); notes.append("\(String(format: "%.1f V", p.darkSupplyV))") }
-
-        case .comparatorAlert:
-            if let t = tempsC.first { p.alertTripTempC = clamp(t, 25, 80); notes.append("\(Int(p.alertTripTempC)) °C") }
-            if let v = voltages.first { p.alertSupplyV = clamp(v, 4.5, 12.0); notes.append("\(String(format: "%.1f V", p.alertSupplyV))") }
-
-        case .rcFilter:
-            if lower.contains("high-pass") || lower.contains("high pass") || lower.contains("block dc") {
-                p.rcIsHighPass = true
-                notes.append("High-Pass")
-            } else if lower.contains("low-pass") || lower.contains("low pass") || lower.contains("pwm") || lower.contains("smooth") {
-                p.rcIsHighPass = false
-                notes.append("Low-Pass")
-            }
-            if let f = freqsHz.first { p.rcCutoffHz = clamp(f, 5.0, 20_000.0); notes.append("fc = \(EngineeringFormat.frequency(p.rcCutoffHz))") }
-            if lower.contains("step") || lower.contains("square") { p.rcUseStepInput = true }
-
-        case .opampGain:
-            if lower.contains("invert") && !lower.contains("non-invert") && !lower.contains("non invert") {
-                p.opInverting = true
-                notes.append("Inverting")
-            } else if lower.contains("non-invert") || lower.contains("non invert") {
-                p.opInverting = false
-                notes.append("Non-Inverting")
-            }
-            if let g = gainsX.first { p.opTargetGain = clamp(g, 2.0, 50.0); notes.append("\(String(format: "%.1f×", p.opTargetGain))") }
-            if let v = voltages.first { p.opSupplyRailV = clamp(v, 5.0, 12.0); notes.append("±\(Int(p.opSupplyRailV)) V") }
+        if let unsupported = unsupportedTopics.first(where: \.matches) {
+            return .noMatch(
+                reason: unsupported.detail,
+                closestWizards: unsupported.closest,
+                exampleHint: unsupported.exampleHint
+            )
         }
 
-        return WizardNLPParseResult(goal: goal, params: p, summary: notes.joined(separator: " · "))
+        // 2. Semantic intent flags (exact + typo-tolerant Levenshtein!)
+        let sigTransistor = hasExactWord(["npn", "bjt", "2n3904", "2n2222", "mmbt3904", "bc547"])
+            || hasPhrase(["common emitter", "common-emitter", "single transistor"])
+            || hasFuzzy(["transistor", "emitter"])
+        let sigOpAmp = hasExactWord(["opamp", "lm358", "tl072", "ne5532", "tl082"])
+            || hasPhrase(["op-amp", "op amp", "non-invert", "non invert", "inverting"])
+            || hasFuzzy(["inverting"])
+        let sigAmplifier = hasExactWord(["amp", "preamp", "gain", "audio", "mic", "microphone", "signal", "stage"])
+            || hasPhrase(["class a", "class-a", "boost signal", "signal boost", "voltage gain", "audio amp"])
+            || hasFuzzy(["amplifier", "amplify", "preamplifier", "amplier", "amplifer"])
+            || !gainsX.isEmpty
+        let sigSwitch = hasExactWord(["switch", "relay", "logic", "digital", "gpio", "toggle", "trigger", "drive", "driver"])
+            || hasFuzzy(["switch", "switching", "driver"])
+        let sigLED = hasExactWord(["led", "leds", "diode", "lamp", "bulb", "indicator"])
+            || hasFuzzy(["indicator", "brightness"])
+        let sigBlink = hasExactWord(["555", "ne555", "blink", "flash", "strobe", "clock", "pulse", "square", "astable", "pwm"])
+            || hasFuzzy(["blinker", "flasher", "oscillator", "timer"])
+        let sigFade = hasExactWord(["fade", "fader", "soft", "glow", "breathe", "breathing", "dim", "dimmer", "ramp"])
+            || hasFuzzy(["breathing", "fading", "glowing"])
+        let sigMotor = hasExactWord(["motor", "fan", "solenoid", "coil", "mosfet", "nmos", "fet", "flyback", "inductive", "heater"])
+            || hasPhrase(["heavy load", "high current"])
+            || hasFuzzy(["mosfet", "solenoid", "flyback"])
+        let sigDark = hasExactWord(["night", "dark", "dusk", "ldr", "lux", "ambient", "shadow", "sunset", "twilight", "street"])
+            || hasPhrase(["night light", "night-light", "light sensor", "dark sensor"])
+            || hasFuzzy(["photoresistor", "nightlight", "darkness"])
+        let sigTemp = hasExactWord(["temp", "heat", "hot", "overheat", "ntc", "alarm", "alert", "thermostat", "thermal", "temperature", "comparator"])
+            || !tempsC.isEmpty
+            || hasFuzzy(["thermistor", "thermostat", "comparator", "temperature", "overheat"])
+        let sigZener = hasExactWord(["zener", "clamp", "clamping", "surge", "spike", "overvoltage", "ripple", "shunt", "protection"])
+            || hasFuzzy(["zener", "clamping", "overvoltage", "protection"])
+        let sigFilter = hasExactWord(["filter", "lpf", "hpf", "cutoff", "corner", "hum", "noise", "smooth", "smoothing", "debouncing", "rc"])
+            || hasPhrase(["low-pass", "low pass", "high-pass", "high pass", "block dc", "cut noise", "smooth pwm"])
+            || hasFuzzy(["filter", "lowpass", "highpass", "cutoff"])
+        let sigRegulator = hasExactWord(["regulator", "ldo", "7805", "7809", "7812", "1117", "ams1117", "lm7805", "rail", "supply", "psu", "power"])
+            || hasPhrase(["step down", "step-down", "power supply", "voltage regulator", "clean rail", "5v rail", "3.3v rail"])
+            || hasFuzzy(["regulator", "regulated", "regulation"])
+        let sigDivider = hasExactWord(["divider", "divide", "scale", "scaling", "attenuator", "attenuate", "ratio", "adc", "reference", "bias"])
+            || hasPhrase(["voltage divider", "level shift", "half voltage", "scale down"])
+            || hasFuzzy(["divider", "attenuator", "reference"])
+        let hasArrowVoltagePair = voltages.count >= 2 && (lower.contains(" to ") || lower.contains("->") || lower.contains("→") || lower.contains("down"))
+
+        // 3. Score EVERY wizard independently with clear weights & negative penalties
+        var scores: [CircuitWizardGoal: Double] = [:]
+        for g in CircuitWizardGoal.allCases { scores[g] = 0 }
+
+        // LED Indicator
+        if sigLED { scores[.ledDriver, default: 0] += 8 }
+        if hasExactWord(["resistor", "limiter", "current", "series"]) && sigLED { scores[.ledDriver, default: 0] += 6 }
+        if hasExactWord(["red", "green", "blue", "amber", "yellow", "white"]) && sigLED { scores[.ledDriver, default: 0] += 4 }
+        if sigBlink || sigFade || sigDark || sigTemp || sigTransistor || sigMotor { scores[.ledDriver, default: 0] -= 6 }
+
+        // Linear Regulator
+        if sigRegulator { scores[.linearRegulator, default: 0] += 10 }
+        if hasPhrase(["step down", "step-down", "power supply", "ldo", "7805", "1117"]) { scores[.linearRegulator, default: 0] += 10 }
+        if hasArrowVoltagePair {
+            scores[.linearRegulator, default: 0] += currentsMA.isEmpty ? 6 : 14
+        }
+        if !currentsMA.isEmpty && (voltages.count >= 2 || sigRegulator) { scores[.linearRegulator, default: 0] += 5 }
+
+        // Zener Clamp
+        if sigZener { scores[.zenerClamp, default: 0] += 14 }
+        if hasPhrase(["5.1v", "5.1 v", "3.3v zener", "6.8v", "9.1v"]) { scores[.zenerClamp, default: 0] += 6 }
+
+        // Voltage Divider
+        if sigDivider { scores[.voltageDivider, default: 0] += 13 }
+        if hasArrowVoltagePair && currentsMA.isEmpty && !sigRegulator { scores[.voltageDivider, default: 0] += 12 }
+        if hasPhrase(["voltage divider"]) { scores[.voltageDivider, default: 0] += 10 }
+
+        // 555 Blinker / Clock
+        if sigBlink { scores[.timer555Blinker, default: 0] += 13 }
+        if hasExactWord(["555", "ne555", "astable"]) { scores[.timer555Blinker, default: 0] += 12 }
+        if sigLED && sigBlink { scores[.timer555Blinker, default: 0] += 8 }
+        if !freqsHz.isEmpty && !sigFilter { scores[.timer555Blinker, default: 0] += 5 }
+
+        // RC Soft-Fade LED
+        if sigFade { scores[.rcSoftFade, default: 0] += 14 }
+        if sigFade && sigLED { scores[.rcSoftFade, default: 0] += 8 }
+
+        // MOSFET Motor & Load Switch
+        if sigMotor { scores[.mosfetDriver, default: 0] += 14 }
+        if sigMotor && sigSwitch { scores[.mosfetDriver, default: 0] += 7 }
+        if hasExactWord(["mosfet", "nmos", "motor", "flyback"]) { scores[.mosfetDriver, default: 0] += 8 }
+
+        // NPN Transistor Switch
+        if sigTransistor { scores[.bjtSwitch, default: 0] += 8 }
+        if sigSwitch { scores[.bjtSwitch, default: 0] += 6 }
+        if sigTransistor && (sigSwitch || sigLED) { scores[.bjtSwitch, default: 0] += 12 }
+        if sigAmplifier { scores[.bjtSwitch, default: 0] -= 10 }
+        if sigMotor { scores[.bjtSwitch, default: 0] -= 6 }
+
+        // Automatic Night-Light (LDR)
+        if sigDark { scores[.darkSensorLight, default: 0] += 16 }
+        if sigDark && (sigLED || hasExactWord(["light", "auto", "automatic"])) { scores[.darkSensorLight, default: 0] += 8 }
+
+        // Temperature / Limit Alarm (NTC Comparator)
+        if sigTemp { scores[.comparatorAlert, default: 0] += 16 }
+        if !tempsC.isEmpty { scores[.comparatorAlert, default: 0] += 8 }
+
+        // RC Filter
+        if sigFilter { scores[.rcFilter, default: 0] += 15 }
+        if hasPhrase(["low-pass", "low pass", "high-pass", "high pass"]) { scores[.rcFilter, default: 0] += 10 }
+        if !freqsHz.isEmpty && sigFilter { scores[.rcFilter, default: 0] += 6 }
+
+        // NPN Common-Emitter Amplifier
+        if sigTransistor { scores[.npnAmplifier, default: 0] += 7 }
+        if sigAmplifier { scores[.npnAmplifier, default: 0] += 9 }
+        if sigTransistor && sigAmplifier { scores[.npnAmplifier, default: 0] += 15 }
+        if hasPhrase(["common emitter", "common-emitter", "single transistor"]) { scores[.npnAmplifier, default: 0] += 16 }
+        if sigSwitch && !sigAmplifier { scores[.npnAmplifier, default: 0] -= 10 }
+        if sigOpAmp { scores[.npnAmplifier, default: 0] -= 10 }
+
+        // Op-Amp Signal Preamp
+        if sigOpAmp { scores[.opampGain, default: 0] += 18 }
+        if sigAmplifier { scores[.opampGain, default: 0] += 10 }
+        if sigOpAmp && sigAmplifier { scores[.opampGain, default: 0] += 8 }
+        if sigTransistor && !sigOpAmp { scores[.opampGain, default: 0] -= 8 }
+
+        // Rank all goals
+        let ranked = scores
+            .filter { $0.value >= 8.0 }
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key.title < rhs.key.title
+            }
+
+        guard let top = ranked.first else {
+            // Honest, helpful no-match response!
+            let close = scores
+                .filter { $0.value >= 4.0 }
+                .sorted { $0.value > $1.value }
+                .prefix(2)
+                .map(\.key)
+            return .noMatch(
+                reason: "No matching wizard for \"\(trimmed)\" — wizards currently cover power supplies, Zener clamps, dividers, LEDs, 555 timers, MOSFET/NPN switches, light/temp alarms, RC filters, and NPN/op-amp amplifiers.",
+                closestWizards: Array(close),
+                exampleHint: nil
+            )
+        }
+
+        func buildResult(for goal: CircuitWizardGoal, rawScore: Double) -> WizardNLPParseResult {
+            var p = base
+            var notes: [String] = [goal.title]
+
+            func pickColor() -> (String, Double)? {
+                if lower.contains("blue") || lower.contains("white") { return ("Blue/W", 3.1) }
+                if lower.contains("green") { return ("Green", 2.1) }
+                if lower.contains("amber") || lower.contains("yellow") { return ("Amber", 2.0) }
+                if lower.contains("red") { return ("Red", 1.9) }
+                return nil
+            }
+
+            switch goal {
+            case .ledDriver:
+                if let v = voltages.first { p.ledSupplyV = clamp(v, 2.5, 12.0); notes.append("\(String(format: "%.1f V", p.ledSupplyV))") }
+                if let c = pickColor() { p.ledColorName = c.0; p.ledForwardV = c.1; notes.append(c.0) }
+                if let i = currentsMA.first { p.ledCurrentMA = clamp(i, 2, 25); notes.append("\(Int(p.ledCurrentMA)) mA") }
+
+            case .linearRegulator:
+                if voltages.count >= 2 {
+                    let hi = max(voltages[0], voltages[1])
+                    let lo = min(voltages[0], voltages[1])
+                    p.regInputV = clamp(hi, 3.5, 12.0)
+                    p.regOutputV = clamp(lo, 1.5, 10.5)
+                    notes.append("\(String(format: "%.1f→%.1f V", p.regInputV, p.regOutputV))")
+                } else if let v = voltages.first {
+                    p.regOutputV = clamp(v, 1.5, 9.0)
+                    p.regInputV = clamp(max(p.regInputV, p.regOutputV + 2.5), 4.5, 12.0)
+                    notes.append("\(String(format: "%.1f V out", p.regOutputV))")
+                }
+                if let i = currentsMA.first { p.regLoadMA = clamp(i, 10, 500); notes.append("\(Int(p.regLoadMA)) mA") }
+                if lower.contains("7805") || lower.contains("78xx") { p.regUseLDO = false }
+                if lower.contains("ldo") || lower.contains("1117") { p.regUseLDO = true }
+
+            case .zenerClamp:
+                if voltages.count >= 2 {
+                    p.zenerInputV = clamp(max(voltages[0], voltages[1]), 4.5, 12.0)
+                    p.zenerVoltageV = clamp(min(voltages[0], voltages[1]), 2.7, 9.5)
+                    notes.append("\(String(format: "%.1f V clamp", p.zenerVoltageV))")
+                } else if let v = voltages.first {
+                    p.zenerVoltageV = clamp(v, 2.7, 9.5)
+                    p.zenerInputV = clamp(max(9.0, p.zenerVoltageV + 3.0), 5.0, 12.0)
+                    notes.append("\(String(format: "%.1f V clamp", p.zenerVoltageV))")
+                }
+                if let i = currentsMA.first { p.zenerLoadMA = clamp(i, 2, 30); notes.append("\(Int(p.zenerLoadMA)) mA") }
+
+            case .voltageDivider:
+                if voltages.count >= 2 {
+                    p.divInputV = clamp(max(voltages[0], voltages[1]), 2.0, 12.0)
+                    p.divTargetOutV = clamp(min(voltages[0], voltages[1]), 0.5, p.divInputV - 0.3)
+                    notes.append("\(String(format: "%.1f→%.1f V", p.divInputV, p.divTargetOutV))")
+                }
+
+            case .timer555Blinker:
+                if let f = freqsHz.first { p.timerFrequencyHz = clamp(f, 0.5, 1000.0); notes.append(EngineeringFormat.frequency(p.timerFrequencyHz)) }
+                if let v = voltages.first { p.timerSupplyV = clamp(v, 5.0, 12.0); notes.append("\(String(format: "%.1f V", p.timerSupplyV))") }
+                if lower.contains("clock") && !lower.contains("led") { p.timerIncludeLED = false }
+
+            case .rcSoftFade:
+                if let v = voltages.first { p.fadeSupplyV = clamp(v, 4.0, 12.0); notes.append("\(String(format: "%.1f V", p.fadeSupplyV))") }
+                if let f = freqsHz.first { p.fadePulseHz = clamp(f, 0.3, 4.0); notes.append(EngineeringFormat.frequency(p.fadePulseHz)) }
+                if let c = pickColor() { p.fadeColorName = c.0; notes.append(c.0) }
+
+            case .mosfetDriver:
+                if voltages.count >= 2 {
+                    p.mosSupplyV = clamp(max(voltages[0], voltages[1]), 3.3, 12.0)
+                    p.mosControlV = min(voltages[0], voltages[1]) <= 3.6 ? 3.3 : 5.0
+                    notes.append("\(String(format: "%.0f V load / %.1f V logic", p.mosSupplyV, p.mosControlV))")
+                } else if let v = voltages.first {
+                    if v <= 3.6 { p.mosControlV = 3.3 } else { p.mosSupplyV = clamp(v, 3.3, 12.0) }
+                    notes.append("\(String(format: "%.1f V", v))")
+                }
+                if lower.contains("resistor") || lower.contains("heater") || lower.contains("lamp") { p.mosDriveMotor = false }
+                if lower.contains("motor") { p.mosDriveMotor = true }
+
+            case .bjtSwitch:
+                if voltages.count >= 2 {
+                    p.bjtSupplyV = clamp(max(voltages[0], voltages[1]), 3.3, 12.0)
+                    p.bjtControlV = min(voltages[0], voltages[1]) <= 3.6 ? 3.3 : 5.0
+                } else if let v = voltages.first {
+                    p.bjtSupplyV = clamp(v, 3.3, 12.0)
+                }
+                if let i = currentsMA.first { p.bjtLoadMA = clamp(i, 5, 150); notes.append("\(Int(p.bjtLoadMA)) mA") }
+
+            case .darkSensorLight:
+                if let v = voltages.first { p.darkSupplyV = clamp(v, 4.5, 12.0); notes.append("\(String(format: "%.1f V", p.darkSupplyV))") }
+
+            case .comparatorAlert:
+                if let t = tempsC.first { p.alertTripTempC = clamp(t, 25, 80); notes.append("\(Int(p.alertTripTempC)) °C") }
+                if let v = voltages.first { p.alertSupplyV = clamp(v, 4.5, 12.0); notes.append("\(String(format: "%.1f V", p.alertSupplyV))") }
+
+            case .rcFilter:
+                if lower.contains("high-pass") || lower.contains("high pass") || lower.contains("block dc") {
+                    p.rcIsHighPass = true
+                    notes.append("High-Pass")
+                } else if lower.contains("low-pass") || lower.contains("low pass") || lower.contains("pwm") || lower.contains("smooth") {
+                    p.rcIsHighPass = false
+                    notes.append("Low-Pass")
+                }
+                if let f = freqsHz.first { p.rcCutoffHz = clamp(f, 5.0, 20_000.0); notes.append("fc = \(EngineeringFormat.frequency(p.rcCutoffHz))") }
+                if lower.contains("step") || lower.contains("square") { p.rcUseStepInput = true }
+
+            case .npnAmplifier:
+                if let g = gainsX.first { p.npnAmpTargetGain = clamp(g, 2.0, 18.0); notes.append("\(String(format: "%.1f×", p.npnAmpTargetGain))") }
+                if let v = voltages.first { p.npnAmpSupplyV = clamp(v, 5.0, 12.0); notes.append("\(String(format: "%.1f V", p.npnAmpSupplyV))") }
+                if let mv = mVolts.first { p.npnAmpInputPeakV = clamp(mv / 1000.0, 0.05, 0.5); notes.append("\(Int(mv)) mV in") }
+                if let i = currentsMA.first { p.npnAmpBiasMA = clamp(i, 1.0, 10.0); notes.append("\(String(format: "%.1f mA", p.npnAmpBiasMA))") }
+
+            case .opampGain:
+                if lower.contains("invert") && !lower.contains("non-invert") && !lower.contains("non invert") {
+                    p.opInverting = true
+                    notes.append("Inverting")
+                } else if lower.contains("non-invert") || lower.contains("non invert") {
+                    p.opInverting = false
+                    notes.append("Non-Inverting")
+                }
+                if let g = gainsX.first { p.opTargetGain = clamp(g, 2.0, 50.0); notes.append("\(String(format: "%.1f×", p.opTargetGain))") }
+                if let v = voltages.first { p.opSupplyRailV = clamp(v, 5.0, 12.0); notes.append("±\(Int(p.opSupplyRailV)) V") }
+            }
+
+            let conf = clamp(rawScore / 24.0, 0.35, 1.0)
+            return WizardNLPParseResult(goal: goal, params: p, summary: notes.joined(separator: " · "), confidence: conf)
+        }
+
+        let primary = buildResult(for: top.key, rawScore: top.value)
+        // Surface runner-up alternatives whenever they score within 65% of the top match (e.g., "simple amplifier" -> Op-Amp + NPN Amp!)
+        let alternatives = ranked.dropFirst()
+            .filter { $0.value >= max(8.0, top.value * 0.65) }
+            .prefix(2)
+            .map { buildResult(for: $0.key, rawScore: $0.value) }
+
+        return .matched(primary: primary, alternatives: Array(alternatives))
+    }
+
+    /// Typo-tolerant word search helper for the left goal filter rail.
+    static func fuzzyMatchesGoal(_ query: String, goal: CircuitWizardGoal) -> Bool {
+        let qWords = query.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 }
+        guard !qWords.isEmpty else { return true }
+        let hay = "\(goal.title) \(goal.subtitle) \(goal.plainExplainer) \(goal.group.rawValue)".lowercased()
+        let hWords = hay.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        return qWords.allSatisfy { qw in
+            if hay.contains(qw) { return true }
+            guard qw.count >= 4 else { return false }
+            let maxDist = qw.count >= 7 ? 2 : 1
+            return hWords.contains { hw in
+                hw.count >= 4 && hw.first == qw.first && abs(hw.count - qw.count) <= maxDist && editDistance(qw, hw) <= maxDist
+            }
+        }
     }
 
     static func synthesize(
@@ -575,6 +849,8 @@ enum CircuitDesignWizardEngine {
             return synthesizeComparatorAlert(params: params, allParts: allParts, binQuantities: binQuantities)
         case .rcFilter:
             return synthesizeRCFilter(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .npnAmplifier:
+            return synthesizeNPNAmplifier(params: params, allParts: allParts, binQuantities: binQuantities)
         case .opampGain:
             return synthesizeOpAmpGain(params: params, allParts: allParts, binQuantities: binQuantities)
         }
@@ -2003,7 +2279,235 @@ enum CircuitDesignWizardEngine {
         )
     }
 
+    // MARK: - 13. NPN Common-Emitter AC Amplifier (Voltage-Divider Biased)
+
+    private static func synthesizeNPNAmplifier(
+        params: CircuitWizardParameters,
+        allParts: [RealPartSpec],
+        binQuantities: [String: Int]
+    ) -> CircuitDesignBlueprint {
+        let vcc = clamp(params.npnAmpSupplyV, 5.0, 12.0)
+        let targetGain = clamp(params.npnAmpTargetGain, 2.0, 18.0)
+        let vinPeak = clamp(params.npnAmpInputPeakV, 0.05, 0.50)
+        let targetIcMA = clamp(params.npnAmpBiasMA, 1.0, 10.0)
+        let targetIc = targetIcMA / 1000.0
+        let rlOhms = 10_000.0
+        let freqHz = 100.0
+
+        // Center quiescent collector voltage near 55% of VCC for balanced headroom
+        let vcTarget = vcc * 0.56
+        let rcIdeal = (vcc - vcTarget) / targetIc
+        let rc = pickStandardResistor(
+            near: rcIdeal,
+            minOhms: 220, maxOhms: 15_000,
+            preferBin: params.preferPartsInBin, preferSMD: params.preferSMD,
+            allParts: allParts, binQuantities: binQuantities
+        )
+
+        // Effective AC load seen at collector: RC || RL
+        let rlAC = (rc * rlOhms) / (rc + rlOhms)
+        let reIntrinsic = 0.026 / targetIc
+        let reIdeal = max(47.0, (rlAC / targetGain) - reIntrinsic)
+        let re = pickStandardResistor(
+            near: reIdeal,
+            minOhms: 47, maxOhms: 3_300,
+            preferBin: params.preferPartsInBin, preferSMD: params.preferSMD,
+            allParts: allParts, binQuantities: binQuantities
+        )
+
+        // Base bias voltage divider (stiff current ~10× IB for thermal stability)
+        let veDesign = clamp(targetIc * re, 0.45, vcc * 0.25)
+        let vbDesign = veDesign + 0.68
+        let iDiv = max(0.00025, targetIc * 0.12)
+        let r2Ideal = vbDesign / iDiv
+        let r2 = pickStandardResistor(
+            near: r2Ideal,
+            minOhms: 1_000, maxOhms: 47_000,
+            preferBin: params.preferPartsInBin, preferSMD: params.preferSMD,
+            allParts: allParts, binQuantities: binQuantities
+        )
+        let r1Ideal = r2 * max(0.5, (vcc - vbDesign) / max(0.3, vbDesign))
+        let r1 = pickStandardResistor(
+            near: r1Ideal,
+            minOhms: 2_200, maxOhms: 100_000,
+            preferBin: params.preferPartsInBin, preferSMD: params.preferSMD,
+            allParts: allParts, binQuantities: binQuantities
+        )
+
+        // Solve actual quiescent operating point (β ≈ 150)
+        let beta = 150.0
+        let vth = vcc * (r2 / (r1 + r2))
+        let rth = (r1 * r2) / (r1 + r2)
+        let ib = max(0.0, (vth - 0.68) / (rth + (beta + 1.0) * re))
+        let icActual = beta * ib
+        let veActual = (beta + 1.0) * ib * re
+        let vcActual = max(veActual + 0.2, vcc - icActual * rc)
+        let vceActual = max(0.2, vcActual - veActual)
+        let reDyn = 0.026 / max(1e-4, icActual)
+        let actualGain = rlAC / (re + reDyn)
+        let gainDB = 20.0 * log10(max(0.05, actualGain))
+
+        // AC coupling capacitors (2.2 µF settles quickly in transient sim while passing 100 Hz cleanly)
+        let cinF = 2.2e-6
+        let coutF = 2.2e-6
+        let fLowHz = 1.0 / (2.0 * .pi * rlOhms * coutF)
+
+        // Swing headroom check
+        let posSwingMax = max(0.1, (vcc - vcActual) * (rlOhms / (rc + rlOhms)))
+        let negSwingMax = max(0.1, (vceActual - 0.35) * (rlOhms / (rc + rlOhms)))
+        let maxUnclippedV = min(posSwingMax, negSwingMax)
+        let rawVoutPeak = vinPeak * actualGain
+        let voutPeak = min(maxUnclippedV, rawVoutPeak)
+
+        var diags: [WizardDiagnosticBanner] = []
+        if rawVoutPeak > maxUnclippedV {
+            diags.append(WizardDiagnosticBanner(
+                severity: .warning,
+                title: "Output clips above ±\(String(format: "%.2f V", maxUnclippedV))",
+                detail: "Requested output (±\(String(format: "%.2f V", rawVoutPeak))) exceeds the stage's unclipped swing (±\(String(format: "%.2f V", maxUnclippedV))) at VCE=\(String(format: "%.1f V", vceActual)). Lower Input Peak or Gain, or raise VCC."
+            ))
+        }
+        if vceActual < 1.2 {
+            diags.append(WizardDiagnosticBanner(
+                severity: .warning,
+                title: "Transistor biased close to saturation (VCE ≈ \(String(format: "%.2f V", vceActual)))",
+                detail: "Reduce bias current or raise VCC so Q1 sits closer to VCC/2 for symmetrical output swing."
+            ))
+        }
+
+        let rcRP = matchRealPart(kind: "resistor", targetValue: rc, minPowerW: (icActual * icActual * rc) * 2.0, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let reRP = matchRealPart(kind: "resistor", targetValue: re, minPowerW: (icActual * icActual * re) * 2.0, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let r1RP = matchRealPart(kind: "resistor", targetValue: r1, minPowerW: 0.05, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let r2RP = matchRealPart(kind: "resistor", targetValue: r2, minPowerW: 0.05, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let rlRP = matchRealPart(kind: "resistor", targetValue: rlOhms, minPowerW: 0.05, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let q1RP = matchRealPart(kind: "npn", targetValue: nil, minPowerW: vceActual * icActual * 2.5, minVoltageV: vcc * 1.5, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities, nameHint: "3904")
+        let capRP = matchRealPart(kind: "capacitor", targetValue: cinF, minPowerW: 0, minVoltageV: vcc * 1.5, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+
+        let parts: [WizardPartSpec] = [
+            makePart(id: "VCC", kind: "dc-source", roleTitle: "DC Supply Rail", value: vcc, unit: "V",
+                     explanation: "Powers the NPN bias network and sets maximum output voltage swing.",
+                     at: ELabPoint(x: 60, y: 140)),
+            makePart(id: "GV", kind: "ground", roleTitle: "Ground", value: nil, unit: nil, explanation: "", at: ELabPoint(x: 60, y: 260)),
+            makePart(id: "VIN", kind: "sine-source", roleTitle: "AC Input Signal", value: vinPeak, unit: "V",
+                     valueOverride: "\(posixNumber(vinPeak)) V",
+                     explanation: "\(String(format: "%.0f mV", vinPeak * 1000)) peak, 100 Hz test sine wave injected through CIN.",
+                     at: ELabPoint(x: 60, y: 400), sineConfig: (vinPeak, 0, freqHz)),
+            makePart(id: "GI", kind: "ground", roleTitle: "Ground", value: nil, unit: nil, explanation: "", at: ELabPoint(x: 60, y: 520)),
+            makePart(id: "CIN", kind: "capacitor", roleTitle: "Input Coupling Capacitor", value: cinF, unit: "F",
+                     explanation: "Passes the AC audio/sensor signal into Q1's base while blocking DC so VIN doesn't disturb the bias point.",
+                     at: ELabPoint(x: 180, y: 360), rotationDeg: 90, realPart: capRP, binQuantities: binQuantities),
+            makePart(id: "J_VCC", kind: "junction", roleTitle: "VCC Bus", value: nil, unit: nil, explanation: "", at: ELabPoint(x: 320, y: 80)),
+            makePart(id: "R1", kind: "resistor", roleTitle: "Upper Base Bias Resistor", value: r1, unit: "Ω",
+                     explanation: "Works with R2 to set Q1's quiescent base voltage near \(String(format: "%.2f V", vth)) for centered active-region bias.",
+                     at: ELabPoint(x: 320, y: 200), realPart: r1RP, binQuantities: binQuantities),
+            makePart(id: "J_BASE", kind: "junction", roleTitle: "Base Node", value: nil, unit: nil, explanation: "", at: ELabPoint(x: 320, y: 360)),
+            makePart(id: "R2", kind: "resistor", roleTitle: "Lower Base Bias Resistor", value: r2, unit: "Ω",
+                     explanation: "Stiffens the base divider so bias stays stable across transistor β variations and temperature.",
+                     at: ELabPoint(x: 320, y: 480), realPart: r2RP, binQuantities: binQuantities),
+            makePart(id: "GR2", kind: "ground", roleTitle: "Ground", value: nil, unit: nil, explanation: "", at: ELabPoint(x: 320, y: 580)),
+            makePart(id: "RC", kind: "resistor", roleTitle: "Collector Load Resistor", value: rc, unit: "Ω",
+                     explanation: "Converts collector current swings into amplified output voltage (sets gain ≈ −(RC ∥ RL) / RE = −\(String(format: "%.1f×", actualGain))).",
+                     at: ELabPoint(x: 480, y: 180), realPart: rcRP, binQuantities: binQuantities),
+            makePart(id: "J_COL", kind: "junction", roleTitle: "Collector Output Node", value: nil, unit: nil, explanation: "", at: ELabPoint(x: 480, y: 280)),
+            makePart(id: "Q1", kind: "npn", roleTitle: "NPN Amplifying Transistor", value: nil, unit: nil,
+                     explanation: "Operates in the forward-active region at Ic ≈ \(String(format: "%.2f mA", icActual * 1000)) and VCE ≈ \(String(format: "%.2f V", vceActual)).",
+                     at: ELabPoint(x: 480, y: 360), realPart: q1RP, binQuantities: binQuantities),
+            makePart(id: "RE", kind: "resistor", roleTitle: "Emitter Degeneration Resistor", value: re, unit: "Ω",
+                     explanation: "Adds local negative feedback that makes gain predictable (−\(String(format: "%.1f×", actualGain))), improves linearity, and prevents thermal runaway.",
+                     at: ELabPoint(x: 480, y: 480), realPart: reRP, binQuantities: binQuantities),
+            makePart(id: "GRE", kind: "ground", roleTitle: "Ground", value: nil, unit: nil, explanation: "", at: ELabPoint(x: 480, y: 580)),
+            makePart(id: "COUT", kind: "capacitor", roleTitle: "Output Coupling Capacitor", value: coutF, unit: "F",
+                     explanation: "Removes the +\(String(format: "%.1f V", vcActual)) collector DC offset so the output swings cleanly around 0 V (low-end corner ~\(String(format: "%.0f Hz", fLowHz))).",
+                     at: ELabPoint(x: 620, y: 280), rotationDeg: 90, realPart: capRP, binQuantities: binQuantities),
+            makePart(id: "RL", kind: "resistor", roleTitle: "Output Load Resistor", value: rlOhms, unit: "Ω",
+                     explanation: "10 kΩ AC output load (probe v:RL to view the amplified, inverted waveform).",
+                     at: ELabPoint(x: 740, y: 400), realPart: rlRP, binQuantities: binQuantities),
+            makePart(id: "GRL", kind: "ground", roleTitle: "Ground", value: nil, unit: nil, explanation: "", at: ELabPoint(x: 740, y: 520))
+        ]
+
+        let wires: [WizardWireSpec] = [
+            WizardWireSpec(from: "VCC.negative", to: "GV.reference"),
+            WizardWireSpec(from: "VCC.positive", to: "J_VCC.node"),
+            WizardWireSpec(from: "J_VCC.node", to: "R1.1"),
+            WizardWireSpec(from: "J_VCC.node", to: "RC.1"),
+            WizardWireSpec(from: "VIN.negative", to: "GI.reference"),
+            WizardWireSpec(from: "VIN.positive", to: "CIN.1"),
+            WizardWireSpec(from: "CIN.2", to: "J_BASE.node"),
+            WizardWireSpec(from: "R1.2", to: "J_BASE.node"),
+            WizardWireSpec(from: "J_BASE.node", to: "R2.1"),
+            WizardWireSpec(from: "R2.2", to: "GR2.reference"),
+            WizardWireSpec(from: "J_BASE.node", to: "Q1.base"),
+            WizardWireSpec(from: "RC.2", to: "J_COL.node"),
+            WizardWireSpec(from: "J_COL.node", to: "Q1.collector"),
+            WizardWireSpec(from: "Q1.emitter", to: "RE.1"),
+            WizardWireSpec(from: "RE.2", to: "GRE.reference"),
+            WizardWireSpec(from: "J_COL.node", to: "COUT.1"),
+            WizardWireSpec(from: "COUT.2", to: "RL.1"),
+            WizardWireSpec(from: "RL.2", to: "GRL.reference")
+        ]
+
+        // Predicted AC Waveform (2 cycles showing phase inversion + realistic clipping!)
+        let ySpan = max(0.8, max(maxUnclippedV, rawVoutPeak) * 1.2)
+        var inPts: [(Double, Double)] = []
+        var outPts: [(Double, Double)] = []
+        for i in 0...72 {
+            let x = Double(i) / 72.0
+            let s = sin(x * 4.0 * .pi)
+            let vi = vinPeak * s
+            let vo = clamp(-vi * actualGain, -negSwingMax, posSwingMax)
+            inPts.append((x, vi))
+            outPts.append((x, vo))
+        }
+        let plot = WizardPredictedPlot(
+            title: "Inverted AC Gain (−\(String(format: "%.1f×", actualGain)))",
+            xAxisLabel: "2 cycles @ 100 Hz",
+            yAxisUnit: "V",
+            yMin: -ySpan, yMax: ySpan,
+            traces: [
+                WizardPredictedTrace(label: "VIN", style: .secondary, points: inPts),
+                WizardPredictedTrace(label: "VOUT", style: .primary, points: outPts),
+                WizardPredictedTrace(label: "Swing Limit", style: .reference, points: [(0, maxUnclippedV), (1, maxUnclippedV)])
+            ],
+            highlightPoint: (0.375, voutPeak, "+\(String(format: "%.2f V", voutPeak))")
+        )
+
+        let metrics: [WizardMetricPill] = [
+            WizardMetricPill(label: "AC Gain", value: String(format: "−%.1f× (%+.1f dB)", actualGain, gainDB), tone: .accent),
+            WizardMetricPill(label: "Output Peak", value: String(format: "±%.2f V", voutPeak), tone: rawVoutPeak <= maxUnclippedV ? .good : .warning),
+            WizardMetricPill(label: "Bias Ic", value: String(format: "%.2f mA", icActual * 1000), tone: .good),
+            WizardMetricPill(label: "Quiescent VCE", value: String(format: "%.2f V", vceActual), tone: vceActual >= 1.5 ? .good : .warning)
+        ]
+
+        return CircuitDesignBlueprint(
+            goal: .npnAmplifier,
+            title: "NPN Common-Emitter Amp (\(String(format: "−%.1f×", actualGain)), \(String(format: "%.0f V", vcc)))",
+            summary: "Voltage-divider biased common-emitter NPN stage (RC=\(EngineeringFormat.value(rc, unit: "Ω", digits: 3)), RE=\(EngineeringFormat.value(re, unit: "Ω", digits: 3))) delivering \(String(format: "−%.1f× (%+.1f dB)", actualGain, gainDB)) inverted AC gain.",
+            parts: parts, wires: wires,
+            recommendedProbes: ["v:VIN", "v:RL"],
+            transientHint: WizardTransientHint(stepS: 0.0002, speedSecPerWallSec: 0.04),
+            metrics: metrics, diagnostics: diags, predictedPlot: plot,
+            nextStepTip: "Compare v:VIN and v:RL on the Scope — notice VOUT is inverted (180° out of phase) and amplified! Try reducing RE to boost gain or raising VIN until you see soft clipping."
+        )
+    }
+
     // MARK: - Helpers
+
+    private static func editDistance(_ a: String, _ b: String) -> Int {
+        let s1 = Array(a), s2 = Array(b)
+        if s1.isEmpty { return s2.count }
+        if s2.isEmpty { return s1.count }
+        var prev = Array(0...s2.count)
+        var curr = Array(repeating: 0, count: s2.count + 1)
+        for i in 1...s1.count {
+            curr[0] = i
+            for j in 1...s2.count {
+                let cost = s1[i - 1] == s2[j - 1] ? 0 : 1
+                curr[j] = min(prev[j] + 1, min(curr[j - 1] + 1, prev[j - 1] + cost))
+            }
+            swap(&prev, &curr)
+        }
+        return prev[s2.count]
+    }
 
     private static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
         min(hi, max(lo, v.isFinite ? v : lo))
