@@ -163,9 +163,10 @@ struct CircuitDesignWizardSheet: View {
                     Text("SMD").tag(true)
                     Text("THT").tag(false)
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
                 .controlSize(.small)
-                .frame(width: 124)
+                .frame(width: 112)
                 .help("Match surface-mount SMD or breadboard through-hole parts")
 
                 Toggle("Prefer Bin", isOn: $params.preferPartsInBin)
