@@ -2,7 +2,7 @@
 
 **A native macOS electronics design, live simulation, breadboard, and multi-layer PCB studio.**
 
-Built in SwiftUI, AppKit, and SceneKit and powered by the local [ELab](../ELab) Go simulation engine — **100% offline, zero WebView**, and full parity across all 61 component kinds, 95+ interactive example circuits, 242 engine commands, and `.elab` project files.
+Built in SwiftUI, AppKit, and SceneKit and powered by the local [ELab](https://github.com/dshills/ELab) Go simulation engine — **100% offline, zero WebView**, and full parity across all 61 component kinds, 95+ interactive example circuits, 242 engine commands, and `.elab` project files.
 
 ![MacELab Schematic and Live Oscilloscope Studio](docs/images/schematic-studio.png)
 
@@ -97,3 +97,9 @@ Complete user documentation lives in the [`./docs`](./docs) directory:
 | [**Real Parts Catalog & My Parts Bin**](./docs/real-parts-and-inventory.md) | Offline SMD/THT catalog, Starter Kits, LCSC/DigiKey/Mouser CSV import, SPICE `.MODEL` importer, and thermal derating step-up |
 | [**Shop Drawings, Smart BOM & Fab Exports**](./docs/manufacturing-and-drawings.md) | ASME/IPC Shop Drawing Studio, Smart BOM, SMD Assembly Guide, JLCPCB CPL, Gerber + Drill `.zip`, and 1:1 PDFs |
 | [**Projects, Local MCP & Keyboard Shortcuts**](./docs/projects-mcp-and-shortcuts.md) | macOS library & recovery, Command Palette (`⌘K`), Local MCP Agent setup, and full keyboard shortcuts reference |
+
+---
+
+## License
+
+MacELab is released under the [MIT License](./LICENSE).
