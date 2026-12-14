@@ -35,23 +35,66 @@ enum ComponentSafetyAdvisor {
         netInfo: PhysicalNetInfo,
         realPart: RealPartSpec? = nil
     ) -> ComponentSafetyReport {
-        // Extract live voltage, current, and power for this component
+        // Extract live voltage, current, and power for this component (including per-pin current probes for BJTs/MOSFETs/JFETs!)
         let readings = snapshot?.measurementInspection?.readings ?? []
+        let preferredCurrentProbes: [String] = {
+            switch comp.kind {
+            case "npn", "pnp": return ["i:\(comp.id).collector", "i:\(comp.id).emitter", "i:\(comp.id)"]
+            case "nmos", "pmos", "njfet", "pjfet": return ["i:\(comp.id).drain", "i:\(comp.id).source", "i:\(comp.id)"]
+            default: return ["i:\(comp.id)"]
+            }
+        }()
         let vReading = readings.first(where: { $0.probe.id == "v:\(comp.id)" })?.value
-        let iReading = readings.first(where: { $0.probe.id == "i:\(comp.id)" })?.value
+        var iReading: Double? = preferredCurrentProbes.compactMap { pid in
+            readings.first(where: { $0.probe.id == pid })?.value
+        }.first
+        if iReading == nil {
+            iReading = readings
+                .filter { $0.probe.id.hasPrefix("i:\(comp.id).") }
+                .compactMap(\.value)
+                .filter(\.isFinite)
+                .max(by: { abs($0) < abs($1) })
+        }
 
-        var absV = vReading.map(abs)
-        var absI = iReading.map(abs)
+        var absV = vReading.flatMap { $0.isFinite ? abs($0) : nil }
+        var absI = iReading.flatMap { $0.isFinite ? abs($0) : nil }
 
-        // Fallback to scope traces or DC result if inspection readings are unavailable
+        // Fallback to scope traces or live display wires if inspection readings are unavailable
         if let traces = snapshot?.scope?.traces {
             if absV == nil, let tr = traces.first(where: { $0.probe.id == "v:\(comp.id)" }) {
-                let vals = tr.points.compactMap(\.value).filter(\.isFinite)
+                let vals = tr.points.map(\.value).filter(\.isFinite)
                 if let mx = vals.map(abs).max() { absV = mx }
             }
-            if absI == nil, let tr = traces.first(where: { $0.probe.id == "i:\(comp.id)" }) {
-                let vals = tr.points.compactMap(\.value).filter(\.isFinite)
-                if let mx = vals.map(abs).max() { absI = mx }
+            if absI == nil {
+                for pid in preferredCurrentProbes {
+                    if let tr = traces.first(where: { $0.probe.id == pid }) {
+                        let vals = tr.points.map(\.value).filter(\.isFinite)
+                        if let mx = vals.map(abs).max() { absI = mx; break }
+                    }
+                }
+            }
+            if absI == nil {
+                let pinTraces = traces.filter { $0.probe.id.hasPrefix("i:\(comp.id).") }
+                let mx = pinTraces.flatMap { $0.points.map(\.value).filter(\.isFinite).map(abs) }.max()
+                if let mx { absI = mx }
+            }
+        }
+        if absI == nil || absV == nil {
+            var termV: [Double] = []
+            var maxWireI: Double = 0
+            for w in snapshot?.display?.wires ?? [] {
+                let hitsFrom = w.from?.hasPrefix("\(comp.id).") == true
+                let hitsTo = w.to?.hasPrefix("\(comp.id).") == true
+                if hitsFrom || hitsTo {
+                    if let v = w.voltage, v.isFinite { termV.append(v) }
+                    if let c = w.current, c.isFinite { maxWireI = max(maxWireI, abs(c)) }
+                }
+            }
+            if absV == nil, termV.count >= 2, let lo = termV.min(), let hi = termV.max() {
+                absV = abs(hi - lo)
+            }
+            if absI == nil, maxWireI > 0 {
+                absI = maxWireI
             }
         }
         if absI == nil, let dc = snapshot?.result, dc.stale != true, dc.ledID == comp.id, let c = dc.currentA {
@@ -202,10 +245,44 @@ enum ComponentSafetyAdvisor {
                 advice = isReg ? "78xx facing you: Input · Ground · Output. Add 0.1 µF bypass caps close to pins." : "TO-220 facing you: Gate · Drain · Source (metal tab connects to Drain)."
             }
 
-        case "diode", "schottky", "zener":
+        case "diode", "schottky":
             let i = absI ?? 0
             metrics.append(SafetyGaugeMetric(id: "current", label: "Forward Current", actualText: EngineeringFormat.value(i, unit: "A"), limitText: "1 A", ratio: i / 1.0))
             advice = "Match the silver cathode stripe on the physical DO-41 body to the Cathode pin."
+
+        case "zener":
+            let p = watts ?? ((absV ?? 0) * (absI ?? 0))
+            let limitW = 0.5 // Standard 500 mW DO-35 Zener diode
+            metrics.append(SafetyGaugeMetric(id: "power", label: "Zener Power (1/2 W)", actualText: EngineeringFormat.value(p, unit: "W"), limitText: "500 mW", ratio: p / limitW))
+            if p >= limitW {
+                advice = "Zener dissipation (\(EngineeringFormat.value(p, unit: "W"))) exceeds 500 mW DO-35 rating — increase the series resistor or use a 1 W / 5 W Zener!"
+            } else {
+                advice = "Zener conducts in reverse breakdown: orient the cathode band toward the higher-voltage node."
+            }
+
+        case "inductor":
+            let i = absI ?? 0
+            let limitA = 1.0
+            metrics.append(SafetyGaugeMetric(id: "current", label: "Saturation Current", actualText: EngineeringFormat.value(i, unit: "A"), limitText: "1 A", ratio: i / limitA))
+            advice = "Verify inductor saturation current (Isat) and DC resistance (DCR) exceed peak circuit current by ≥ 30%."
+
+        case "njfet", "pjfet":
+            let i = absI ?? 0
+            let p = watts ?? 0
+            metrics.append(SafetyGaugeMetric(id: "current", label: "Drain Current", actualText: EngineeringFormat.value(i, unit: "A"), limitText: "50 mA", ratio: i / 0.050))
+            metrics.append(SafetyGaugeMetric(id: "power", label: "TO-92 Dissipation", actualText: EngineeringFormat.value(p, unit: "W"), limitText: "350 mW", ratio: p / 0.350))
+            advice = "JFETs are normally-ON depletion devices; verify D-S-G vs D-G-S pinout on the part datasheet."
+
+        case "potentiometer":
+            let p = watts ?? 0
+            metrics.append(SafetyGaugeMetric(id: "power", label: "Track Power (1/4 W)", actualText: EngineeringFormat.value(p, unit: "W"), limitText: "250 mW", ratio: p / 0.25))
+            advice = "Keep wiper current low — use potentiometers as voltage dividers rather than high-current rheostats."
+
+        case "opamp", "comparator", "timer555":
+            let v = absV ?? 0
+            let limitV = comp.kind == "timer555" ? 16.0 : 32.0
+            metrics.append(SafetyGaugeMetric(id: "voltage", label: "Supply / Output", actualText: EngineeringFormat.value(v, unit: "V"), limitText: EngineeringFormat.value(limitV, unit: "V"), ratio: v / limitV))
+            advice = "Place a 100 nF ceramic decoupling capacitor directly across VCC and GND pins."
 
         default:
             if let v = absV {
@@ -339,7 +416,8 @@ struct ComponentPinoutAndSafetyCard: View {
 
     private func drawPackageDiagram(in context: inout GraphicsContext, size: CGSize, component: ComponentModel) {
         let cx = size.width * 0.5, cy = size.height * 0.5
-        let fp = PhysicalFootprintLibrary.footprint(for: component, style: .tht)
+        let fp = realPart.map { PhysicalFootprintLibrary.footprint(for: component, realPart: $0) }
+            ?? PhysicalFootprintLibrary.footprint(for: component, style: .tht)
         switch fp.artwork {
         case .axialResistor:
             var wire = Path()
@@ -523,9 +601,9 @@ struct ElectronicsCalculatorsPopover: View {
             switch tab {
             case .led:
                 let res = ElectronicsCalculatorEngine.ledResistor(
-                    supplyV: Double(ledSupplyV) ?? 5,
-                    forwardV: Double(ledVf) ?? 2.0,
-                    currentMA: Double(ledCurrentMA) ?? 15
+                    supplyV: finiteDouble(ledSupplyV, default: 5),
+                    forwardV: finiteDouble(ledVf, default: 2.0),
+                    currentMA: max(0.1, finiteDouble(ledCurrentMA, default: 15))
                 )
                 VStack(spacing: 6) {
                     calcRow("Supply Voltage (V)", $ledSupplyV)
@@ -547,19 +625,25 @@ struct ElectronicsCalculatorsPopover: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
+                        let wattageRec: String = {
+                            if res.powerW > 1.0 { return "use 2 W+" }
+                            if res.powerW > 0.40 { return "use 1 W" }
+                            if res.powerW > 0.18 { return "use 1/2 W" }
+                            return "1/4 W OK"
+                        }()
                         resultLine("Nearest E24 Resistor", EngineeringFormat.value(res.e24Ohms, unit: "Ω"), accent: true)
                         resultLine("Exact Value", EngineeringFormat.value(res.exactOhms, unit: "Ω"))
                         resultLine("Actual Current", String(format: "%.1f mA", res.actualCurrentMA))
-                        resultLine("Resistor Power", "\(EngineeringFormat.value(res.powerW, unit: "W")) (\(res.powerW > 0.25 ? "use 1/2 W" : "1/4 W OK"))")
+                        resultLine("Resistor Power", "\(EngineeringFormat.value(res.powerW, unit: "W")) (\(wattageRec))")
                         applyResistorButton(ohms: res.e24Ohms)
                     }
                 }
 
             case .divider:
                 let res = ElectronicsCalculatorEngine.voltageDivider(
-                    vin: Double(divVin) ?? 9,
-                    r1: max(1, Double(divR1) ?? 10000),
-                    r2: max(1, Double(divR2) ?? 10000)
+                    vin: finiteDouble(divVin, default: 9),
+                    r1: max(1, finiteDouble(divR1, default: 10000)),
+                    r2: max(1, finiteDouble(divR2, default: 10000))
                 )
                 VStack(spacing: 6) {
                     calcRow("Input Voltage Vin (V)", $divVin)
@@ -574,8 +658,8 @@ struct ElectronicsCalculatorsPopover: View {
 
             case .rc:
                 let res = ElectronicsCalculatorEngine.rcFilter(
-                    rOhms: max(1, Double(rcR) ?? 1000),
-                    cFarads: max(1e-12, (Double(rcCuF) ?? 1) * 1e-6)
+                    rOhms: max(1, finiteDouble(rcR, default: 1000)),
+                    cFarads: max(1e-12, finiteDouble(rcCuF, default: 1) * 1e-6)
                 )
                 VStack(spacing: 6) {
                     calcRow("Resistance R (Ω)", $rcR)
@@ -589,9 +673,9 @@ struct ElectronicsCalculatorsPopover: View {
 
             case .timer555:
                 let res = ElectronicsCalculatorEngine.timer555Astable(
-                    raOhms: max(10, Double(tRa) ?? 10000),
-                    rbOhms: max(10, Double(tRb) ?? 47000),
-                    cFarads: max(1e-12, (Double(tCuF) ?? 10) * 1e-6)
+                    raOhms: max(10, finiteDouble(tRa, default: 10000)),
+                    rbOhms: max(10, finiteDouble(tRb, default: 47000)),
+                    cFarads: max(1e-12, finiteDouble(tCuF, default: 10) * 1e-6)
                 )
                 VStack(spacing: 6) {
                     calcRow("RA (Ω)", $tRa)
@@ -606,8 +690,8 @@ struct ElectronicsCalculatorsPopover: View {
 
             case .opamp:
                 let res = ElectronicsCalculatorEngine.opAmpGain(
-                    rfOhms: max(1, Double(opRf) ?? 10000),
-                    rinOhms: max(1, Double(opRin) ?? 1000),
+                    rfOhms: max(1, finiteDouble(opRf, default: 10000)),
+                    rinOhms: max(1, finiteDouble(opRin, default: 1000)),
                     inverting: opInverting
                 )
                 VStack(spacing: 6) {
@@ -624,6 +708,12 @@ struct ElectronicsCalculatorsPopover: View {
         }
         .padding(14)
         .frame(width: 318)
+    }
+
+    private func finiteDouble(_ s: String, default fallback: Double) -> Double {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let v = Double(trimmed), v.isFinite else { return fallback }
+        return v
     }
 
     private func calcRow(_ label: String, _ text: Binding<String>) -> some View {

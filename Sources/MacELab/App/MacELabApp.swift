@@ -9,6 +9,7 @@ final class WindowSessionRegistry {
 
     private var primaryOwnerID: UUID?
     private var activeTabManagers: [UUID: WorkbenchTabManager] = [:]
+    private var pendingOpenURLs: [URL] = []
     weak var lastFocusedStore: WorkbenchStore?
     weak var lastFocusedTabManager: WorkbenchTabManager?
 
@@ -20,10 +21,30 @@ final class WindowSessionRegistry {
         return false
     }
 
+    func enqueueOpenURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if let tabManager = lastFocusedTabManager {
+            for (idx, url) in urls.enumerated() {
+                if idx == 0 { tabManager.openFileInTab(url: url) }
+                else { tabManager.openNewTab(blank: false, fileURL: url) }
+            }
+        } else {
+            pendingOpenURLs.append(contentsOf: urls)
+        }
+    }
+
     func register(tabManager: WorkbenchTabManager, for windowID: UUID) {
         activeTabManagers[windowID] = tabManager
         lastFocusedTabManager = tabManager
         lastFocusedStore = tabManager.activeStore
+        if !pendingOpenURLs.isEmpty {
+            let urls = pendingOpenURLs
+            pendingOpenURLs.removeAll()
+            for (idx, url) in urls.enumerated() {
+                if idx == 0 { tabManager.openFileInTab(url: url) }
+                else { tabManager.openNewTab(blank: false, fileURL: url) }
+            }
+        }
     }
 
     func release(windowID: UUID) {
@@ -46,12 +67,31 @@ final class WindowSessionRegistry {
     }
 }
 
+/// Value-type snapshot of the active tab's command state so macOS Menu Bar items
+/// (`Undo ⌘Z`, `Redo ⇧⌘Z`, Pause, Split, Focus, Appearance) update immediately when `WorkbenchStore` mutates.
+struct FocusedCommandState: Equatable {
+    let canvasMode: WorkspaceCanvasMode
+    let canUndoSchematic: Bool
+    let canRedoSchematic: Bool
+    let canUndoPCB: Bool
+    let canRedoPCB: Bool
+    let isPaused: Bool
+    let isSplitViewActive: Bool
+    let isFocusMode: Bool
+    let showLiveTelemetryBadges: Bool
+    let appearance: AppAppearance
+}
+
 private struct ActiveWorkbenchStoreKey: FocusedValueKey {
     typealias Value = WorkbenchStore
 }
 
 private struct ActiveTabManagerKey: FocusedValueKey {
     typealias Value = WorkbenchTabManager
+}
+
+private struct FocusedCommandStateKey: FocusedValueKey {
+    typealias Value = FocusedCommandState
 }
 
 extension FocusedValues {
@@ -63,6 +103,11 @@ extension FocusedValues {
     var activeTabManager: WorkbenchTabManager? {
         get { self[ActiveTabManagerKey.self] }
         set { self[ActiveTabManagerKey.self] = newValue }
+    }
+
+    var focusedCommandState: FocusedCommandState? {
+        get { self[FocusedCommandStateKey.self] }
+        set { self[FocusedCommandStateKey.self] = newValue }
     }
 }
 
@@ -83,14 +128,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        if let tabManager = WindowSessionRegistry.shared.lastFocusedTabManager {
-            for url in urls {
-                tabManager.openNewTab(blank: false, fileURL: url)
-            }
-        } else if let first = urls.first {
-            WindowSessionRegistry.shared.lastFocusedStore?.openElabFile(at: first)
-        }
+        WindowSessionRegistry.shared.enqueueOpenURLs(urls)
+    }
+}
+
+/// Observes the active `WorkbenchStore` so value-type `FocusedCommandState` republishes to macOS menu bar commands.
+private struct ObservedWorkbenchSceneHost: View {
+    @ObservedObject var store: WorkbenchStore
+    @ObservedObject var tabManager: WorkbenchTabManager
+
+    private var commandState: FocusedCommandState {
+        FocusedCommandState(
+            canvasMode: store.canvasMode,
+            canUndoSchematic: store.snapshot?.canUndo == true,
+            canRedoSchematic: store.snapshot?.canRedo == true,
+            canUndoPCB: store.canUndoPCB,
+            canRedoPCB: store.canRedoPCB,
+            isPaused: store.snapshot?.paused == true,
+            isSplitViewActive: store.isSplitViewActive,
+            isFocusMode: store.isFocusMode,
+            showLiveTelemetryBadges: store.showLiveTelemetryBadges,
+            appearance: store.appearance
+        )
+    }
+
+    var body: some View {
+        MainWorkbenchView(store: store, tabManager: tabManager)
+            .frame(minWidth: 1120, minHeight: 700)
+            .focusedSceneValue(\.activeWorkbenchStore, store)
+            .focusedSceneValue(\.activeTabManager, tabManager)
+            .focusedSceneValue(\.focusedCommandState, commandState)
     }
 }
 
@@ -112,11 +179,7 @@ private struct WorkbenchWindowHostView: View {
     }
 
     var body: some View {
-        let activeStore = tabManager.activeStore
-        MainWorkbenchView(store: activeStore, tabManager: tabManager)
-            .frame(minWidth: 1120, minHeight: 700)
-            .focusedSceneValue(\.activeWorkbenchStore, activeStore)
-            .focusedSceneValue(\.activeTabManager, tabManager)
+        ObservedWorkbenchSceneHost(store: tabManager.activeStore, tabManager: tabManager)
             .onAppear {
                 WindowSessionRegistry.shared.register(tabManager: tabManager, for: tabManager.windowID)
                 Task { await tabManager.bootstrapInitialTabIfNeeded() }
@@ -137,6 +200,7 @@ private struct WorkbenchWindowHostView: View {
 private struct MacELabCommands: Commands {
     @FocusedValue(\.activeWorkbenchStore) private var focusedStore: WorkbenchStore?
     @FocusedValue(\.activeTabManager) private var focusedTabManager: WorkbenchTabManager?
+    @FocusedValue(\.focusedCommandState) private var cmdState: FocusedCommandState?
     @ObservedObject private var recentStore = RecentCircuitsStore.shared
     @Environment(\.openWindow) private var openWindow
 
@@ -264,7 +328,10 @@ private struct MacELabCommands: Commands {
 
         // Edit Menu
         CommandGroup(replacing: .undoRedo) {
-            Button(store?.canvasMode == .pcb ? "Undo PCB Edit" : "Undo") {
+            let isPCB = (cmdState?.canvasMode ?? store?.canvasMode) == .pcb
+            let canUndo = isPCB ? (cmdState?.canUndoPCB ?? (store?.canUndoPCB == true)) : (cmdState?.canUndoSchematic ?? (store?.snapshot?.canUndo == true))
+            let canRedo = isPCB ? (cmdState?.canRedoPCB ?? (store?.canRedoPCB == true)) : (cmdState?.canRedoSchematic ?? (store?.snapshot?.canRedo == true))
+            Button(isPCB ? "Undo PCB Edit" : "Undo") {
                 if store?.canvasMode == .pcb {
                     store?.undoPCB()
                 } else {
@@ -272,9 +339,9 @@ private struct MacELabCommands: Commands {
                 }
             }
             .keyboardShortcut("z", modifiers: .command)
-            .disabled(store?.canvasMode == .pcb ? (store?.canUndoPCB != true) : (store?.snapshot?.canUndo != true))
+            .disabled(!canUndo)
 
-            Button(store?.canvasMode == .pcb ? "Redo PCB Edit" : "Redo") {
+            Button(isPCB ? "Redo PCB Edit" : "Redo") {
                 if store?.canvasMode == .pcb {
                     store?.redoPCB()
                 } else {
@@ -282,7 +349,7 @@ private struct MacELabCommands: Commands {
                 }
             }
             .keyboardShortcut("z", modifiers: [.command, .shift])
-            .disabled(store?.canvasMode == .pcb ? (store?.canRedoPCB != true) : (store?.snapshot?.canRedo != true))
+            .disabled(!canRedo)
         }
 
         CommandGroup(after: .pasteboard) {
@@ -307,7 +374,8 @@ private struct MacELabCommands: Commands {
 
         // Simulate Menu
         CommandMenu("Simulate") {
-            Button(store?.snapshot?.paused == true ? "Resume Simulation" : "Pause Simulation") {
+            let paused = cmdState?.isPaused ?? (store?.snapshot?.paused == true)
+            Button(paused ? "Resume Simulation" : "Pause Simulation") {
                 store?.togglePlayPause()
             }
             Button("Step One Sample") { store?.stepSimulation() }
@@ -333,7 +401,8 @@ private struct MacELabCommands: Commands {
             Button("3D Board View") { store?.setPrimaryCanvasMode(.pcb3D) }
                 .keyboardShortcut("4", modifiers: .command)
             Divider()
-            Button(store?.isSplitViewActive == true ? "Close Split View" : "Toggle Side-by-Side Split View") {
+            let splitActive = cmdState?.isSplitViewActive ?? (store?.isSplitViewActive == true)
+            Button(splitActive ? "Close Split View" : "Toggle Side-by-Side Split View") {
                 store?.toggleSplitView()
             }
             .keyboardShortcut("d", modifiers: [.command, .option])
@@ -354,7 +423,7 @@ private struct MacELabCommands: Commands {
                 Button("Swap Left & Right Panes") {
                     store?.swapSplitPanes()
                 }
-                .disabled(store?.isSplitViewActive != true)
+                .disabled(!splitActive)
             }
             Divider()
             Button("Auto-Build Breadboard") {
@@ -403,11 +472,14 @@ private struct MacELabCommands: Commands {
                 .keyboardShortcut("2", modifiers: [.command, .option])
             Button("Toggle Instrument Bay") { store?.showInstruments.toggle() }
                 .keyboardShortcut("3", modifiers: [.command, .option])
-            Button(store?.isFocusMode == true ? "Exit Focus Canvas" : "Focus Canvas Mode") {
+            let focusOn = cmdState?.isFocusMode ?? (store?.isFocusMode == true)
+            let badgesOn = cmdState?.showLiveTelemetryBadges ?? (store?.showLiveTelemetryBadges == true)
+            let currentAppearance = cmdState?.appearance ?? store?.appearance ?? .system
+            Button(focusOn ? "Exit Focus Canvas" : "Focus Canvas Mode") {
                 store?.toggleFocusMode()
             }
             .keyboardShortcut(".", modifiers: [.command, .shift])
-            Button(store?.showLiveTelemetryBadges == true ? "Hide Live Telemetry Badges" : "Show Live Telemetry Badges") {
+            Button(badgesOn ? "Hide Live Telemetry Badges" : "Show Live Telemetry Badges") {
                 store?.showLiveTelemetryBadges.toggle()
             }
             .keyboardShortcut("t", modifiers: [.command, .option])
@@ -417,7 +489,7 @@ private struct MacELabCommands: Commands {
                     store?.appearance = .system
                     tabManager?.syncAppearanceAcrossTabs(.system)
                 } label: {
-                    Label(AppAppearance.system.label, systemImage: store?.appearance == .system ? "checkmark" : AppAppearance.system.iconName)
+                    Label(AppAppearance.system.label, systemImage: currentAppearance == .system ? "checkmark" : AppAppearance.system.iconName)
                 }
                 Divider()
                 Section("Light Themes") {
@@ -426,7 +498,7 @@ private struct MacELabCommands: Commands {
                             store?.appearance = theme
                             tabManager?.syncAppearanceAcrossTabs(theme)
                         } label: {
-                            Label(theme.label, systemImage: store?.appearance == theme ? "checkmark" : theme.iconName)
+                            Label(theme.label, systemImage: currentAppearance == theme ? "checkmark" : theme.iconName)
                         }
                     }
                 }
@@ -437,7 +509,7 @@ private struct MacELabCommands: Commands {
                             store?.appearance = theme
                             tabManager?.syncAppearanceAcrossTabs(theme)
                         } label: {
-                            Label(theme.label, systemImage: store?.appearance == theme ? "checkmark" : theme.iconName)
+                            Label(theme.label, systemImage: currentAppearance == theme ? "checkmark" : theme.iconName)
                         }
                     }
                 }

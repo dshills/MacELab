@@ -343,13 +343,24 @@ enum DatasheetSpecExtractor {
         switch elabKind {
         case "resistor", "capacitor", "inductor":
             return [
-                RealPartPinMapping(pinNumber: 1, terminalName: "a", label: "1"),
-                RealPartPinMapping(pinNumber: 2, terminalName: "b", label: "2")
+                RealPartPinMapping(pinNumber: 1, terminalName: "1", label: "1"),
+                RealPartPinMapping(pinNumber: 2, terminalName: "2", label: "2")
             ]
-        case "diode", "schottky", "zener", "led":
+        case "potentiometer":
+            return [
+                RealPartPinMapping(pinNumber: 1, terminalName: "1", label: "1"),
+                RealPartPinMapping(pinNumber: 2, terminalName: "wiper", label: "Wiper"),
+                RealPartPinMapping(pinNumber: 3, terminalName: "2", label: "2")
+            ]
+        case "diode", "schottky", "zener":
             return [
                 RealPartPinMapping(pinNumber: 1, terminalName: "cathode", label: "K (bar)"),
                 RealPartPinMapping(pinNumber: 2, terminalName: "anode", label: "A (+)")
+            ]
+        case "led":
+            return [
+                RealPartPinMapping(pinNumber: 1, terminalName: "anode", label: "A (+)"),
+                RealPartPinMapping(pinNumber: 2, terminalName: "cathode", label: "K (bar)")
             ]
         case "npn", "pnp":
             if package == .to92 {
@@ -513,23 +524,42 @@ enum DatasheetSpecExtractor {
     }
 
     private static func detectCategoryAndKind(in text: String, lower: String, pkg: SMDPackageCode) -> (RealPartCategory, String, String) {
-        if lower.contains("p-channel") || lower.contains("pmos") || lower.contains("p-ch mosfet") {
-            return (.mosfetJfet, "pmos", "")
-        }
-        if lower.contains("n-channel") || lower.contains("nmos") || lower.contains("mosfet") || lower.contains("rds(on)") {
-            return (.mosfetJfet, "nmos", "")
-        }
-        if lower.contains("jfet") {
-            return (.mosfetJfet, lower.contains("p-ch") ? "pjfet" : "njfet", "")
-        }
+        // Check active IC families & JFETs BEFORE MOSFETs/BJTs and bare passive units (datasheets often mention "100 nF" decoupling or "N-channel JFET")
         if lower.contains("op-amp") || lower.contains("op amp") || lower.contains("operational amplifier") || lower.contains("gbw") {
             return (.opampAnalog, "opamp", "")
         }
         if lower.contains("comparator") {
             return (.opampAnalog, "comparator", "")
         }
+        if lower.contains("555") || lower.contains("timer") {
+            return (.logicTimer, "timer555", "")
+        }
+        if lower.contains("shift register") {
+            return (.logicTimer, "shift-register", "")
+        }
+        if lower.contains("counter") {
+            return (.logicTimer, "counter", "")
+        }
+        if lower.contains("flip-flop") || lower.contains("flip flop") {
+            return (.logicTimer, "flipflop", "")
+        }
+        if lower.contains("bcd") && lower.contains("decoder") {
+            return (.logicTimer, "bcd-decoder", "")
+        }
+        if lower.contains("logic") || lower.contains("nand") || lower.contains("schmitt") {
+            return (.logicTimer, "logic-gate", "")
+        }
         if lower.contains("ldo") || lower.contains("voltage regulator") || lower.contains("linear regulator") || lower.contains("dropout") {
             return (.regulator, "ldo-regulator", "V")
+        }
+        if lower.contains("jfet") {
+            return (.mosfetJfet, (lower.contains("p-ch") || lower.contains("p-channel")) ? "pjfet" : "njfet", "")
+        }
+        if lower.contains("p-channel") || lower.contains("pmos") || lower.contains("p-ch mosfet") {
+            return (.mosfetJfet, "pmos", "")
+        }
+        if lower.contains("n-channel") || lower.contains("nmos") || lower.contains("mosfet") || lower.contains("rds(on)") {
+            return (.mosfetJfet, "nmos", "")
         }
         if lower.contains("pnp") {
             return (.bjt, "pnp", "")
@@ -554,21 +584,6 @@ enum DatasheetSpecExtractor {
         }
         if lower.contains("capacitor") || lower.contains("mlcc") || lower.contains("x7r") || lower.contains("x5r") || lower.contains("c0g") || lower.contains("np0") || firstCapture(#"\d+(?:\.\d+)?\s*(?:µf|uf|nf|pf)\b"#, in: lower) != nil {
             return (.capacitor, "capacitor", "F")
-        }
-        if lower.contains("555") || lower.contains("timer") {
-            return (.logicTimer, "timer555", "")
-        }
-        if lower.contains("shift register") {
-            return (.logicTimer, "shift-register", "")
-        }
-        if lower.contains("counter") {
-            return (.logicTimer, "counter", "")
-        }
-        if lower.contains("flip-flop") || lower.contains("flip flop") {
-            return (.logicTimer, "flipflop", "")
-        }
-        if lower.contains("logic") || lower.contains("nand") || lower.contains("schmitt") {
-            return (.logicTimer, "logic-gate", "")
         }
         if lower.contains("resistor") || lower.contains("ohm") || lower.contains("Ω") || pkg == .r0805 || pkg == .r0603 || pkg == .r1206 || pkg == .r0402 || pkg == .r2512 {
             return (.resistor, "resistor", "Ω")
@@ -712,30 +727,39 @@ enum DatasheetSpecExtractor {
 
     private static func extractMaxCurrent(in text: String) -> Double? {
         let pats = [
-            #"(?:id|ic|if|iout|io|current\s*rating|continuous\s*drain\s*current)\s*[:=~]?\s*(\d+(?:\.\d+)?)\s*(ma|a)\b"#,
+            #"\b(?:id|ic|if|iout|io|current\s*rating|continuous\s*drain\s*current)\s*[:=~]?\s*(\d+(?:\.\d+)?)\s*(ma|a)\b"#,
             #"\b(\d+(?:\.\d+)?)\s*(ma|a)\b"#
         ]
         for pat in pats {
-            if let m = regexMatches(pat, in: text, caseInsensitive: true).first, m.count >= 3, let v = Double(m[1]) {
-                let unit = m[2].lowercased()
-                let amps = unit == "ma" ? (v / 1000.0) : v
-                if amps >= 0.001 && amps <= 200 { return amps }
+            let candidates: [Double] = regexMatches(pat, in: text, caseInsensitive: true).compactMap { m in
+                guard m.count >= 3, let v = Double(m[1]) else { return nil }
+                let amps = m[2].lowercased() == "ma" ? (v / 1000.0) : v
+                return (amps >= 0.001 && amps <= 200) ? amps : nil
+            }
+            if let best = candidates.max() {
+                return best
             }
         }
         return nil
     }
 
     private static func extractMaxPower(in text: String) -> Double? {
-        if let m = regexMatches(#"\b1\s*/\s*(\d+)\s*w\b"#, in: text, caseInsensitive: true).first, m.count >= 2,
-           let denom = Double(m[1]), denom > 0 {
-            return 1.0 / denom
+        var candidates: [Double] = []
+        for m in regexMatches(#"\b1\s*/\s*(\d+)\s*w\b"#, in: text, caseInsensitive: true) {
+            if m.count >= 2, let denom = Double(m[1]), denom > 0 {
+                let w = 1.0 / denom
+                if w >= 0.01 && w <= 500 { candidates.append(w) }
+            }
         }
-        if let m = regexMatches(#"\b(\d+(?:\.\d+)?)\s*(mw|w)\b"#, in: text, caseInsensitive: true).first, m.count >= 3,
-           let v = Double(m[1]) {
-            let watts = m[2].lowercased() == "mw" ? (v / 1000.0) : v
-            if watts >= 0.01 && watts <= 500 { return watts }
+        // Strip fractional power tokens like "1/8W" before scanning bare "<num>W" so "8W" inside "1/8W" is never misread as 8 W!
+        let sanitized = stripRegex(#"\b1\s*/\s*\d+\s*w\b"#, in: text)
+        for m in regexMatches(#"\b(\d+(?:\.\d+)?)\s*(mw|w)\b"#, in: sanitized, caseInsensitive: true) {
+            if m.count >= 3, let v = Double(m[1]) {
+                let watts = m[2].lowercased() == "mw" ? (v / 1000.0) : v
+                if watts >= 0.01 && watts <= 500 { candidates.append(watts) }
+            }
         }
-        return nil
+        return candidates.max()
     }
 
     private static func extractRthJA(in text: String) -> Double? {
@@ -1112,6 +1136,7 @@ struct CustomPartCreatorSheet: View {
 
     // Solver physics
     @State private var enableSolverSync: Bool = true
+    @State private var preservedSimulation: RealPartSimulationProfile? = nil
     @State private var bjtBetaText: String = "200"
     @State private var bjtEarlyVText: String = "80"
     @State private var mosVthText: String = "1.0"
@@ -1158,26 +1183,49 @@ struct CustomPartCreatorSheet: View {
         case .mosfetJfet:  return [("nmos", "N-Channel MOSFET"), ("pmos", "P-Channel MOSFET"), ("njfet", "N-Channel JFET"), ("pjfet", "P-Channel JFET")]
         case .opampAnalog: return [("opamp", "Op-Amp"), ("comparator", "Comparator")]
         case .regulator:   return [("ldo-regulator", "LDO Linear Regulator"), ("linear-regulator", "Standard Linear Regulator")]
-        case .logicTimer:  return [("timer555", "555 Timer"), ("logic-gate", "Logic Gate"), ("counter", "Counter"), ("flipflop", "Flip-Flop"), ("shift-register", "Shift Register")]
+        case .logicTimer:  return [("timer555", "555 Timer"), ("logic-gate", "Logic Gate"), ("counter", "Counter"), ("flipflop", "Flip-Flop"), ("shift-register", "Shift Register"), ("bcd-decoder", "BCD 7-Seg Decoder")]
         }
     }
 
-    private var validationWarnings: [String] {
-        var warnings: [String] = []
+    private var blockingValidationErrors: [String] {
+        var errors: [String] = []
         let cleanMPN = mpn.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanMPN.isEmpty {
-            warnings.append("Enter a Manufacturer Part Number (MPN) to save.")
-        } else if partID.isEmpty, binStore.customParts.contains(where: { $0.mpn.caseInsensitiveCompare(cleanMPN) == .orderedSame }) {
-            warnings.append("A custom part named \(cleanMPN) already exists — saving will add a separate entry.")
+            errors.append("Enter a Manufacturer Part Number (MPN) to save.")
         }
-        if (category == .resistor || category == .capacitor || category == .inductor) && !fixedValueText.trimmingCharacters(in: .whitespaces).isEmpty {
+        let expectsFixedValue = category == .resistor || category == .capacitor || category == .inductor || category == .regulator || (category == .diode && elabKind == "zener")
+        if expectsFixedValue && !fixedValueText.trimmingCharacters(in: .whitespaces).isEmpty {
             if Self.parseEngineeringValueWithUnits(fixedValueText) == nil {
-                warnings.append("Could not parse nominal value \"\(fixedValueText)\" (try e.g. 4.7 kΩ, 100 nF, 10 µH).")
+                errors.append("Could not parse nominal value \"\(fixedValueText)\" (try e.g. 4.7 kΩ, 100 nF, 10 µH, 5.1 V).")
             }
         }
-        if !maxVText.isEmpty && Double(maxVText) == nil { warnings.append("Max Voltage must be a valid number.") }
-        if !maxIText.isEmpty && Double(maxIText) == nil { warnings.append("Max Current must be a valid number.") }
-        if !maxPText.isEmpty && Double(maxPText) == nil { warnings.append("Max Power must be a valid number.") }
+        if !maxVText.isEmpty {
+            guard let v = Double(maxVText), v.isFinite, v > 0 else {
+                errors.append("Max Voltage must be a positive number.")
+                return errors
+            }
+        }
+        if !maxIText.isEmpty {
+            guard let i = Double(maxIText), i.isFinite, i > 0 else {
+                errors.append("Max Current must be a positive number.")
+                return errors
+            }
+        }
+        if !maxPText.isEmpty {
+            guard let p = Double(maxPText), p.isFinite, p > 0 else {
+                errors.append("Max Power must be a positive number.")
+                return errors
+            }
+        }
+        return errors
+    }
+
+    private var validationWarnings: [String] {
+        var warnings = blockingValidationErrors
+        let cleanMPN = mpn.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanMPN.isEmpty, partID.isEmpty, binStore.customParts.contains(where: { $0.mpn.caseInsensitiveCompare(cleanMPN) == .orderedSame }) {
+            warnings.append("A custom part named \(cleanMPN) already exists — saving will add a separate entry.")
+        }
         return warnings
     }
 
@@ -1255,7 +1303,7 @@ struct CustomPartCreatorSheet: View {
                         saveVisualPart()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(mpn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!blockingValidationErrors.isEmpty)
                 } else {
                     Text(parsedSpice != nil ? "Ready: \(parsedSpice!.modelName) (\(parsedSpice!.spiceType))" : "Paste or load a valid .model card")
                         .font(.system(size: 11))
@@ -1813,7 +1861,7 @@ struct CustomPartCreatorSheet: View {
             } else {
                 pdfImportStatus = "Could not read text from \(url.lastPathComponent) (it may be a scanned image PDF)."
             }
-        } else if let text = try? String(contentsOf: url, encoding: .utf8) {
+        } else if let text = Self.readTextFileWithEncodingFallback(url) {
             pasteText = text
             pdfImportStatus = "Loaded \(url.lastPathComponent)."
             lastDraft = DatasheetSpecExtractor.extract(from: text)
@@ -1826,10 +1874,17 @@ struct CustomPartCreatorSheet: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        if let text = try? String(contentsOf: url, encoding: .utf8) {
+        if let text = Self.readTextFileWithEncodingFallback(url) {
             spiceText = text
             selectedSpiceIndex = 0
         }
+    }
+
+    private static func readTextFileWithEncodingFallback(_ url: URL) -> String? {
+        if let s = try? String(contentsOf: url, encoding: .utf8) { return s }
+        if let s = try? String(contentsOf: url, encoding: .windowsCP1252) { return s }
+        if let s = try? String(contentsOf: url, encoding: .isoLatin1) { return s }
+        return nil
     }
 
     private func sectionLabel(_ title: String) -> some View {
@@ -1854,6 +1909,7 @@ struct CustomPartCreatorSheet: View {
 
     private func applyDraftToEditor(_ draft: ExtractedPartDraft) {
         isHydrating = true
+        preservedSimulation = nil
         if !draft.mpn.isEmpty { mpn = draft.mpn }
         manufacturer = draft.manufacturer
         lcscCode = draft.lcscCode
@@ -1883,6 +1939,8 @@ struct CustomPartCreatorSheet: View {
     }
 
     private func loadSpiceIntoVisualEditor(_ parsed: ParsedSpiceModel) {
+        let savedQty = binQty
+        let savedLoc = binLocation
         let spec = parsed.toRealPartSpec(
             manufacturer: spiceMfg.isEmpty ? "Custom / SPICE" : spiceMfg,
             packageCode: spicePackage,
@@ -1890,10 +1948,13 @@ struct CustomPartCreatorSheet: View {
         )
         loadExistingPart(spec, asDuplicate: false)
         partID = "" // Treat as a brand-new part until saved
+        binQty = savedQty
+        binLocation = savedLoc
     }
 
     private func loadExistingPart(_ part: RealPartSpec, asDuplicate: Bool) {
         isHydrating = true
+        preservedSimulation = part.simulation
         partID = asDuplicate ? "" : part.id
         mpn = asDuplicate ? "\(part.mpn)-CUSTOM" : part.mpn
         manufacturer = part.manufacturer
@@ -1921,8 +1982,8 @@ struct CustomPartCreatorSheet: View {
             mosBetaText = String(format: "%.2f", m.betaAPerV2)
         }
         if let d = part.simulation.diode {
-            // Back-calculate Vf at 10 mA from Shockley equation: Vf = n * Vt * ln(0.01 / Is)
-            let vfEst = min(6.0, max(0.15, d.emissionCoeff * 0.02585 * log(max(1.0, 0.01 / max(1e-30, d.saturationCurrentA)))))
+            // Back-calculate Vf at 10 mA from Shockley equation + series resistance: Vf = n * Vt * ln(0.01 / Is) + 0.01 * Rs
+            let vfEst = min(6.0, max(0.15, d.emissionCoeff * 0.02585 * log(max(1.0, 0.01 / max(1e-30, d.saturationCurrentA))) + 0.01 * d.seriesResistanceOhm))
             diodeVfText = String(format: "%.2f", vfEst)
             diodeRsText = String(format: "%g", d.seriesResistanceOhm)
         }
@@ -1955,23 +2016,55 @@ struct CustomPartCreatorSheet: View {
 
         let rthJA = Double(rthJAText) ?? DatasheetSpecExtractor.defaultRthJAForPackage(packageCode)
         var sim = RealPartSimulationProfile()
+        let prevSim = preservedSimulation
         if enableSolverSync {
-            sim.thermal = RealThermalPreset(rthJAKPerW: rthJA, cthJPerK: 0.015, alphaPerK: 0)
+            sim.thermal = RealThermalPreset(
+                rthJAKPerW: rthJA,
+                cthJPerK: prevSim?.thermal?.cthJPerK ?? 0.015,
+                alphaPerK: prevSim?.thermal?.alphaPerK ?? 0
+            )
             switch category {
             case .bjt:
                 let beta = min(1000, max(1, Double(bjtBetaText) ?? 200))
                 let va = min(1000, max(0, Double(bjtEarlyVText) ?? 80))
-                sim.bipolar = RealBipolarPreset(forwardBeta: beta, reverseBeta: 2.0, saturationCurrentA: 1e-14, earlyVoltageV: va, cbeF: 12e-12, cbcF: 4e-12)
+                let prevB = prevSim?.bipolar
+                sim.bipolar = RealBipolarPreset(
+                    forwardBeta: beta,
+                    reverseBeta: prevB?.reverseBeta ?? 2.0,
+                    saturationCurrentA: prevB?.saturationCurrentA ?? 1e-14,
+                    earlyVoltageV: va,
+                    cbeF: prevB?.cbeF ?? 12e-12,
+                    cbcF: prevB?.cbcF ?? 4e-12
+                )
             case .mosfetJfet:
-                let vth = min(12, max(0.2, Double(mosVthText) ?? 1.0))
-                let beta = min(100, max(0.01, Double(mosBetaText) ?? 8.0))
-                sim.mosfet = RealMOSFETPreset(thresholdV: vth, betaAPerV2: beta, lambdaPerV: 0.02)
+                if elabKind == "njfet" || elabKind == "pjfet" {
+                    if let prevJ = prevSim?.jfet {
+                        sim.jfet = prevJ
+                    } else {
+                        let vth = min(15, max(0.2, Double(mosVthText) ?? 2.0))
+                        let cutoff = elabKind == "njfet" ? -vth : vth
+                        let idss = min(5.0, max(1e-4, (Double(mosBetaText) ?? 0.005) * vth * vth))
+                        sim.jfet = RealJFETPreset(idssA: idss, cutoffV: cutoff, lambdaPerV: 0.01)
+                    }
+                } else {
+                    let vth = min(10, max(0.2, Double(mosVthText) ?? 1.0))
+                    let beta = min(500, max(1e-4, Double(mosBetaText) ?? 8.0))
+                    sim.mosfet = RealMOSFETPreset(
+                        thresholdV: vth,
+                        betaAPerV2: beta,
+                        lambdaPerV: prevSim?.mosfet?.lambdaPerV ?? 0.02
+                    )
+                }
             case .diode, .led:
                 let vf = Double(diodeVfText) ?? (category == .led ? 2.0 : (elabKind == "schottky" ? 0.42 : 0.7))
                 let rs = max(0.01, Double(diodeRsText) ?? 0.2)
-                let n = category == .led ? 2.0 : (vf < 0.48 || elabKind == "schottky" ? 1.08 : 1.7)
                 let vt = 0.02585
-                let isA = min(1e-2, max(1e-30, 0.01 * exp(-vf / (n * vt))))
+                let vJunction = max(0.05, vf - 0.01 * rs)
+                var n = category == .led ? 2.0 : (vf < 0.48 || elabKind == "schottky" ? 1.08 : 1.7)
+                if vJunction / (n * vt) > 64.0 {
+                    n = min(5.0, vJunction / (64.0 * vt))
+                }
+                let isA = min(1e-2, max(1e-30, 0.01 * exp(-vJunction / (n * vt))))
                 sim.diode = RealDiodePreset(saturationCurrentA: isA, emissionCoeff: n, seriesResistanceOhm: rs)
             case .opampAnalog:
                 let gbw = max(100, Double(opampGBWText) ?? 1_000_000)
@@ -1980,10 +2073,18 @@ struct CustomPartCreatorSheet: View {
             case .regulator:
                 let drop = max(0.05, Double(regDropText) ?? 1.1)
                 let ilim = max(0.05, Double(regIlimText) ?? 1.0)
-                sim.regulator = RealRegulatorPreset(dropoutV: drop, outputResistanceOhm: 0.05, currentLimitA: ilim)
+                sim.regulator = RealRegulatorPreset(
+                    dropoutV: drop,
+                    outputResistanceOhm: prevSim?.regulator?.outputResistanceOhm ?? 0.05,
+                    currentLimitA: ilim
+                )
             case .capacitor:
                 let esr = max(0, Double(passiveESRText) ?? 0.05)
-                sim.passive = RealPassivePreset(esrOhm: esr, leakageOhm: 1e9, windingOhm: 0)
+                sim.passive = RealPassivePreset(
+                    esrOhm: esr,
+                    leakageOhm: prevSim?.passive?.leakageOhm ?? 1e9,
+                    windingOhm: 0
+                )
             case .inductor:
                 let dcr = max(0, Double(passiveESRText) ?? 0.05)
                 sim.passive = RealPassivePreset(esrOhm: 0, leakageOhm: 0, windingOhm: dcr)
@@ -2058,8 +2159,11 @@ struct CustomPartCreatorSheet: View {
         }
     }
 
-    /// Parses full SI engineering values including f/p/n/u/µ/m/k/M/G and optional units (Ω, ohm, F, H, V) or RKM notation (4K7, 4R7).
+    /// Parses full SI engineering values including f/p/n/u/µ/m/k/M/G and optional units (Ω, ohm, F, H, V) or RKM notation (4K7, 4R7, 4u7, 4n7, 2p2, 0.47R).
     static func parseEngineeringValueWithUnits(_ raw: String) -> Double? {
+        func validPositive(_ v: Double) -> Double? {
+            (v.isFinite && v > 0) ? v : nil
+        }
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
         s = s.replacingOccurrences(of: "ohms", with: "", options: .caseInsensitive)
@@ -2077,8 +2181,14 @@ struct CustomPartCreatorSheet: View {
             }
         }
 
-        // Check RKM notation like "4K7", "4R7", "2M2", "100R" (uppercase M = Mega, lowercase m = milli!)
-        if let rkm = try? NSRegularExpression(pattern: #"^(\d+)\s*([RrKkM])\s*(\d*)$"#),
+        // Check decimal + trailing R (e.g. "0.47R", "2.2r")
+        if (s.hasSuffix("R") || s.hasSuffix("r")), s.contains(".") {
+            let numPart = String(s.dropLast()).trimmingCharacters(in: .whitespaces)
+            if let base = Double(numPart) { return validPositive(base) }
+        }
+
+        // Check RKM notation like "4K7", "4R7", "2M2", "100R", "4u7", "4n7", "2p2", "4m7" (uppercase M = Mega, lowercase m = milli!)
+        if let rkm = try? NSRegularExpression(pattern: #"^(\d+)\s*([RrKkMmUuµμNnPp])\s*(\d*)$"#),
            let match = rkm.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
            let r1 = Range(match.range(at: 1), in: s),
            let r2 = Range(match.range(at: 2), in: s),
@@ -2089,33 +2199,38 @@ struct CustomPartCreatorSheet: View {
             let numStr = frac.isEmpty ? whole : "\(whole).\(frac)"
             if let base = Double(numStr) {
                 switch sym {
-                case "k", "K": return base * 1e3
-                case "M": return base * 1e6
-                default: return base
+                case "k", "K": return validPositive(base * 1e3)
+                case "M": return validPositive(base * 1e6)
+                case "m": return validPositive(base * 1e-3)
+                case "u", "U", "µ", "μ": return validPositive(base * 1e-6)
+                case "n", "N": return validPositive(base * 1e-9)
+                case "p", "P": return validPositive(base * 1e-12)
+                default: return validPositive(base)
                 }
             }
         }
 
-        if let direct = Double(s) { return direct }
+        if let direct = Double(s) { return validPositive(direct) }
 
         let lower = s.lowercased()
         if lower.hasSuffix("meg") {
             let numPart = s.dropLast(3).trimmingCharacters(in: .whitespaces)
-            if let base = Double(numPart) { return base * 1e6 }
+            if let base = Double(numPart) { return validPositive(base * 1e6) }
         }
 
         guard let suffixChar = s.last else { return nil }
         let numPart = String(s.dropLast()).trimmingCharacters(in: .whitespaces)
         guard let base = Double(numPart) else { return nil }
         switch suffixChar {
-        case "G", "g": return base * 1e9
-        case "M": return base * 1e6
-        case "k", "K": return base * 1e3
-        case "m": return base * 1e-3
-        case "u", "U", "µ", "μ": return base * 1e-6
-        case "n", "N": return base * 1e-9
-        case "p", "P": return base * 1e-12
-        case "f": return base * 1e-15
+        case "G", "g": return validPositive(base * 1e9)
+        case "M": return validPositive(base * 1e6)
+        case "k", "K": return validPositive(base * 1e3)
+        case "R", "r": return validPositive(base)
+        case "m": return validPositive(base * 1e-3)
+        case "u", "U", "µ", "μ": return validPositive(base * 1e-6)
+        case "n", "N": return validPositive(base * 1e-9)
+        case "p", "P": return validPositive(base * 1e-12)
+        case "f": return validPositive(base * 1e-15)
         default: return nil
         }
     }

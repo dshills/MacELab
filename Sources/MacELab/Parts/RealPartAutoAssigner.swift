@@ -81,13 +81,14 @@ enum RealPartAutoAssigner {
 
                 // Value matching for passives & fixed-voltage parts (resistors, capacitors, inductors, zeners, regulators)
                 if let targetVal = comp.value, targetVal > 0, let partVal = part.fixedValue, partVal > 0 {
+                    let relDiff = abs(partVal - targetVal) / targetVal
                     let logDiff = abs(log10(partVal / targetVal))
-                    if logDiff < 0.02 {
-                        score += 520 // Exact match
-                    } else if logDiff < 0.12 {
-                        score += 340 // Adjacent E24 value
+                    if relDiff <= 0.05 {
+                        score += 520 // Exact or within 5% E24 tolerance
+                    } else if relDiff <= 0.15 {
+                        score += 240 // Close E12/E24 step
                     } else {
-                        score -= logDiff * 450
+                        score -= 950 + logDiff * 1800
                     }
                 }
 
@@ -161,29 +162,35 @@ enum RealPartPackageUpgrader {
                 if ratio > 1.25 { return false }
             }
             // Never recommend a step-up candidate that violates voltage, power, or current operating stress
-            if workingVoltageV > 0, let candV = cand.ratings.maxVoltageV, candV < workingVoltageV * 1.05 { return false }
+            let isZener = normalizedKind == "zener"
+            if !isZener, workingVoltageV > 0, let candV = cand.ratings.maxVoltageV, candV < workingVoltageV * 1.05 { return false }
             if powerW > 0, let candP = cand.ratings.maxPowerW, candP < powerW * 1.05 { return false }
             if peakCurrentA > 0, let candI = cand.ratings.maxCurrentA, candI < peakCurrentA * 1.05 { return false }
 
-            // Must actually improve whichever rating is stressed!
-            let improvesPower = (cand.ratings.maxPowerW ?? 0) > max(curP, powerW * 1.25)
-                || (cand.ratings.rthJA ?? 999) < curRth * 0.80
+            // Must actually improve whichever rating(s) are stressed (requiring non-nil ratings on stressed axes)!
+            let improvesPower: Bool = {
+                guard let candP = cand.ratings.maxPowerW else { return false }
+                if candP > max(curP, powerW * 1.25) { return true }
+                if let candRth = cand.ratings.rthJA, candP >= max(curP, powerW * 1.05), candRth < curRth * 0.80 {
+                    return true
+                }
+                return false
+            }()
             let improvesVoltage = (cand.ratings.maxVoltageV ?? 0) > max(curV, workingVoltageV * 1.45)
             let improvesCurrent = (cand.ratings.maxCurrentA ?? 0) > max(curI, peakCurrentA * 1.25)
 
-            if currentPart.category == .capacitor && workingVoltageV >= curV * 0.70 {
-                return improvesVoltage
+            let voltageStressed = !isZener && workingVoltageV > 0 && curV > 0
+                && workingVoltageV >= curV * (currentPart.category == .capacitor ? 0.70 : 0.75)
+            let powerStressed = powerW > 0 && curP > 0 && powerW >= curP * 0.72
+            let currentStressed = peakCurrentA > 0 && curI > 0 && peakCurrentA >= curI * 0.75
+
+            if voltageStressed || powerStressed || currentStressed {
+                if voltageStressed && !improvesVoltage { return false }
+                if powerStressed && !improvesPower { return false }
+                if currentStressed && !improvesCurrent { return false }
+                return true
             }
-            if powerW > 0 && curP > 0 && powerW >= curP * 0.72 {
-                return improvesPower
-            }
-            if workingVoltageV > 0 && curV > 0 && workingVoltageV >= curV * 0.75 {
-                return improvesVoltage
-            }
-            if peakCurrentA > 0 && curI > 0 && peakCurrentA >= curI * 0.75 {
-                return improvesCurrent
-            }
-            return improvesPower || improvesVoltage || improvesCurrent
+            return improvesPower || (!isZener && improvesVoltage) || improvesCurrent
         }
 
         // Prefer SMD parts, then smallest sufficient step-up (lowest price / smallest safe footprint)

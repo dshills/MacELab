@@ -300,6 +300,7 @@ enum EngineeringFormat {
             formatter = cached
         } else {
             let f = NumberFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
             f.numberStyle = .decimal
             f.usesSignificantDigits = true
             f.minimumSignificantDigits = 1
@@ -308,7 +309,7 @@ enum EngineeringFormat {
             dict[key] = f
             formatter = f
         }
-        return formatter.string(from: NSNumber(value: x)) ?? String(format: "%.\(digits)g", x)
+        return formatter.string(from: NSNumber(value: x)) ?? String(format: "%.\(digits)g", locale: Locale(identifier: "en_US_POSIX"), x)
     }
 }
 

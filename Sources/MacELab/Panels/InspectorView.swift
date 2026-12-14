@@ -327,8 +327,8 @@ private struct InspectTabContent: View {
                 idealPulseDuty = String(format: "%.1f", 100.0 * h / (h + l))
             }
         }
-        if comp.kind == "photodiode", let uw = comp.device?["photodiode"]?["incident_light_uw"]?.doubleValue {
-            photodiodeUW = uw
+        if comp.kind == "photodiode" {
+            photodiodeUW = comp.device?["photodiode"]?["incident_light_uw"]?.doubleValue ?? 10.0
         }
     }
 
@@ -362,8 +362,13 @@ private struct InspectTabContent: View {
             }
         }
 
-        // 2. Compact 1-Line Live Electrical Readout Strip
-        let readings = store.snapshot?.measurementInspection?.readings ?? []
+        // 2. Compact 1-Line Live Electrical Readout Strip (verify readings belong to this component!)
+        let inspectionTarget = store.snapshot?.measurementInspection?.target
+        let rawReadings = store.snapshot?.measurementInspection?.readings ?? []
+        let readings = rawReadings.filter { r in
+            store.componentID(forProbeID: r.probe.id) == comp.id
+                || (inspectionTarget?.id == comp.id)
+        }
         let vReading = readings.first(where: { $0.probe.id == "v:\(comp.id)" }) ?? readings.first(where: { $0.probe.unit == "V" })
         let iReading = readings.first(where: { $0.probe.id == "i:\(comp.id)" }) ?? readings.first(where: { $0.probe.unit == "A" })
 
@@ -762,7 +767,7 @@ private struct InspectTabContent: View {
         case "ldr":
             liveSliderCard("Illuminance", display: "\(Int(lightLux)) lux", value: $lightLux, range: 0...10000, compID: comp.id, command: "sensor.light.set", paramKey: "illuminance_lux")
         case "photodiode":
-            liveSliderCard("Incident Optical Power", display: "\(Int(photodiodeUW)) µW", value: $photodiodeUW, range: 0...500, compID: comp.id, command: "photodiode.light.set", paramKey: "incident_light_uw")
+            liveSliderCard("Incident Optical Power", display: "\(Int(photodiodeUW)) µW", value: $photodiodeUW, range: 0...1000, compID: comp.id, command: "photodiode.light.set", paramKey: "incident_light_uw")
         case "thermistor":
             liveSliderCard("Temperature", display: "\(Int(tempC)) °C", value: $tempC, range: -20...120, compID: comp.id, command: "sensor.temperature.set", paramKey: "temperature_c")
         default:
@@ -1137,7 +1142,8 @@ private struct InspectTabContent: View {
         case "battery": return "battery.configure"
         case "optocoupler": return "optocoupler.configure"
         case "electronic-load": return "load.configure"
-        case "speaker", "piezo", "active-buzzer": return "speaker.configure"
+        case "speaker": return "speaker.configure"
+        case "piezo", "active-buzzer": return "sound.configure"
         case "pwm-controller": return "pwm.configure"
         case "diode": return "thermal.configure"
         default: return nil
@@ -1278,12 +1284,32 @@ private struct SimulateTabContent: View {
                     Spacer()
                     Button("Apply Settings") {
                         let base = store.snapshot?.transientSettings
+                        let trimmedInitial = initialVText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let trimmedSpeed = speedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let parsedInitial: Double
+                        if trimmedInitial.isEmpty {
+                            parsedInitial = base?.initialVoltage ?? 0
+                        } else if let v = Double(trimmedInitial), v.isFinite {
+                            parsedInitial = v
+                        } else {
+                            store.notify("Invalid capacitor startup voltage “\(trimmedInitial)”. Enter a finite number in V.", isError: true)
+                            return
+                        }
+                        let parsedSpeed: Double
+                        if trimmedSpeed.isEmpty {
+                            parsedSpeed = base?.secondsPerWallSecond ?? 0.02
+                        } else if let v = Double(trimmedSpeed), v.isFinite, v > 0 {
+                            parsedSpeed = v
+                        } else {
+                            store.notify("Invalid simulation speed “\(trimmedSpeed)”. Enter a positive number.", isError: true)
+                            return
+                        }
                         var params: [String: JSONValue] = [
                             "step_s": .string(stepText.trimmingCharacters(in: .whitespaces)),
                             "high_s": .number(base?.highSeconds ?? 0.05),
                             "low_s": .number(base?.lowSeconds ?? 0.05),
-                            "initial_voltage_v": .number(Double(initialVText) ?? base?.initialVoltage ?? 0),
-                            "seconds_per_wall_second": .number(Double(speedText) ?? base?.secondsPerWallSecond ?? 0.02)
+                            "initial_voltage_v": .number(parsedInitial),
+                            "seconds_per_wall_second": .number(parsedSpeed)
                         ]
                         if params["step_s"] == .string("") {
                             params["step_s"] = .number(base?.stepSeconds ?? 0.001)

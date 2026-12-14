@@ -56,20 +56,16 @@ enum ScopeTriggerEngine {
               traceA.points.count >= 2,
               traceB.points.count >= 2 else { return nil }
 
-        let ptsA = traceA.points
-        let ptsB = traceB.points
+        let ptsA = traceA.points.filter { $0.timeS.isFinite && $0.value.isFinite }
+        let ptsB = traceB.points.filter { $0.timeS.isFinite && $0.value.isFinite }
+        guard ptsA.count >= 2, ptsB.count >= 2 else { return nil }
         var diffPts: [ScopePoint] = []
         diffPts.reserveCapacity(ptsA.count)
 
         var bIdx = 0
-        var minV = Double.infinity
-        var maxV = -Double.infinity
-        var sumV = 0.0
-        var sumSq = 0.0
-
         for pA in ptsA {
             let t = pA.timeS
-            guard t >= ptsB.first!.timeS - 1e-12 && t <= ptsB.last!.timeS + 1e-12 else { continue }
+            guard t >= ptsB[0].timeS - 1e-12 && t <= ptsB[ptsB.count - 1].timeS + 1e-12 else { continue }
             while bIdx + 1 < ptsB.count && ptsB[bIdx + 1].timeS < t {
                 bIdx += 1
             }
@@ -83,18 +79,12 @@ enum ScopeTriggerEngine {
                 valB = ptsB[bIdx].value
             }
             let diff = pA.value - valB
-            diffPts.append(ScopePoint(timeS: t, value: diff))
-            if diff < minV { minV = diff }
-            if diff > maxV { maxV = diff }
-            sumV += diff
-            sumSq += diff * diff
+            if diff.isFinite {
+                diffPts.append(ScopePoint(timeS: t, value: diff))
+            }
         }
 
-        guard diffPts.count >= 2 else { return nil }
-        let n = Double(diffPts.count)
-        let avg = sumV / n
-        let rms = sqrt(sumSq / n)
-        let vpp = maxV - minV
+        guard let stats = timeWeightedStats(for: diffPts) else { return nil }
 
         let probe = ProbeSpec(
             id: "math:diff:\(traceA.probe.id)-\(traceB.probe.id)",
@@ -103,7 +93,41 @@ enum ScopeTriggerEngine {
             positive: traceA.probe.positive,
             reference: traceB.probe.positive
         )
-        return (ScopeTrace(probe: probe, points: diffPts), (vpp, rms, avg))
+        return (ScopeTrace(probe: probe, points: diffPts), stats)
+    }
+
+    /// Computes piecewise-linear time-weighted (Vpp, RMS, Avg) over a trace, immune to variable timesteps & duplicate-time step edges.
+    static func timeWeightedStats(for points: [ScopePoint]) -> (vpp: Double, rms: Double, avg: Double)? {
+        let finite = points.filter { $0.timeS.isFinite && $0.value.isFinite }
+        guard finite.count >= 2 else { return nil }
+        var minV = Double.infinity
+        var maxV = -Double.infinity
+        var totalT = 0.0
+        var intV = 0.0
+        var intSq = 0.0
+        for p in finite {
+            if p.value < minV { minV = p.value }
+            if p.value > maxV { maxV = p.value }
+        }
+        for i in 0..<(finite.count - 1) {
+            let p0 = finite[i], p1 = finite[i + 1]
+            let dt = p1.timeS - p0.timeS
+            guard dt > 0 else { continue }
+            totalT += dt
+            intV += dt * 0.5 * (p0.value + p1.value)
+            intSq += dt * (p0.value * p0.value + p0.value * p1.value + p1.value * p1.value) / 3.0
+        }
+        let avg: Double
+        let rms: Double
+        if totalT > 1e-18 {
+            avg = intV / totalT
+            rms = sqrt(max(0.0, intSq / totalT))
+        } else {
+            let n = Double(finite.count)
+            avg = finite.reduce(0.0) { $0 + $1.value } / n
+            rms = sqrt(max(0.0, finite.reduce(0.0) { $0 + $1.value * $1.value } / n))
+        }
+        return (max(0.0, maxV - minV), rms, avg)
     }
 
     static func resolveMathPair(
@@ -123,31 +147,39 @@ enum ScopeTriggerEngine {
 
     /// Computes the automatic 50% midpoint trigger level for the chosen trigger source trace.
     static func autoMidpointLevel(traces: [ScopeTrace], sourceProbeID: String?) -> Double? {
-        guard let src = sourceProbeID.flatMap({ id in traces.first(where: { $0.probe.id == id }) }) ?? traces.first,
-              !src.points.isEmpty else { return nil }
-        let lo = src.points.map(\.value).min() ?? 0
-        let hi = src.points.map(\.value).max() ?? 0
-        return (lo + hi) * 0.5
+        guard let src = sourceProbeID.flatMap({ id in traces.first(where: { $0.probe.id == id }) }) ?? traces.first else { return nil }
+        let finiteVals = src.points.map(\.value).filter(\.isFinite)
+        guard let lo = finiteVals.min(), let hi = finiteVals.max() else { return nil }
+        let mid = (lo + hi) * 0.5
+        return mid.isFinite ? mid : nil
     }
 
-    /// Finds exact sub-sample edge crossings on a trace using linear interpolation & light hysteresis.
+    /// Finds exact sub-sample edge crossings on a trace using linear interpolation & scale-proportional hysteresis (supports pA/nA currents!).
     static func findCrossings(points: [ScopePoint], level: Double, slope: ScopeTriggerSlope) -> [Double] {
-        guard points.count >= 2 else { return [] }
-        let vals = points.map(\.value)
-        let span = (vals.max() ?? 0) - (vals.min() ?? 0)
-        let hyst = max(1e-9, span * 0.015)
+        guard level.isFinite else { return [] }
+        let finite = points.filter { $0.timeS.isFinite && $0.value.isFinite }
+        guard finite.count >= 2 else { return [] }
+        var lo = Double.infinity
+        var hi = -Double.infinity
+        for p in finite {
+            if p.value < lo { lo = p.value }
+            if p.value > hi { hi = p.value }
+        }
+        let span = hi - lo
+        guard span.isFinite && span > 0 else { return [] }
+        let hyst = max(span * 0.015, Double.leastNormalMagnitude)
 
         var crossings: [Double] = []
         var armed = false
 
-        for i in 0..<(points.count - 1) {
-            let p0 = points[i], p1 = points[i + 1]
+        for i in 0..<(finite.count - 1) {
+            let p0 = finite[i], p1 = finite[i + 1]
             switch slope {
             case .rising:
                 if p0.value <= level - hyst { armed = true }
                 if armed && p0.value <= level && p1.value > level {
                     let dv = p1.value - p0.value
-                    let frac = dv > 1e-15 ? max(0, min(1, (level - p0.value) / dv)) : 0
+                    let frac = dv > 0 ? max(0, min(1, (level - p0.value) / dv)) : 0
                     crossings.append(p0.timeS + frac * (p1.timeS - p0.timeS))
                     armed = false
                 }
@@ -155,7 +187,7 @@ enum ScopeTriggerEngine {
                 if p0.value >= level + hyst { armed = true }
                 if armed && p0.value >= level && p1.value < level {
                     let dv = p0.value - p1.value
-                    let frac = dv > 1e-15 ? max(0, min(1, (p0.value - level) / dv)) : 0
+                    let frac = dv > 0 ? max(0, min(1, (p0.value - level) / dv)) : 0
                     crossings.append(p0.timeS + frac * (p1.timeS - p0.timeS))
                     armed = false
                 }
@@ -178,8 +210,10 @@ enum ScopeTriggerEngine {
         var rawTMin = Double.infinity
         var rawTMax = -Double.infinity
         for tr in traces {
-            if let first = tr.points.first { rawTMin = min(rawTMin, first.timeS) }
-            if let last = tr.points.last { rawTMax = max(rawTMax, last.timeS) }
+            for pt in tr.points where pt.timeS.isFinite {
+                if pt.timeS < rawTMin { rawTMin = pt.timeS }
+                if pt.timeS > rawTMax { rawTMax = pt.timeS }
+            }
         }
         if !rawTMin.isFinite || !rawTMax.isFinite {
             return ScopeProcessedFrame(
@@ -255,11 +289,15 @@ enum ScopeTriggerEngine {
 
         let alignedTraces = traces.map(shiftAndClip)
         let alignedMath = mathResult.map { shiftAndClip($0.trace) }
+        let displayedMathStats = alignedMath.flatMap {
+            let inWindow = $0.points.filter { $0.timeS >= relMin && $0.timeS <= relMax }
+            return timeWeightedStats(for: inWindow)
+        } ?? mathResult?.stats
 
         return ScopeProcessedFrame(
             traces: alignedTraces,
             mathTrace: alignedMath,
-            mathStats: mathResult?.stats,
+            mathStats: displayedMathStats,
             status: .triggered(triggerTimeS: tTrig, measuredFreqHz: measuredFreq),
             tMin: relMin,
             tMax: relMax,

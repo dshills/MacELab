@@ -40,9 +40,11 @@ struct WhatIfExperiment: Identifiable, Equatable, Sendable {
 struct WhatIfComparisonSummary: Equatable, Sendable {
     let beforeMin: Double
     let beforeMax: Double
+    let beforePeak: Double
     let beforeAvg: Double
     let afterMin: Double
     let afterMax: Double
+    let afterPeak: Double
     let afterAvg: Double
     let peakDeltaPercent: Double?
     let plainSummary: String
@@ -75,28 +77,30 @@ struct CircuitExplanationReport: Equatable, Sendable {
 enum CircuitExplainerEngine {
 
     private static let powerKinds: Set<String> = [
-        "dc-source", "battery", "ground", "linear-regulator", "ldo-regulator", "zener"
+        "dc-source", "current-source", "battery", "ground", "linear-regulator", "ldo-regulator", "zener"
     ]
     private static let inputKinds: Set<String> = [
-        "sine-source", "pulse-source", "ideal-pulse-source", "finite-pulse-source", "ac-source",
-        "switch", "spst-switch", "spdt-switch", "pushbutton", "bouncing-pushbutton", "potentiometer",
+        "sine-source", "pulse-source", "finite-pulse-source", "current-source",
+        "switch", "spdt-switch", "pushbutton", "bouncing-pushbutton", "potentiometer",
         "ldr", "thermistor", "photodiode"
     ]
     private static let passiveTimingKinds: Set<String> = [
-        "resistor", "capacitor", "inductor", "crystal"
+        "resistor", "capacitor", "inductor"
     ]
     private static let activeKinds: Set<String> = [
-        "npn", "pnp", "nmos", "pmos", "njfet", "pjfet",
-        "opamp", "comparator", "timer555",
+        "npn", "pnp", "nmos", "pmos", "njfet", "pjfet", "scr", "triac",
+        "opamp", "comparator", "timer555", "hbridge", "pwm-controller",
         "binary-counter", "decade-counter", "bcd-decoder", "shift-register",
         "d-flipflop", "jk-flipflop", "t-flipflop",
         "logic-and", "logic-nand", "logic-nor", "logic-not", "logic-or", "logic-xnor", "logic-xor",
         "transformer", "optocoupler", "relay"
     ]
     private static let outputKinds: Set<String> = [
-        "led", "red-led", "green-led", "blue-led", "yellow-led", "white-led",
-        "seven-segment", "lamp", "motor", "dc-motor", "speaker", "buzzer", "active-buzzer", "piezo",
-        "diode", "schottky"
+        "led", "seven-segment", "dc-motor", "speaker", "active-buzzer", "piezo",
+        "electronic-load", "diode", "schottky"
+    ]
+    private static let nonPhysicalKinds: Set<String> = [
+        "junction", "net-label", "circuit-block"
     ]
 
     static func analyze(snapshot: WorkbenchSnapshot?) -> CircuitExplanationReport {
@@ -104,7 +108,7 @@ enum CircuitExplainerEngine {
 
         let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
         let topo = PCBSignalFlowAnalyzer.analyze(snapshot: snap, netInfo: netInfo)
-        let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
+        let compsByID = Dictionary(snap.components.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
         // Index live wire voltages & currents per component ID
         var compVoltages: [String: [Double]] = [:]
@@ -201,13 +205,38 @@ enum CircuitExplainerEngine {
         let bPeakStr = EngineeringFormat.value(bDominant, unit: unit, digits: 3)
         let aPeakStr = EngineeringFormat.value(aDominant, unit: unit, digits: 3)
         let summary: String
-        if let pct, abs(pct) >= 1.5 {
+        if bPeak <= 1e-12 && aPeak > 1e-12 {
+            summary = "\(res.probe.label) rose from \(bPeakStr) to \(aPeakStr) when changed from \(res.original) to \(res.trial)."
+        } else if let pct, abs(pct) >= 1.5 {
             let dir = pct > 0 ? "increased" : "dropped"
             summary = "\(res.probe.label) peak \(dir) by \(String(format: "%.0f%%", abs(pct))) (\(bPeakStr) → \(aPeakStr)) when changed from \(res.original) to \(res.trial)."
         } else {
-            // Check timing/shape change (RMS diff between before and after)
-            let paired = zip(beforeVals, afterVals)
-            let maxDiff = paired.map { abs($0.0 - $0.1) }.max() ?? 0
+            // Interpolate after-curve by timestamp so differing sample grids compare accurately
+            let beforePts: [(t: Double, v: Double)] = res.before.compactMap { r in
+                guard r.timeS.isFinite, let v = r.values.first, v.isFinite else { return nil }
+                return (r.timeS, v)
+            }
+            let afterPts: [(t: Double, v: Double)] = res.after.compactMap { r in
+                guard r.timeS.isFinite, let v = r.values.first, v.isFinite else { return nil }
+                return (r.timeS, v)
+            }
+            var maxDiff = 0.0
+            if !afterPts.isEmpty {
+                var aIdx = 0
+                for bp in beforePts {
+                    while aIdx + 1 < afterPts.count && afterPts[aIdx + 1].t < bp.t { aIdx += 1 }
+                    let av: Double
+                    if aIdx + 1 < afterPts.count {
+                        let p0 = afterPts[aIdx], p1 = afterPts[aIdx + 1]
+                        let dt = p1.t - p0.t
+                        let frac = dt > 1e-15 ? max(0, min(1, (bp.t - p0.t) / dt)) : 0
+                        av = p0.v + (p1.v - p0.v) * frac
+                    } else {
+                        av = afterPts[aIdx].v
+                    }
+                    maxDiff = max(maxDiff, abs(bp.v - av))
+                }
+            }
             if maxDiff > max(1e-6, bPeak * 0.03) {
                 summary = "Peak stayed near \(aPeakStr), but the timing/shape shifted by up to \(EngineeringFormat.value(maxDiff, unit: unit, digits: 3)) between curves."
             } else {
@@ -218,9 +247,11 @@ enum CircuitExplainerEngine {
         return WhatIfComparisonSummary(
             beforeMin: bMin,
             beforeMax: bMax,
+            beforePeak: bDominant,
             beforeAvg: bAvg,
             afterMin: aMin,
             afterMax: aMax,
+            afterPeak: aDominant,
             afterAvg: aAvg,
             peakDeltaPercent: pct,
             plainSummary: summary
@@ -243,6 +274,7 @@ enum CircuitExplainerEngine {
         var loadIDs: [String] = []
 
         for comp in snap.components {
+            if nonPhysicalKinds.contains(comp.kind) { continue }
             if powerKinds.contains(comp.kind) {
                 powerIDs.append(comp.id)
                 continue
@@ -345,6 +377,7 @@ enum CircuitExplainerEngine {
         let loadNameHints = ["RL", "RLOAD", "LOAD", "RSENSE"]
 
         for comp in snap.components {
+            if nonPhysicalKinds.contains(comp.kind) { continue }
             let upper = comp.id.uppercased()
             if powerKinds.contains(comp.kind) {
                 powerIDs.append(comp.id)
@@ -577,107 +610,129 @@ enum CircuitExplainerEngine {
 
         var experiments: [WhatIfExperiment] = []
 
-        // 1. Resistors (prioritize current-limiting / timing / bias resistors)
+        // 1. Resistors (prioritize current-limiting / timing / bias resistors; stay within ELab 10 Ω..100 kΩ domain)
         let resistors = snap.components.filter { $0.kind == "resistor" && ($0.value ?? 0) > 0 }
         if let r = resistors.first(where: { !$0.id.uppercased().hasPrefix("RL") }) ?? resistors.first,
            let val = r.value {
             let orig = EngineeringFormat.value(val, unit: "Ω", digits: 3)
-            let doubled = EngineeringFormat.value(val * 2.0, unit: "Ω", digits: 3)
-            let halved = EngineeringFormat.value(val * 0.5, unit: "Ω", digits: 3)
+            let doubledVal = min(100_000.0, val * 2.0)
+            let halvedVal = max(10.0, val * 0.5)
+            let doubled = EngineeringFormat.value(doubledVal, unit: "Ω", digits: 3)
+            let halved = EngineeringFormat.value(halvedVal, unit: "Ω", digits: 3)
 
-            experiments.append(WhatIfExperiment(
-                id: "whatif-\(r.id)-2x",
-                title: "Double \(r.id) (\(orig) → \(doubled))",
-                subtitle: "Higher Resistance · Less Current / Slower Charging",
-                partID: r.id,
-                originalValueText: orig,
-                proposedValueText: doubled,
-                probeID: probeID,
-                probeLabel: probeLabel,
-                probeUnit: probeUnit,
-                durationS: durationS,
-                prediction: "Doubling \(r.id) opposes current flow twice as strongly (Ohm's Law: I = V / R). Expect roughly half the current through its branch, or a 2× slower RC charging curve.",
-                learningTakeaway: "Bigger resistance throttles current and stretches RC time constants (τ = R × C)."
-            ))
+            if doubledVal > val * 1.05 {
+                experiments.append(WhatIfExperiment(
+                    id: "whatif-\(r.id)-2x",
+                    title: "Double \(r.id) (\(orig) → \(doubled))",
+                    subtitle: "Higher Resistance · Less Current / Slower Charging",
+                    partID: r.id,
+                    originalValueText: orig,
+                    proposedValueText: doubled,
+                    probeID: probeID,
+                    probeLabel: probeLabel,
+                    probeUnit: probeUnit,
+                    durationS: durationS,
+                    prediction: "Doubling \(r.id) opposes current flow twice as strongly (Ohm's Law: I = V / R). Expect roughly half the current through its branch, or a 2× slower RC charging curve.",
+                    learningTakeaway: "Bigger resistance throttles current and stretches RC time constants (τ = R × C)."
+                ))
+            }
 
-            experiments.append(WhatIfExperiment(
-                id: "whatif-\(r.id)-half",
-                title: "Halve \(r.id) (\(orig) → \(halved))",
-                subtitle: "Lower Resistance · Stronger Drive / Faster Response",
-                partID: r.id,
-                originalValueText: orig,
-                proposedValueText: halved,
-                probeID: probeID,
-                probeLabel: probeLabel,
-                probeUnit: probeUnit,
-                durationS: durationS,
-                prediction: "Cutting \(r.id) in half lets roughly twice as much current flow through its branch (and doubles RC charging speed). Watch the component wattage margin!",
-                learningTakeaway: "Lower resistance boosts current and speed, at the cost of higher power dissipation (P = V² / R)."
-            ))
+            if halvedVal < val * 0.95 {
+                experiments.append(WhatIfExperiment(
+                    id: "whatif-\(r.id)-half",
+                    title: "Halve \(r.id) (\(orig) → \(halved))",
+                    subtitle: "Lower Resistance · Stronger Drive / Faster Response",
+                    partID: r.id,
+                    originalValueText: orig,
+                    proposedValueText: halved,
+                    probeID: probeID,
+                    probeLabel: probeLabel,
+                    probeUnit: probeUnit,
+                    durationS: durationS,
+                    prediction: "Cutting \(r.id) in half lets roughly twice as much current flow through its branch (and doubles RC charging speed). Watch the component wattage margin!",
+                    learningTakeaway: "Lower resistance boosts current and speed, at the cost of higher power dissipation (P = V² / R)."
+                ))
+            }
         }
 
-        // 2. Capacitors (RC time constant / frequency / ripple)
+        // 2. Capacitors (stay within ELab 1 pF..1 F domain)
         let caps = snap.components.filter { $0.kind == "capacitor" && ($0.value ?? 0) > 0 }
         if let c = caps.first, let val = c.value {
             let orig = EngineeringFormat.value(val, unit: "F", digits: 3)
-            let larger = EngineeringFormat.value(val * 2.5, unit: "F", digits: 3)
-            experiments.append(WhatIfExperiment(
-                id: "whatif-\(c.id)-larger",
-                title: "Increase \(c.id) 2.5× (\(orig) → \(larger))",
-                subtitle: "Larger Charge Reservoir · Slower Slope & Lower Cutoff",
-                partID: c.id,
-                originalValueText: orig,
-                proposedValueText: larger,
-                probeID: probeID,
-                probeLabel: probeLabel,
-                probeUnit: probeUnit,
-                durationS: durationS,
-                prediction: "A larger capacitor stores more charge per volt, so it takes 2.5× longer to charge and smooths out fast ripples or lowers oscillation frequency.",
-                learningTakeaway: "Capacitance controls how strongly a node resists rapid voltage changes (I = C · dV/dt)."
-            ))
+            let targetVal = val * 2.5 <= 1.0 ? val * 2.5 : max(1e-12, val * 0.4)
+            let larger = EngineeringFormat.value(targetVal, unit: "F", digits: 3)
+            if abs(targetVal - val) / max(val, 1e-15) > 0.05 {
+                let isIncrease = targetVal > val
+                experiments.append(WhatIfExperiment(
+                    id: "whatif-\(c.id)-larger",
+                    title: isIncrease ? "Increase \(c.id) 2.5× (\(orig) → \(larger))" : "Reduce \(c.id) (\(orig) → \(larger))",
+                    subtitle: isIncrease ? "Larger Charge Reservoir · Slower Slope & Lower Cutoff" : "Smaller Charge Reservoir · Faster Slope & Higher Cutoff",
+                    partID: c.id,
+                    originalValueText: orig,
+                    proposedValueText: larger,
+                    probeID: probeID,
+                    probeLabel: probeLabel,
+                    probeUnit: probeUnit,
+                    durationS: durationS,
+                    prediction: isIncrease
+                        ? "A larger capacitor stores more charge per volt, so it takes 2.5× longer to charge and smooths out fast ripples or lowers oscillation frequency."
+                        : "A smaller capacitor charges faster and shifts filter cutoff frequencies upward.",
+                    learningTakeaway: "Capacitance controls how strongly a node resists rapid voltage changes (I = C · dV/dt)."
+                ))
+            }
         }
 
-        // 3. Inductors (LC resonance / SMPS ripple)
+        // 3. Inductors (stay within ELab 1 µH..100 H domain)
         let inductors = snap.components.filter { $0.kind == "inductor" && ($0.value ?? 0) > 0 }
         if let l = inductors.first, let val = l.value {
             let orig = EngineeringFormat.value(val, unit: "H", digits: 3)
-            let doubled = EngineeringFormat.value(val * 2.0, unit: "H", digits: 3)
-            experiments.append(WhatIfExperiment(
-                id: "whatif-\(l.id)-2x",
-                title: "Double \(l.id) (\(orig) → \(doubled))",
-                subtitle: "Stronger Magnetic Inertia · Smoother Current",
-                partID: l.id,
-                originalValueText: orig,
-                proposedValueText: doubled,
-                probeID: probeID,
-                probeLabel: probeLabel,
-                probeUnit: probeUnit,
-                durationS: durationS,
-                prediction: "Doubling inductance makes \(l.id) resist sudden current changes twice as hard, reducing current ripple and lowering LC resonant frequency by ~29%.",
-                learningTakeaway: "Inductors fight sudden changes in current (V = L · dI/dt)."
-            ))
+            let targetVal = val * 2.0 <= 100.0 ? val * 2.0 : max(1e-6, val * 0.5)
+            let doubled = EngineeringFormat.value(targetVal, unit: "H", digits: 3)
+            if abs(targetVal - val) / max(val, 1e-12) > 0.05 {
+                experiments.append(WhatIfExperiment(
+                    id: "whatif-\(l.id)-2x",
+                    title: targetVal > val ? "Double \(l.id) (\(orig) → \(doubled))" : "Halve \(l.id) (\(orig) → \(doubled))",
+                    subtitle: "Stronger Magnetic Inertia · Smoother Current",
+                    partID: l.id,
+                    originalValueText: orig,
+                    proposedValueText: doubled,
+                    probeID: probeID,
+                    probeLabel: probeLabel,
+                    probeUnit: probeUnit,
+                    durationS: durationS,
+                    prediction: "Changing inductance adjusts how strongly \(l.id) resists sudden current changes, shifting current ripple and LC resonant frequency.",
+                    learningTakeaway: "Inductors fight sudden changes in current (V = L · dI/dt)."
+                ))
+            }
         }
 
-        // 4. DC Supply Voltage (+33% headroom check)
+        // 4. DC Supply Voltage (stay within ELab 0..12 V domain — reduce if already near 12 V ceiling!)
         let supplies = snap.components.filter { $0.kind == "dc-source" && ($0.value ?? 0) > 0 }
         if let v = supplies.first, let val = v.value {
             let orig = EngineeringFormat.value(val, unit: "V", digits: 3)
-            let raisedVal = (val * 1.33 * 10).rounded() / 10
-            let raised = EngineeringFormat.value(max(val + 1.0, raisedVal), unit: "V", digits: 3)
-            experiments.append(WhatIfExperiment(
-                id: "whatif-\(v.id)-boost",
-                title: "Raise Supply \(v.id) (\(orig) → \(raised))",
-                subtitle: "More Electrical Pressure · Higher Headroom & Current",
-                partID: v.id,
-                originalValueText: orig,
-                proposedValueText: raised,
-                probeID: probeID,
-                probeLabel: probeLabel,
-                probeUnit: probeUnit,
-                durationS: durationS,
-                prediction: "Raising \(v.id) increases the electrical pressure pushing charge around the loop. Output swing and branch currents rise proportionally — check LED & resistor ratings.",
-                learningTakeaway: "Supply voltage sets both maximum output swing and how much power resistors must dissipate."
-            ))
+            let isBoost = val <= 9.5
+            let nextVal: Double = isBoost
+                ? min(12.0, max(val + 1.0, ((val * 1.33 * 10).rounded() / 10)))
+                : max(1.0, ((val * 0.75 * 10).rounded() / 10))
+            let proposed = EngineeringFormat.value(nextVal, unit: "V", digits: 3)
+            if abs(nextVal - val) >= 0.25 {
+                experiments.append(WhatIfExperiment(
+                    id: "whatif-\(v.id)-boost",
+                    title: isBoost ? "Raise Supply \(v.id) (\(orig) → \(proposed))" : "Lower Supply \(v.id) (\(orig) → \(proposed))",
+                    subtitle: isBoost ? "More Electrical Pressure · Higher Headroom & Current" : "Lower Rail Headroom · Reduced Power & Swing",
+                    partID: v.id,
+                    originalValueText: orig,
+                    proposedValueText: proposed,
+                    probeID: probeID,
+                    probeLabel: probeLabel,
+                    probeUnit: probeUnit,
+                    durationS: durationS,
+                    prediction: isBoost
+                        ? "Raising \(v.id) increases the electrical pressure pushing charge around the loop. Output swing and branch currents rise proportionally — check LED & resistor ratings."
+                        : "Lowering \(v.id) reduces available headroom and branch power dissipation — check whether regulators or LEDs drop out.",
+                    learningTakeaway: "Supply voltage sets both maximum output swing and how much power resistors must dissipate."
+                ))
+            }
         }
 
         // Keep top 5 concise, high-impact experiments
@@ -866,6 +921,12 @@ struct CircuitExplainerPopover: View {
             .background(palette.inspectorBackground)
         }
         .frame(width: 530, height: 610)
+        .onChange(of: store.snapshot?.document.generation) { _, _ in
+            whatIfResult = nil
+            whatIfSummary = nil
+            whatIfError = nil
+            activeExperimentID = nil
+        }
     }
 
     // MARK: - Tab 1: Stage-by-Stage Walkthrough
@@ -1170,8 +1231,8 @@ struct CircuitExplainerPopover: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 8) {
-                    deltaMetricPill(title: "Before Peak", value: EngineeringFormat.value(summary.beforeMax, unit: res.probe.unit, digits: 3), color: .cyan)
-                    deltaMetricPill(title: "After Peak", value: EngineeringFormat.value(summary.afterMax, unit: res.probe.unit, digits: 3), color: .orange)
+                    deltaMetricPill(title: "Before Peak", value: EngineeringFormat.value(summary.beforePeak, unit: res.probe.unit, digits: 3), color: .cyan)
+                    deltaMetricPill(title: "After Peak", value: EngineeringFormat.value(summary.afterPeak, unit: res.probe.unit, digits: 3), color: .orange)
                     deltaMetricPill(title: "After Avg", value: EngineeringFormat.value(summary.afterAvg, unit: res.probe.unit, digits: 3), color: palette.accent)
                 }
             }
@@ -1379,7 +1440,7 @@ struct CircuitExplainerPopover: View {
             var path = Path()
             var started = false
             for r in rows {
-                guard let v = r.values.first, v.isFinite else { continue }
+                guard r.timeS.isFinite, let v = r.values.first, v.isFinite else { continue }
                 let fx = (r.timeS - tMin) / (tMax - tMin)
                 let fy = (vMax - v) / (vMax - vMin)
                 let pt = CGPoint(x: rect.minX + rect.width * CGFloat(fx), y: rect.minY + rect.height * CGFloat(fy))

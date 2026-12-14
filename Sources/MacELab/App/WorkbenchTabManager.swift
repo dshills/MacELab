@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 final class WorkbenchTab: Identifiable, ObservableObject {
     let id: UUID
     let store: WorkbenchStore
+    var bootstrapTask: Task<Void, Never>?
 
     init(id: UUID = UUID(), store: WorkbenchStore) {
         self.id = id
@@ -126,9 +127,9 @@ final class WorkbenchTabManager: ObservableObject {
 
         selectTab(newTab.id)
 
-        Task { @MainActor in
+        newTab.bootstrapTask = Task { @MainActor [weak newTab] in
             await newStore.bootstrap()
-            guard newStore.isConnected else { return }
+            guard !Task.isCancelled, newTab != nil, newStore.isConnected else { return }
             if let exID = exampleID {
                 newStore.loadExample(exID, title: exampleTitle)
             } else if let entry = projectEntry {
@@ -244,6 +245,19 @@ final class WorkbenchTabManager: ObservableObject {
             )
             return
         }
+        if let pid = tab.store.workspace.projectID, !pid.isEmpty {
+            let entry = tab.store.projectsList.first(where: { $0.id == pid }) ?? ProjectEntry(
+                id: pid,
+                name: tab.store.documentTitle,
+                updatedAt: "",
+                sha256: "",
+                trashed: false,
+                retained: nil,
+                checkpoint: false
+            )
+            openNewTab(blank: false, projectEntry: entry, afterTabID: id)
+            return
+        }
         // Fallback: open a fresh blank tab if unsaved custom circuit
         openNewTab(blank: true, afterTabID: id)
     }
@@ -266,7 +280,14 @@ final class WorkbenchTabManager: ObservableObject {
                 message: "This tab has unsaved changes. A recovery copy is kept automatically, or you can save before closing.",
                 action: { [weak self] in
                     await MainActor.run {
-                        self?.removeTabImmediately(id)
+                        guard let self else { return }
+                        if self.tabs.count <= 1 {
+                            Task {
+                                _ = await target.store.runCommand("project.clear", params: ["discard_changes": .bool(true)], toastMessage: "New blank circuit ready")
+                            }
+                        } else {
+                            self.removeTabImmediately(id)
+                        }
                     }
                 }
             )
@@ -289,6 +310,9 @@ final class WorkbenchTabManager: ObservableObject {
     private func removeTabImmediately(_ id: UUID) {
         guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         let removed = tabs.remove(at: idx)
+        let wasPrimaryCookie = removed.store.persistCookie
+        removed.bootstrapTask?.cancel()
+        removed.bootstrapTask = nil
         removed.store.detachWindow()
 
         if activeTabID == id {
@@ -296,6 +320,9 @@ final class WorkbenchTabManager: ObservableObject {
             let nextTab = tabs[nextIdx]
             activeTabID = nextTab.id
             nextTab.store.isActiveTab = true
+            if wasPrimaryCookie {
+                nextTab.store.promoteToPrimaryCookie()
+            }
             WindowSessionRegistry.shared.lastFocusedStore = nextTab.store
             WindowSessionRegistry.shared.lastFocusedTabManager = self
             if nextTab.store.isConnected && !nextTab.store.isViewingLocalIndustrialPCB {
@@ -303,6 +330,8 @@ final class WorkbenchTabManager: ObservableObject {
                     await store?.pollOnce()
                 }
             }
+        } else if wasPrimaryCookie {
+            activeTab.store.promoteToPrimaryCookie()
         }
     }
 
@@ -314,6 +343,8 @@ final class WorkbenchTabManager: ObservableObject {
 
     func detachAllTabs() {
         for tab in tabs {
+            tab.bootstrapTask?.cancel()
+            tab.bootstrapTask = nil
             tab.store.detachWindow()
         }
     }

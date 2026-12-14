@@ -33,13 +33,14 @@ struct BinBuildDeduction: Equatable, Sendable, Identifiable {
 
 enum OrderCSVImporter {
 
-    /// Parses RFC-4180 CSV text (handles quoted fields with embedded commas/quotes).
+    /// Parses RFC-4180 CSV text (handles UTF-8 BOM, quoted fields with embedded commas/quotes, and unquoted inch marks like `0.1"`).
     static func parseCSVRows(_ text: String) -> [[String]] {
+        let cleanedText = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
         var rows: [[String]] = []
         var row: [String] = []
         var field = ""
         var inQuotes = false
-        let chars = Array(text)
+        let chars = Array(cleanedText)
         var i = 0
 
         while i < chars.count {
@@ -56,7 +57,8 @@ enum OrderCSVImporter {
                     field.append(c)
                 }
             } else {
-                if c == "\"" {
+                if c == "\"" && field.trimmingCharacters(in: .whitespaces).isEmpty {
+                    field = ""
                     inQuotes = true
                 } else if c == "," {
                     row.append(field.trimmingCharacters(in: .whitespaces))
@@ -113,14 +115,22 @@ enum OrderCSVImporter {
             return nil
         }
 
-        let mpnIdx = col(["manufacture part number", "manufacturer part number", "mfr. no", "mfr part", "mpn", "part number"])
-        let lcscIdx = col(["lcsc part #", "lcsc part", "lcsc"], excluding: Set([mpnIdx].compactMap { $0 }))
-        let usedIDCols = Set([mpnIdx, lcscIdx].compactMap { $0 })
-        let qtyIdx = col(["order qty", "quantity", "qty", "in bin"], excluding: usedIDCols)
-        let pkgIdx = col(["package", "footprint", "case"], excluding: usedIDCols)
-        let mfgIdx = col(["manufacturer", "mfr", "brand"], excluding: usedIDCols)
-        let descIdx = col(["description", "comment", "notes"], excluding: usedIDCols)
-        let locIdx = col(["location", "bin"], excluding: usedIDCols)
+        var usedCols = Set<Int>()
+        func claimCol(_ candidates: [String]) -> Int? {
+            if let idx = col(candidates, excluding: usedCols) {
+                usedCols.insert(idx)
+                return idx
+            }
+            return nil
+        }
+
+        let mpnIdx = claimCol(["manufacture part number", "manufacturer part number", "mfr. no", "mfr part", "mpn", "part number"])
+        let lcscIdx = claimCol(["lcsc part #", "lcsc part", "lcsc"])
+        let qtyIdx = claimCol(["order qty", "quantity", "qty", "in bin"])
+        let pkgIdx = claimCol(["package", "footprint", "case"])
+        let mfgIdx = claimCol(["manufacturer", "mfr", "brand"])
+        let descIdx = claimCol(["description", "comment", "notes"])
+        let locIdx = claimCol(["location", "bin"])
 
         guard mpnIdx != nil || lcscIdx != nil else {
             return OrderCSVImportSummary(matchedExistingCount: 0, createdCustomCount: 0, totalUnitsAdded: 0, skippedRows: rows.count - 1)
@@ -135,8 +145,19 @@ enum OrderCSVImporter {
             let mpn = mpnIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let lcsc = lcscIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let qtyRaw = qtyIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil } ?? "1"
-            let qtyDigits = qtyRaw.replacingOccurrences(of: ",", with: "")
-            guard let qty = Int(qtyDigits), qty > 0 else {
+            let qtyCleaned = qtyRaw.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsedQty: Int? = {
+                if let direct = Int(qtyCleaned) { return direct }
+                if let dbl = Double(qtyCleaned), dbl.isFinite, dbl > 0 { return Int(dbl.rounded()) }
+                if let re = try? NSRegularExpression(pattern: #"^(\d+(?:\.\d+)?)\s*(?:pcs?|ea|units?)?$"#, options: [.caseInsensitive]),
+                   let m = re.firstMatch(in: qtyCleaned, range: NSRange(qtyCleaned.startIndex..., in: qtyCleaned)),
+                   let r = Range(m.range(at: 1), in: qtyCleaned),
+                   let dbl = Double(qtyCleaned[r]), dbl.isFinite, dbl > 0 {
+                    return Int(dbl.rounded())
+                }
+                return nil
+            }()
+            guard let qty = parsedQty, qty > 0 else {
                 skipped += 1
                 continue
             }
@@ -147,9 +168,12 @@ enum OrderCSVImporter {
 
             let rowLoc = locIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil }
             let finalLoc = (rowLoc?.isEmpty == false) ? rowLoc! : defaultLocation
+            let pkgRawForMatch = pkgIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil } ?? ""
+            let inferredRowPkg = inferPackage(from: pkgRawForMatch)
 
-            // Try matching existing catalog + custom parts by exact MPN, LCSC C#, or packaging-suffix extension
+            // Try matching existing catalog + custom parts by exact MPN, LCSC C#, or explicit tape-and-reel packaging suffix
             let all = binStore.allParts
+            let reelSuffixes: Set<String> = ["-tr", "/tr", "tr", "-t", "t", "-r", "r", "-ct", "-nd", "t1g", "lt1g", "-7-f", "-7", "-e3", "dr", "pbf"]
             let match: RealPartSpec? = {
                 if !mpn.isEmpty, let exact = all.first(where: { $0.mpn.caseInsensitiveCompare(mpn) == .orderedSame }) {
                     return exact
@@ -161,9 +185,9 @@ enum OrderCSVImporter {
                 if lowerMPN.count >= 6, let bySuffix = all.first(where: { part in
                     let cand = part.mpn.lowercased()
                     guard cand.count >= 5, lowerMPN.hasPrefix(cand) else { return false }
+                    if let rowPkg = inferredRowPkg, rowPkg != part.packageCode { return false }
                     let tail = String(lowerMPN.dropFirst(cand.count))
-                    // Only match tape-and-reel packaging suffixes like "-TR", "/TR", "T1G", "R" (no digits that change value!)
-                    return !tail.isEmpty && tail.count <= 4 && !tail.contains(where: \.isNumber)
+                    return reelSuffixes.contains(tail)
                 }) {
                     return bySuffix
                 }
@@ -189,8 +213,16 @@ enum OrderCSVImporter {
                 let pkg = inferPackage(from: pkgRaw) ?? inferPackage(from: descRaw + " " + mpn) ?? .r0805
                 let (cat, kinds) = inferCategoryAndKinds(from: descRaw + " " + mpn)
                 let slug = mpn.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
+                let baseID = "custom-ord-\(slug.isEmpty ? UUID().uuidString.prefix(8).lowercased() : slug)"
+                let resolvedID: String = {
+                    if let existingSameID = binStore.allParts.first(where: { $0.id == baseID }),
+                       existingSameID.mpn.caseInsensitiveCompare(mpn) != .orderedSame {
+                        return "\(baseID)-\(UUID().uuidString.prefix(4).lowercased())"
+                    }
+                    return baseID
+                }()
                 let spec = RealPartSpec(
-                    id: "custom-ord-\(slug.isEmpty ? UUID().uuidString.prefix(8).lowercased() : slug)",
+                    id: resolvedID,
                     mpn: mpn,
                     manufacturer: mfgRaw.isEmpty ? "Imported" : mfgRaw,
                     category: cat,
@@ -269,9 +301,9 @@ enum OrderCSVImporter {
         if l.contains("zener") { return (.diode, ["zener"]) }
         if l.contains("diode") || l.contains("rectifier") { return (.diode, ["diode"]) }
         if matchesWord(#"\bled\b"#, in: l) || l.contains("light emitting") { return (.led, ["led"]) }
-        if l.contains("inductor") || l.contains("choke") { return (.inductor, ["inductor"]) }
-        if l.contains("cap") || l.contains("mlcc") || l.contains("x7r") || l.contains("c0g") { return (.capacitor, ["capacitor"]) }
         if l.contains("555") || l.contains("timer") { return (.logicTimer, ["timer555"]) }
+        if l.contains("inductor") || l.contains("choke") { return (.inductor, ["inductor"]) }
+        if matchesWord(#"\bcap(?:acitor)?s?\b"#, in: l) || l.contains("mlcc") || l.contains("x7r") || l.contains("c0g") { return (.capacitor, ["capacitor"]) }
         return (.resistor, ["resistor"])
     }
 }

@@ -1510,6 +1510,11 @@ enum PCBShopDrawingEngine {
             let center = pt(PCBPointMM(x: pl.xMM, y: pl.yMM))
             let bodyRect = CGRect(x: center.x - wPt * 0.5, y: center.y - hPt * 0.5, width: wPt, height: hPt)
 
+            // Component body fill first so pads render crisply on top in both PDF & SVG!
+            canvas.withLayer(.silkscreen) {
+                canvas.fillRect(bodyRect, color: BlueprintColors.tintFill)
+            }
+
             // Pads (crisp metallic slate with subtle outline)
             canvas.withLayer(.copper) {
                 let padStroke = PCBDrawingVectorPage.StrokeStyleSpec(r: 0.62, g: 0.70, b: 0.79, a: 0.85, width: 0.45, dash: [])
@@ -1532,7 +1537,6 @@ enum PCBShopDrawingEngine {
 
             // Courtyard Outline + Non-Colliding Pin-1 Marker + Smart RefDes / Top Marking
             canvas.withLayer(.silkscreen) {
-                canvas.fillRect(bodyRect, color: BlueprintColors.tintFill)
                 canvas.strokeRect(bodyRect, style: BlueprintColors.outlineMed)
 
                 // Polarity / Pin-1 Dot placed cleanly on Pin-1 pad (compact radius so it never covers text)

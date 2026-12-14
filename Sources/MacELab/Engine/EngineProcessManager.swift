@@ -33,13 +33,14 @@ final class EngineProcessManager: ObservableObject {
         if let override = ProcessInfo.processInfo.environment["MACELAB_DATA_DIR"], !override.isEmpty {
             dataDirectory = URL(fileURLWithPath: override, isDirectory: true)
         } else {
-            let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
             dataDirectory = appSupport.appendingPathComponent("MacELab", isDirectory: true)
         }
     }
 
     func start() async throws -> URL {
-        if let url = baseURL, childProcess?.isRunning == true {
+        if let url = baseURL, isRunning, (launchInfo?.owned == false || childProcess?.isRunning == true) {
             return url
         }
         if let existing = inFlightStart {
@@ -65,14 +66,39 @@ final class EngineProcessManager: ObservableObject {
         let logsDir = dataDirectory.appendingPathComponent("Logs", isDirectory: true)
         try fm.createDirectory(at: logsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
+        func cleanupFailedStartup(_ proc: Process? = nil) {
+            if let proc, proc.isRunning {
+                proc.terminate()
+            }
+            if let proc, childProcess === proc {
+                childProcess = nil
+            }
+            try? logHandle?.close()
+            logHandle = nil
+            if let dir = self.tempDir {
+                try? FileManager.default.removeItem(at: dir)
+                self.tempDir = nil
+            }
+        }
+
         let logURL = logsDir.appendingPathComponent("engine-\(UUID().uuidString.prefix(8)).log")
         fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
         logHandle = try FileHandle(forWritingTo: logURL)
 
         let temp = fm.temporaryDirectory.appendingPathComponent("macelab-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: temp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            try fm.createDirectory(at: temp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            cleanupFailedStartup()
+            throw error
+        }
         tempDir = temp
         let startupFile = temp.appendingPathComponent("launch.json")
+
+        if isShuttingDown || Task.isCancelled {
+            cleanupFailedStartup()
+            throw CancellationError()
+        }
 
         statusMessage = "Starting local simulation engine…"
         let process = Process()
@@ -87,7 +113,13 @@ final class EngineProcessManager: ObservableObject {
         process.standardError = logHandle
         process.terminationHandler = { [weak self] proc in
             Task { @MainActor [weak self] in
-                guard let self, !self.isShuttingDown else { return }
+                guard let self, !self.isShuttingDown, self.childProcess === proc else { return }
+                // Shared external host ("owned": false) intentionally exits 0 immediately after writing launch.json
+                if self.launchInfo?.owned == false && proc.terminationStatus == 0 {
+                    self.childProcess = nil
+                    return
+                }
+                self.childProcess = nil
                 self.isRunning = false
                 self.baseURL = nil
                 self.lastError = "Simulation engine exited unexpectedly (status \(proc.terminationStatus))."
@@ -95,57 +127,66 @@ final class EngineProcessManager: ObservableObject {
             }
         }
 
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            cleanupFailedStartup()
+            throw error
+        }
         childProcess = process
 
-        func cleanupFailedStartup() {
-            if process.isRunning {
-                process.terminate()
-            }
-            if childProcess === process {
-                childProcess = nil
-            }
-            try? logHandle?.close()
-            logHandle = nil
-            if let dir = self.tempDir {
-                try? FileManager.default.removeItem(at: dir)
-                self.tempDir = nil
-            }
+        func readLaunchInfo() -> (EngineLaunchInfo, URL)? {
+            guard let data = try? Data(contentsOf: startupFile),
+                  !data.isEmpty,
+                  let info = try? JSONDecoder().decode(EngineLaunchInfo.self, from: data),
+                  let url = URL(string: info.url) else { return nil }
+            return (info, url)
         }
 
         // Wait up to 12 seconds for startup JSON file
         let deadline = Date().addingTimeInterval(12)
         do {
             while Date() < deadline {
-                if !process.isRunning {
-                    let reason = (try? String(contentsOf: logURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400) ?? ""
-                    let exitDetail = process.terminationReason == .uncaughtSignal
-                        ? "killed by signal \(process.terminationStatus)"
-                        : "exit status \(process.terminationStatus)"
-                    let suffix = reason.isEmpty ? "(\(exitDetail))" : "(\(exitDetail)): \(reason)"
-                    cleanupFailedStartup()
-                    throw NSError(domain: "MacELab.Engine", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey: "Simulation engine exited during startup \(suffix)"
-                    ])
-                }
-                if let data = try? Data(contentsOf: startupFile),
-                   !data.isEmpty,
-                   let info = try? JSONDecoder().decode(EngineLaunchInfo.self, from: data),
-                   let url = URL(string: info.url) {
+                if let (info, url) = readLaunchInfo() {
                     self.launchInfo = info
+                    if !info.owned {
+                        self.childProcess = nil
+                    }
                     self.baseURL = url
                     self.isRunning = true
                     self.statusMessage = "Engine ready"
                     return url
                 }
+                if !process.isRunning {
+                    // Check startupFile one final time in case shared host exited 0 right after writing launch.json
+                    if let (info, url) = readLaunchInfo() {
+                        self.launchInfo = info
+                        if !info.owned {
+                            self.childProcess = nil
+                        }
+                        self.baseURL = url
+                        self.isRunning = true
+                        self.statusMessage = "Engine ready"
+                        return url
+                    }
+                    let reason = (try? String(contentsOf: logURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400) ?? ""
+                    let exitDetail = process.terminationReason == .uncaughtSignal
+                        ? "killed by signal \(process.terminationStatus)"
+                        : "exit status \(process.terminationStatus)"
+                    let suffix = reason.isEmpty ? "(\(exitDetail))" : "(\(exitDetail)): \(reason)"
+                    cleanupFailedStartup(process)
+                    throw NSError(domain: "MacELab.Engine", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "Simulation engine exited during startup \(suffix)"
+                    ])
+                }
                 try await Task.sleep(nanoseconds: 60_000_000)
             }
         } catch {
-            cleanupFailedStartup()
+            cleanupFailedStartup(process)
             throw error
         }
 
-        cleanupFailedStartup()
+        cleanupFailedStartup(process)
         throw NSError(domain: "MacELab.Engine", code: 2, userInfo: [
             NSLocalizedDescriptionKey: "Timed out waiting for ELab engine to start."
         ])
@@ -154,26 +195,35 @@ final class EngineProcessManager: ObservableObject {
     func shutdownGracefully() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        inFlightStart?.cancel()
+        inFlightStart = nil
 
-        var stopAccepted = false
-        if let info = launchInfo, let url = URL(string: info.url)?.appendingPathComponent("api/host/stop") {
+        final class AtomicBoolBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set(_ v: Bool) { lock.lock(); value = v; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let stopAccepted = AtomicBoolBox()
+        // Only send /api/host/stop if MacELab actually owns this engine host!
+        if let info = launchInfo, info.owned, let url = URL(string: info.url)?.appendingPathComponent("api/host/stop") {
             let semaphore = DispatchSemaphore(value: 0)
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue(info.token, forHTTPHeaderField: "X-ELab-Host-Token")
             request.setValue(info.instance, forHTTPHeaderField: "X-ELab-Host-Instance")
-            request.timeoutInterval = 4
+            request.timeoutInterval = 3.0
             URLSession.shared.dataTask(with: request) { _, response, _ in
                 if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                    stopAccepted = true
+                    stopAccepted.set(true)
                 }
                 semaphore.signal()
             }.resume()
-            _ = semaphore.wait(timeout: .now() + 3.5)
+            _ = semaphore.wait(timeout: .now() + 3.2)
         }
 
         if let proc = childProcess, proc.isRunning {
-            if stopAccepted {
+            if stopAccepted.get() {
                 // Give checkpoint-and-stop up to 1.5s to exit cleanly before sending SIGTERM
                 let cleanDeadline = Date().addingTimeInterval(1.5)
                 while proc.isRunning && Date() < cleanDeadline {
@@ -192,7 +242,9 @@ final class EngineProcessManager: ObservableObject {
             }
         }
         childProcess = nil
+        launchInfo = nil
         isRunning = false
+        baseURL = nil
         try? logHandle?.close()
         logHandle = nil
         if let tempDir {

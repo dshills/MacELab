@@ -119,16 +119,19 @@ struct SchematicReplaySheet: View {
                                 .frame(width: 74)
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(cap.rows.count <= 1)
 
+                        let maxIdx = max(0, cap.rows.count - 1)
                         Slider(
                             value: Binding(
-                                get: { Double(sampleIndex) },
-                                set: { sampleIndex = Int($0.rounded()) }
+                                get: { Double(min(sampleIndex, maxIdx)) },
+                                set: { sampleIndex = min(maxIdx, max(0, Int($0.rounded()))) }
                             ),
-                            in: 0...Double(max(1, cap.rows.count - 1))
+                            in: 0...Double(max(1, maxIdx))
                         )
+                        .disabled(cap.rows.count <= 1)
 
-                        Text("Sample \(sampleIndex + 1) / \(cap.rows.count)")
+                        Text("Sample \(min(sampleIndex, maxIdx) + 1) / \(max(1, cap.rows.count))")
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
@@ -182,7 +185,10 @@ struct SchematicReplaySheet: View {
     }
 
     private func loadReplay() async {
-        guard let client = store.client, let guards = store.currentGuards else { return }
+        guard let client = store.client, let guards = store.currentGuards else {
+            errorMessage = "Simulation engine is not connected."
+            return
+        }
         do {
             capture = try await client.loadSchematicReplay(id: recordingID, revision: guards.revision, generation: guards.generation)
         } catch {
@@ -191,6 +197,7 @@ struct SchematicReplaySheet: View {
     }
 
     private func togglePlay(_ cap: ReplayCapture) {
+        guard cap.rows.count > 1 else { return }
         if isPlaying {
             stopPlayback()
             return
@@ -199,7 +206,9 @@ struct SchematicReplaySheet: View {
         playTask = Task {
             while !Task.isCancelled && isPlaying {
                 try? await Task.sleep(nanoseconds: 55_000_000)
+                guard !Task.isCancelled else { break }
                 await MainActor.run {
+                    guard isPlaying else { return }
                     sampleIndex = (sampleIndex + 1) % max(1, cap.rows.count)
                 }
             }

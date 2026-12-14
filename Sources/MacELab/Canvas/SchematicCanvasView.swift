@@ -52,7 +52,9 @@ struct SchematicCanvasView: View {
     @State private var inlineEditorSliderT: Double = 0
     @State private var inlineEditorUnit: String = "Ω"
     @State private var inlineEditorLastSentAt: Date = .distantPast
+    @State private var suppressInlineSliderSync = false
     @FocusState private var inlineEditorFieldFocused: Bool
+    @State private var dropSession = PartCanvasDropSession()
 
     // Inline diagnostic canvas banner state
     @State private var dismissedDiagnosticSignature: String = ""
@@ -143,6 +145,7 @@ struct SchematicCanvasView: View {
                     .onDrop(
                         of: [.plainText],
                         delegate: PartCanvasDropDelegate(
+                            session: dropSession,
                             canvasSize: geo.size,
                             screenToWorld: { screenToWorld($0, size: geo.size) },
                             onUpdate: { kind, worldPt in
@@ -156,7 +159,11 @@ struct SchematicCanvasView: View {
                             onPerform: { kind, worldPt in
                                 dropGhostKind = nil
                                 dropGhostWorld = nil
-                                store.placePart(kind: kind, at: ELabPoint(x: worldPt.x, y: worldPt.y))
+                                let isRealPartDrag = kind.hasPrefix("realpart:")
+                                if !isRealPartDrag {
+                                    store.armedRealPart = nil
+                                }
+                                store.placePart(kind: kind, at: ELabPoint(x: worldPt.x, y: worldPt.y), ignoreArmedRealPart: !isRealPartDrag)
                             }
                         )
                     )
@@ -169,7 +176,8 @@ struct SchematicCanvasView: View {
                         ScrollWheelZoomPanCatcher(
                             onScroll: { dx, dy, isMagnify, location in
                                 if isMagnify {
-                                    applyZoom(factor: 1.0 + dy * 0.015, anchorScreen: location, size: geo.size)
+                                    let clampedDY = min(max(dy, -40.0), 40.0)
+                                    applyZoom(factor: exp(clampedDY * 0.015), anchorScreen: location, size: geo.size)
                                 } else {
                                     viewCenter.x -= dx / zoom
                                     viewCenter.y -= dy / zoom
@@ -262,6 +270,20 @@ struct SchematicCanvasView: View {
                 inlineTrialError = nil
             }
         }
+        .onChange(of: store.snapshot?.document.generation) { _, _ in
+            inlineEditorPartID = nil
+            heldButtonID = nil
+        }
+        .onChange(of: store.snapshot?.activeSheet) { _, _ in
+            inlineEditorPartID = nil
+            heldButtonID = nil
+        }
+        .onDisappear {
+            if let btnID = heldButtonID {
+                heldButtonID = nil
+                Task { await store.runCommand("button.set", params: ["id": .string(btnID), "pressed": .bool(false)], silentError: true) }
+            }
+        }
     }
 
     // MARK: - Top Toolbars
@@ -274,14 +296,17 @@ struct SchematicCanvasView: View {
                     toolButton(label: "Select", icon: "cursorarrow", active: store.activeTool == .select, shortcut: "V") {
                         store.activeTool = .select
                         store.wireStartPin = nil
+                        store.armedRealPart = nil
                     }
                     toolButton(label: "Wire", icon: "point.topleft.down.to.point.bottomright.curvepath", active: store.activeTool == .wire, shortcut: "W") {
                         store.activeTool = .wire
                         store.wireStartPin = nil
+                        store.armedRealPart = nil
                     }
                     toolButton(label: "Pan", icon: "hand.raised", active: store.activeTool == .pan, shortcut: "H") {
                         store.activeTool = .pan
                         store.wireStartPin = nil
+                        store.armedRealPart = nil
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -829,6 +854,10 @@ struct SchematicCanvasView: View {
                         }
                     }
                     .onChange(of: inlineEditorSliderT) { _, newT in
+                        if suppressInlineSliderSync {
+                            suppressInlineSliderSync = false
+                            return
+                        }
                         let val = InlineValueSliderMath.value(forNormalized: newT, base: inlineEditorBaseValue)
                         let formatted = InlineValueSliderMath.commandString(value: val, unit: inlineEditorUnit)
                         inlineEditorText = formatted
@@ -867,7 +896,10 @@ struct SchematicCanvasView: View {
         let unit = comp?.unit ?? part.unit ?? ""
         inlineEditorBaseValue = base
         inlineEditorUnit = unit
-        inlineEditorSliderT = 0
+        if inlineEditorSliderT != 0 {
+            suppressInlineSliderSync = true
+            inlineEditorSliderT = 0
+        }
         inlineEditorText = part.valueText ?? InlineValueSliderMath.commandString(value: base, unit: unit)
         inlineEditorPartID = part.id
         store.selectObject(part.id)
@@ -894,7 +926,10 @@ struct SchematicCanvasView: View {
         let current = InlineValueSliderMath.value(forNormalized: inlineEditorSliderT, base: inlineEditorBaseValue)
         let next = InlineValueSliderMath.roundSignificant(max(1e-12, current * factor), digits: 3)
         inlineEditorBaseValue = next
-        inlineEditorSliderT = 0
+        if inlineEditorSliderT != 0 {
+            suppressInlineSliderSync = true
+            inlineEditorSliderT = 0
+        }
         let formatted = InlineValueSliderMath.commandString(value: next, unit: inlineEditorUnit)
         inlineEditorText = formatted
         Task {
@@ -1107,6 +1142,7 @@ struct SchematicCanvasView: View {
     private func runBannerTrial(signature: String) {
         inlineTrialLoading = true
         inlineTrialError = nil
+        inlineTrialResponse = nil
         inlineTrialSignature = signature
         Task {
             defer { inlineTrialLoading = false }
@@ -1135,7 +1171,7 @@ struct SchematicCanvasView: View {
 
     @ViewBuilder
     private var canvasContextMenu: some View {
-        if let part = contextTargetPart ?? store.selectedScenePart {
+        if let part = contextTargetPart {
             Text("\(part.id) — \(part.name)")
             Divider()
             Button("Rotate 90° (R)") { store.rotateSelected() }
@@ -1191,11 +1227,10 @@ struct SchematicCanvasView: View {
             Text("Wire \(wire.id)")
             Divider()
             Button("Insert Junction") {
-                let mid = wire.points[wire.points.count / 2]
+                // Omit position so ELab automatically chooses a guaranteed-valid interior grid point even on 2-point straight wires
                 Task {
                     await store.runCommand("wire.junction.insert", params: [
-                        "wire_ids": .array([.string(wire.id)]),
-                        "position": .object(["x": .number((mid.x / 10).rounded() * 10), "y": .number((mid.y / 10).rounded() * 10)])
+                        "wire_ids": .array([.string(wire.id)])
                     ])
                 }
             }
@@ -1324,10 +1359,12 @@ struct SchematicCanvasView: View {
 
     private func hitTestPort(world: CGPoint) -> ScenePort? {
         guard let ports = store.scene?.ports else { return nil }
+        let invZoom = 1.0 / max(0.2, Double(zoom))
         for port in ports {
-            let width = Double(max(64, 20 + port.name.count * 8))
+            let width = Double(max(64, 20 + port.name.count * 8)) * invZoom
+            let halfH = 14.0 * invZoom
             let left = port.side >= 0 ? port.x : port.x - width
-            if world.x >= left && world.x <= left + width && abs(world.y - port.y) <= 14 {
+            if world.x >= left && world.x <= left + width && abs(world.y - port.y) <= halfH {
                 return port
             }
         }
@@ -1336,9 +1373,11 @@ struct SchematicCanvasView: View {
 
     private func hitTestPinnedReading(world: CGPoint) -> PinnedReading? {
         guard let pins = store.snapshot?.pinnedReadings else { return nil }
+        let invZoom = 1.0 / max(0.2, Double(zoom))
         for pin in pins {
             let p = pin.definition.position
-            if world.x >= p.x - 6 && world.x <= p.x + 150 && world.y >= p.y - 18 && world.y <= p.y + 22 {
+            if world.x >= p.x - 6 * invZoom && world.x <= p.x + 150 * invZoom
+                && world.y >= p.y - 18 * invZoom && world.y <= p.y + 22 * invZoom {
                 return pin
             }
         }
@@ -1396,8 +1435,8 @@ struct SchematicCanvasView: View {
                     return
                 }
 
-                // Tactile momentary pushbutton press-and-hold when already selected!
-                if movedPx <= 3 && heldButtonID == nil && draggingPartIDs.isEmpty {
+                // Option-press momentary pushbutton hold (normal click pulses via button.click; drag moves the part cleanly!)
+                if movedPx <= 3 && heldButtonID == nil && draggingPartIDs.isEmpty && NSEvent.modifierFlags.contains(.option) {
                     if let part = hitTestPart(world: startWorld),
                        (part.kind == "pushbutton" || part.kind == "bouncing-pushbutton"),
                        store.snapshot?.selected == part.id {
@@ -1406,7 +1445,15 @@ struct SchematicCanvasView: View {
                         return
                     }
                 }
-                if heldButtonID != nil { return }
+                if heldButtonID != nil {
+                    if movedPx > 3 {
+                        let btnID = heldButtonID!
+                        heldButtonID = nil
+                        Task { await store.runCommand("button.set", params: ["id": .string(btnID), "pressed": .bool(false)], silentError: true) }
+                    } else {
+                        return
+                    }
+                }
 
                 // Select tool drag handling
                 if movedPx > 3 {
@@ -1419,7 +1466,9 @@ struct SchematicCanvasView: View {
                             // Dragging directly from a pin starts an intuitive wire!
                             store.wireStartPin = pin.ref
                         } else if let part = hitTestPart(world: startWorld) {
-                            let ids = store.selectedIDs.contains(part.id) ? Array(store.selectedIDs) : [part.id]
+                            let ids = store.selectedIDs.contains(part.id)
+                                ? [part.id] + store.selectedIDs.filter { $0 != part.id }.sorted()
+                                : [part.id]
                             if !store.selectedIDs.contains(part.id) {
                                 store.selectObject(part.id)
                             }
@@ -1559,8 +1608,10 @@ struct SchematicCanvasView: View {
                             }
                         }
                         store.selectedIDs = hit
-                        if let first = hit.first {
+                        if let first = hit.sorted().first {
                             Task { await store.runCommand("component.select", params: ["id": .string(first)], silentError: true) }
+                        } else {
+                            store.selectObject("")
                         }
                     }
                     return
@@ -1611,6 +1662,15 @@ struct SchematicCanvasView: View {
                             } else {
                                 store.selectedIDs.insert(part.id)
                             }
+                            if store.selectedIDs.isEmpty {
+                                store.selectObject("")
+                            } else if let sel = store.snapshot?.selected, !store.selectedIDs.contains(sel),
+                                      let nextID = store.selectedIDs.sorted().first {
+                                Task { await store.runCommand("component.select", params: ["id": .string(nextID)], silentError: true) }
+                            } else if store.snapshot?.selected == nil || store.snapshot?.selected?.isEmpty == true,
+                                      let nextID = store.selectedIDs.sorted().first {
+                                Task { await store.runCommand("component.select", params: ["id": .string(nextID)], silentError: true) }
+                            }
                         } else {
                             // Direct tactile toggle when clicking an already-selected switch or button!
                             if store.snapshot?.selected == part.id {
@@ -1639,11 +1699,9 @@ struct SchematicCanvasView: View {
     private func handleDoubleClick() {
         guard let world = hoverWorldPoint else { return }
         if let part = hitTestPart(world: world) {
-            if part.kind == "switch" {
-                let closed = part.switchClosed ?? false
-                Task { await store.runCommand("switch.set", params: ["id": .string(part.id), "closed": .bool(!closed)]) }
-            } else if part.kind == "pushbutton" || part.kind == "bouncing-pushbutton" {
-                Task { await store.runCommand("button.click", params: ["id": .string(part.id)]) }
+            if part.kind == "switch" || part.kind == "pushbutton" || part.kind == "bouncing-pushbutton" {
+                // Single-click on selected switch/button already owns toggling; avoid double-toggle race
+                return
             } else if part.unit != nil && !(part.unit?.isEmpty ?? true) && part.block == nil {
                 openInlineEditor(for: part)
             }
@@ -2037,16 +2095,16 @@ struct SchematicCanvasView: View {
                 }
             }
 
-            // Internal symbol labels (+, -, G, D, S, etc.)
+            // Internal symbol labels (+, -, G, D, S, etc.) — ELab emits part.labels in WORLD coordinates (already rotated & translated!)
             if let internalLabels = part.labels {
                 let fontSize = (store.largeSchematicLabels ? 11.5 : 9.5) * zoom
                 if fontSize >= 6 {
                     for lbl in internalLabels {
-                        let local = CGPoint(x: lbl.x, y: lbl.y).applying(partTransform)
+                        let screenPt = worldToScreen(CGPoint(x: lbl.x + dx, y: lbl.y + dy), size: size)
                         let text = Text(lbl.text)
                             .font(.system(size: fontSize, weight: .semibold, design: .monospaced))
                             .foregroundStyle(palette.schematicValue)
-                        context.draw(text, at: local, anchor: .center)
+                        context.draw(text, at: screenPt, anchor: .center)
                     }
                 }
             }
@@ -2328,22 +2386,32 @@ struct SchematicCanvasView: View {
     }
 }
 
+/// Per-canvas drop session state so concurrent/rapid drag callbacks can never leak ghosts across windows or fast drops.
+@MainActor
+private final class PartCanvasDropSession {
+    var activeDragKind: String?
+    var token: UInt64 = 0
+}
+
 /// Real-time DropDelegate for dragging components from the Parts Sidebar directly onto the schematic canvas.
 private struct PartCanvasDropDelegate: DropDelegate {
+    let session: PartCanvasDropSession
     let canvasSize: CGSize
     let screenToWorld: (CGPoint) -> CGPoint
     let onUpdate: (String, CGPoint) -> Void
     let onExit: () -> Void
     let onPerform: (String, CGPoint) -> Void
 
-    private static var activeDragKind: String? = nil
-
     func dropEntered(info: DropInfo) {
-        Self.activeDragKind = nil
+        session.token &+= 1
+        let tok = session.token
+        session.activeDragKind = nil
+        let loc = info.location
         extractKind(from: info) { kind in
-            Self.activeDragKind = kind
+            guard session.token == tok else { return }
+            session.activeDragKind = kind
             if let kind {
-                onUpdate(kind, screenToWorld(info.location))
+                onUpdate(kind, screenToWorld(loc))
             } else {
                 onExit()
             }
@@ -2351,23 +2419,31 @@ private struct PartCanvasDropDelegate: DropDelegate {
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        if let kind = Self.activeDragKind {
+        if let kind = session.activeDragKind {
             onUpdate(kind, screenToWorld(info.location))
+            return DropProposal(operation: .copy)
+        }
+        // Allow fast drops while async itemProvider load is still in flight
+        if info.hasItemsConforming(to: [.plainText]) {
             return DropProposal(operation: .copy)
         }
         return DropProposal(operation: .forbidden)
     }
 
     func dropExited(info: DropInfo) {
-        Self.activeDragKind = nil
+        session.token &+= 1
+        session.activeDragKind = nil
         onExit()
     }
 
     func performDrop(info: DropInfo) -> Bool {
         let loc = info.location
         let worldPt = screenToWorld(loc)
-        Self.activeDragKind = nil
+        session.token &+= 1
+        let tok = session.token
+        session.activeDragKind = nil
         extractKind(from: info) { kind in
+            guard session.token == tok else { return }
             if let kind {
                 onPerform(kind, worldPt)
             } else {

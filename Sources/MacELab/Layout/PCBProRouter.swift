@@ -334,7 +334,7 @@ enum PCBAStarRouter {
         clean.traces = []
         clean.vias = []
 
-        let baseAirwires = PCBAutoLayoutEngine.computeRatsnest(layout: clean, snapshot: snap, precomputedNetInfo: netInfo)
+        let baseAirwires = PCBAutoLayoutEngine.computeRatsnest(layout: clean, snapshot: snap, precomputedNetInfo: netInfo, ignoreGroundPourSMD: true)
         guard !baseAirwires.isEmpty else { return clean }
 
         // Build parallel-bus ordering map so bus ribbons (e.g. q0..q3, a..g) route coherently in pin order!
@@ -481,8 +481,8 @@ enum PCBAStarRouter {
             result = meandered
         }
 
-        result = addSMDFanoutVias(result, snapshot: snapshot, netInfo: netInfo, padIndex: padIndex)
-        result = addParallelPowerVias(result, snapshot: snapshot, netInfo: netInfo, padIndex: padIndex)
+        result = addSMDFanoutVias(result, snapshot: snapshot, netInfo: netInfo, topo: topo, padIndex: padIndex)
+        result = addParallelPowerVias(result, snapshot: snapshot, netInfo: netInfo, topo: topo, padIndex: padIndex)
         result.powerZones = computeSplitPowerZones(layout: result, snapshot: snapshot, netInfo: netInfo, topo: topo)
         result.optimizationSummary = PCBOptimizationSummary(
             candidatesEvaluated: result.optimizationSummary?.candidatesEvaluated ?? 1,
@@ -898,10 +898,11 @@ enum PCBAStarRouter {
             // Searching from `wire.to` -> ANY cell in `treeCopper == nid` yields a true Steiner T-junction tree!
             let (fx, fy) = toCell(wire.from)
             let (sx, sy) = toCell(wire.to)
-            if sx == fx && sy == fy { continue }
+            let fromMask = ws.padLayerMask[fy * gw + fx]
+            let startMask = ws.padLayerMask[sy * gw + sx]
+            if sx == fx && sy == fy && (fromMask & startMask) != 0 { continue }
 
             // Ensure `wire.from` is stamped into `treeCopper` ONLY on its physically accessible pad layers (respects Front/Back SMD!)
-            let fromMask = ws.padLayerMask[fy * gw + fx]
             for ly in 0..<numLayers {
                 guard (fromMask & UInt8(1 << ly)) != 0 else { continue }
                 let fIdx = ly * layerSize + fy * gw + fx
@@ -926,7 +927,6 @@ enum PCBAStarRouter {
             ws.heap.items.removeAll(keepingCapacity: true)
 
             // Start from `wire.to` ONLY on layers physically accessible at that pad (Front SMD -> F.Cu, Back SMD -> B.Cu, THT -> all)
-            let startMask = ws.padLayerMask[sy * gw + sx]
             for startLayer in 0..<numLayers {
                 guard (startMask & UInt8(1 << startLayer)) != 0 else { continue }
                 let st = startLayer * layerSize + sy * gw + sx
@@ -1187,6 +1187,7 @@ enum PCBAStarRouter {
                         let wideViaR = next.designRules.minViaOuterMM * 0.5 + maxRoutedWidthMM * 0.5 + next.designRules.minClearanceMM + cellMM * 0.55
                         markDisc(cxMM: viaPt.x, cyMM: viaPt.y, radiusMM: sigViaR, layer: nil, value: nid, into: &ws.owner)
                         markDisc(cxMM: viaPt.x, cyMM: viaPt.y, radiusMM: wideViaR, layer: nil, value: nid, into: &ws.wideOwner)
+                        restorePadCenters()
                         let (vgx, vgy) = toCell(viaPt)
                         for vly in 0..<numLayers { ws.treeCopper[vly * layerSize + vgy * gw + vgx] = nid }
                         runLayer = ly
@@ -1232,9 +1233,30 @@ enum PCBAStarRouter {
                         }
                     }
                 }
-                let fallbackLayer: PCBLayer = (startMask & UInt8(1 << 0)) != 0 ? .frontCopper : .backCopper
-                next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: fallbackLayer, widthMM: widthMM, points: segs))
-                traceSeq += 1
+                let sharedMask = startMask & fromMask
+                if sharedMask != 0 {
+                    let fallbackLayer: PCBLayer = (sharedMask & UInt8(1 << 0)) != 0 ? .frontCopper : .backCopper
+                    next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: fallbackLayer, widthMM: widthMM, points: segs))
+                    traceSeq += 1
+                } else {
+                    // Opposite-side SMD pads: bridge with a midpoint via so connectivity stays physically valid
+                    let midPt = PCBPointMM(x: (wire.from.x + wire.to.x) * 0.5, y: (wire.from.y + wire.to.y) * 0.5)
+                    let fromLayer: PCBLayer = (fromMask & UInt8(1 << 0)) != 0 ? .frontCopper : .backCopper
+                    let toLayer: PCBLayer = (startMask & UInt8(1 << 0)) != 0 ? .frontCopper : .backCopper
+                    next.vias.append(PCBVia(
+                        id: "V\(viaSeq)",
+                        netID: wire.netID,
+                        xMM: midPt.x,
+                        yMM: midPt.y,
+                        drillMM: next.designRules.minViaDrillMM,
+                        outerMM: next.designRules.minViaOuterMM
+                    ))
+                    viaSeq += 1
+                    next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: fromLayer, widthMM: widthMM, points: PCB45Miter.segments(from: wire.from, to: midPt, horizontalFirst: true)))
+                    traceSeq += 1
+                    next.traces.append(PCBTrace(id: "T\(traceSeq)", netID: wire.netID, layer: toLayer, widthMM: widthMM, points: PCB45Miter.segments(from: midPt, to: wire.to, horizontalFirst: true)))
+                    traceSeq += 1
+                }
             }
         }
 
@@ -1405,6 +1427,33 @@ enum PCBAStarRouter {
                             }
                         }
                     }
+                }
+            }
+            let viaPadReq = vRad + minClearance
+            for pad in allPadInfos where pad.netID != via.netID {
+                let reach = max(pad.hw, pad.hh) + viaPadReq
+                if abs(pad.pt.x - vp.x) > reach || abs(pad.pt.y - vp.y) > reach { continue }
+                if PhysicalNetlistHelper.segmentToPadEdgeDistance(
+                    a: vp, b: vp, padPt: pad.pt, hw: pad.hw, hh: pad.hh, isSMD: pad.isSMD
+                ) < viaPadReq {
+                    clearanceViolationCount += 1
+                    violatingNets.insert(via.netID)
+                    let stepExtra = pad.isSMD ? 0.08 : 0.35
+                    let maxExtra = pad.isSMD ? 0.16 : 1.20
+                    padExtraMarginMM[pad.key] = min(maxExtra, (padExtraMarginMM[pad.key] ?? 0.0) + stepExtra)
+                    let (vgx, vgy) = toCell(vp)
+                    for ly in 0..<numLayers {
+                        for dy in -2...2 {
+                            let ny = vgy + dy
+                            guard ny >= 0 && ny < gh else { continue }
+                            for dx in -2...2 {
+                                let nx = vgx + dx
+                                guard nx >= 0 && nx < gw else { continue }
+                                ws.histCost[ly * layerSize + ny * gw + nx] += 2.8
+                            }
+                        }
+                    }
+                    break
                 }
             }
         }
@@ -1706,6 +1755,7 @@ enum PCBAStarRouter {
         _ layout: PCBLayout,
         snapshot: WorkbenchSnapshot,
         netInfo: PhysicalNetInfo,
+        topo: PCBTopologyPlan,
         padIndex: [PCB45Miter.IndexedPad]
     ) -> PCBLayout {
         guard layout.groundPourEnabled, let gndNet = netInfo.groundNetID else {
@@ -1718,6 +1768,7 @@ enum PCBAStarRouter {
         let viaOuter = result.designRules.minViaOuterMM
         let minClear = result.designRules.minClearanceMM
         let mountCorners = result.mountingHoleCenters
+        let isoMidX = result.widthMM * 0.5
 
         var viaSeq = result.vias.count + 1
         var traceSeq = result.traces.count + 1
@@ -1745,29 +1796,50 @@ enum PCBAStarRouter {
                 }
                 if alreadyRouted { continue }
 
-                // If a nearby GND via exists within 2.4 mm, try connecting a clean copper stub to it first
-                if let nearVia = result.vias
-                    .filter({ $0.netID == gndNet && hypot($0.xMM - padPt.x, $0.yMM - padPt.y) < 2.4 })
-                    .min(by: { hypot($0.xMM - padPt.x, $0.yMM - padPt.y) < hypot($1.xMM - padPt.x, $1.yMM - padPt.y) }) {
-                    let stub = [padPt, PCBPointMM(x: nearVia.xMM, y: nearVia.yMM)]
-                    if !PCB45Miter.hasClearanceConflict(points: stub, layer: targetLayer, widthMM: stubWidth, netID: gndNet, layout: result, snapshot: snapshot, padIndex: padIndex) {
-                        result.traces.append(PCBTrace(id: "TF\(traceSeq)", netID: gndNet, layer: targetLayer, widthMM: stubWidth, points: stub))
+                // 1. Try connecting cleanly to any nearby GND via (up to 5.5 mm) via straight or 45°-mitered stub
+                var connected = false
+                let nearVias = result.vias
+                    .filter { $0.netID == gndNet && hypot($0.xMM - padPt.x, $0.yMM - padPt.y) < 5.5 }
+                    .sorted { hypot($0.xMM - padPt.x, $0.yMM - padPt.y) < hypot($1.xMM - padPt.x, $1.yMM - padPt.y) }
+                for nearVia in nearVias.prefix(4) {
+                    let vPt = PCBPointMM(x: nearVia.xMM, y: nearVia.yMM)
+                    let crossesMoat = topo.hasIsolationBarrier && ((padPt.x - isoMidX) * (vPt.x - isoMidX) <= 0)
+                    guard !crossesMoat else { continue }
+                    let stubOptions: [[PCBPointMM]] = [
+                        [padPt, vPt],
+                        PCB45Miter.segments(from: padPt, to: vPt, horizontalFirst: true),
+                        PCB45Miter.segments(from: padPt, to: vPt, horizontalFirst: false)
+                    ]
+                    if let clearStub = stubOptions.first(where: {
+                        !PCB45Miter.hasClearanceConflict(points: $0, layer: targetLayer, widthMM: stubWidth, netID: gndNet, layout: result, snapshot: snapshot, padIndex: padIndex)
+                    }) {
+                        result.traces.append(PCBTrace(id: "TF\(traceSeq)", netID: gndNet, layer: targetLayer, widthMM: stubWidth, points: clearStub))
                         traceSeq += 1
-                        continue
+                        connected = true
+                        break
                     }
                 }
+                if connected { continue }
+
+                // 2. Try dropping a dedicated dogbone fanout via into the solid GND plane around the pad
                 let outX = padPt.x >= pl.xMM ? 1.0 : -1.0
                 let outY = padPt.y >= pl.yMM ? 1.0 : -1.0
                 let candidates: [(Double, Double)] = [
-                    (0, outY * 1.35), (outX * 1.35, 0), (outX * 1.15, outY * 1.15),
-                    (0, -outY * 1.35), (-outX * 1.35, 0), (0, outY * 1.90), (outX * 1.90, 0)
+                    (0, outY * 1.25), (outX * 1.25, 0), (outX * 1.05, outY * 1.05),
+                    (0, -outY * 1.25), (-outX * 1.25, 0), (outX * 1.05, -outY * 1.05), (-outX * 1.05, outY * 1.05), (-outX * 1.05, -outY * 1.05),
+                    (0, outY * 1.85), (outX * 1.85, 0), (0, -outY * 1.85), (-outX * 1.85, 0),
+                    (outX * 1.65, outY * 1.65), (outX * 1.65, -outY * 1.65), (-outX * 1.65, outY * 1.65), (-outX * 1.65, -outY * 1.65),
+                    (outX * 2.50, 0), (0, outY * 2.50), (-outX * 2.50, 0), (0, -outY * 2.50),
+                    (outX * 2.30, outY * 2.30), (outX * 2.30, -outY * 2.30), (-outX * 2.30, outY * 2.30), (-outX * 2.30, -outY * 2.30),
+                    (outX * 3.30, 0), (0, outY * 3.30), (-outX * 3.30, 0), (0, -outY * 3.30)
                 ]
                 for (dx, dy) in candidates {
                     let vx = padPt.x + dx, vy = padPt.y + dy
                     let vPt = PCBPointMM(x: vx, y: vy)
                     if vx < edgeMargin || vx > result.widthMM - edgeMargin || vy < edgeMargin || vy > result.heightMM - edgeMargin { continue }
+                    if topo.hasIsolationBarrier && abs(vx - isoMidX) < 3.8 { continue }
                     if mountCorners.contains(where: { hypot(vx - $0.x, vy - $0.y) < 3.4 }) { continue }
-                    if result.vias.contains(where: { hypot($0.xMM - vx, $0.yMM - vy) < viaOuter + minClear + 0.15 }) { continue }
+                    if result.vias.contains(where: { hypot($0.xMM - vx, $0.yMM - vy) < ($0.outerMM + viaOuter) * 0.5 + minClear + 0.15 }) { continue }
                     // Verify via clears ALL non-GND pads and traces on ALL layers!
                     var blocked = false
                     let padReqBase = viaOuter * 0.5 + minClear + 0.10
@@ -1790,13 +1862,100 @@ enum PCBAStarRouter {
                     }
                     if blocked { continue }
 
-                    let stub = [padPt, vPt]
-                    if !PCB45Miter.hasClearanceConflict(points: stub, layer: targetLayer, widthMM: stubWidth, netID: gndNet, layout: result, snapshot: snapshot, padIndex: padIndex) {
+                    let stubOptions: [[PCBPointMM]] = [
+                        [padPt, vPt],
+                        PCB45Miter.segments(from: padPt, to: vPt, horizontalFirst: true),
+                        PCB45Miter.segments(from: padPt, to: vPt, horizontalFirst: false)
+                    ]
+                    if let clearStub = stubOptions.first(where: {
+                        !PCB45Miter.hasClearanceConflict(points: $0, layer: targetLayer, widthMM: stubWidth, netID: gndNet, layout: result, snapshot: snapshot, padIndex: padIndex)
+                    }) {
                         result.vias.append(PCBVia(id: "VF\(viaSeq)", netID: gndNet, xMM: vx, yMM: vy, drillMM: viaDrill, outerMM: viaOuter, purpose: .fanout))
                         viaSeq += 1
-                        result.traces.append(PCBTrace(id: "TF\(traceSeq)", netID: gndNet, layer: targetLayer, widthMM: stubWidth, points: stub))
+                        result.traces.append(PCBTrace(id: "TF\(traceSeq)", netID: gndNet, layer: targetLayer, widthMM: stubWidth, points: clearStub))
                         traceSeq += 1
+                        connected = true
                         break
+                    }
+                }
+                if connected { continue }
+
+                // 3. Fallback: bridge cleanly to any nearby THT GND pad (within 10 mm) or spiral-scan a wider fanout via ring (up to 6.5 mm)
+                let gndPads = padIndex
+                    .filter { $0.netID == gndNet && !$0.isSMD && hypot($0.pt.x - padPt.x, $0.pt.y - padPt.y) < 10.0 }
+                    .sorted { hypot($0.pt.x - padPt.x, $0.pt.y - padPt.y) < hypot($1.pt.x - padPt.x, $1.pt.y - padPt.y) }
+                for gp in gndPads.prefix(4) {
+                    let crossesMoat = topo.hasIsolationBarrier && ((padPt.x - isoMidX) * (gp.pt.x - isoMidX) <= 0)
+                    guard !crossesMoat else { continue }
+                    let stubOptions: [[PCBPointMM]] = [
+                        [padPt, gp.pt],
+                        PCB45Miter.segments(from: padPt, to: gp.pt, horizontalFirst: true),
+                        PCB45Miter.segments(from: padPt, to: gp.pt, horizontalFirst: false)
+                    ]
+                    if let clearStub = stubOptions.first(where: {
+                        !PCB45Miter.hasClearanceConflict(points: $0, layer: targetLayer, widthMM: stubWidth, netID: gndNet, layout: result, snapshot: snapshot, padIndex: padIndex)
+                    }) {
+                        result.traces.append(PCBTrace(id: "TF\(traceSeq)", netID: gndNet, layer: targetLayer, widthMM: stubWidth, points: clearStub))
+                        traceSeq += 1
+                        connected = true
+                        break
+                    }
+                }
+                if connected { continue }
+
+                // 4. Spiral fine-grid fanout search (0.635 mm grid up to 6.35 mm) with straight-out IC pin escape
+                let padReqBase = viaOuter * 0.5 + minClear + 0.08
+                let escapeDirX = abs(padPt.x - pl.xMM) >= abs(padPt.y - pl.yMM) ? outX : 0.0
+                let escapeDirY = abs(padPt.x - pl.xMM) >= abs(padPt.y - pl.yMM) ? 0.0 : outY
+                let escapePt = PCBPointMM(x: padPt.x + escapeDirX * 1.1, y: padPt.y + escapeDirY * 1.1)
+                spiralSearch: for ring in 2...10 {
+                    let stepMM = 0.635
+                    for gy in -ring...ring {
+                        for gx in -ring...ring where abs(gx) == ring || abs(gy) == ring {
+                            let vx = padPt.x + Double(gx) * stepMM
+                            let vy = padPt.y + Double(gy) * stepMM
+                            let vPt = PCBPointMM(x: vx, y: vy)
+                            if vx < edgeMargin || vx > result.widthMM - edgeMargin || vy < edgeMargin || vy > result.heightMM - edgeMargin { continue }
+                            if topo.hasIsolationBarrier && abs(vx - isoMidX) < 3.8 { continue }
+                            if mountCorners.contains(where: { hypot(vx - $0.x, vy - $0.y) < 3.4 }) { continue }
+                            if result.vias.contains(where: { hypot($0.xMM - vx, $0.yMM - vy) < ($0.outerMM + viaOuter) * 0.5 + minClear + 0.12 }) { continue }
+                            var blocked = false
+                            for other in padIndex where other.netID != gndNet {
+                                let reach = other.maxHalf + padReqBase
+                                if abs(other.pt.x - vx) > reach || abs(other.pt.y - vy) > reach { continue }
+                                if PhysicalNetlistHelper.segmentToPadEdgeDistance(a: vPt, b: vPt, padPt: other.pt, hw: other.hw, hh: other.hh, isSMD: other.isSMD) < padReqBase {
+                                    blocked = true; break
+                                }
+                            }
+                            if blocked { continue }
+                            for tr in result.traces where tr.netID != gndNet && tr.points.count >= 2 {
+                                let req = viaOuter * 0.5 + tr.widthMM * 0.5 + minClear + 0.08
+                                for k in 0..<(tr.points.count - 1) {
+                                    if PCBAutoLayoutEngine.distToSegment(p: vPt, a: tr.points[k], b: tr.points[k + 1]) < req {
+                                        blocked = true; break
+                                    }
+                                }
+                                if blocked { break }
+                            }
+                            if blocked { continue }
+
+                            let stubOptions: [[PCBPointMM]] = [
+                                [padPt, vPt],
+                                PCB45Miter.segments(from: padPt, to: vPt, horizontalFirst: true),
+                                PCB45Miter.segments(from: padPt, to: vPt, horizontalFirst: false),
+                                [padPt] + PCB45Miter.segments(from: escapePt, to: vPt, horizontalFirst: true),
+                                [padPt] + PCB45Miter.segments(from: escapePt, to: vPt, horizontalFirst: false)
+                            ]
+                            if let clearStub = stubOptions.first(where: {
+                                !PCB45Miter.hasClearanceConflict(points: $0, layer: targetLayer, widthMM: stubWidth, netID: gndNet, layout: result, snapshot: snapshot, padIndex: padIndex)
+                            }) {
+                                result.vias.append(PCBVia(id: "VF\(viaSeq)", netID: gndNet, xMM: vx, yMM: vy, drillMM: viaDrill, outerMM: viaOuter, purpose: .fanout))
+                                viaSeq += 1
+                                result.traces.append(PCBTrace(id: "TF\(traceSeq)", netID: gndNet, layer: targetLayer, widthMM: stubWidth, points: clearStub))
+                                traceSeq += 1
+                                break spiralSearch
+                            }
+                        }
                     }
                 }
             }
@@ -1808,12 +1967,14 @@ enum PCBAStarRouter {
         _ layout: PCBLayout,
         snapshot: WorkbenchSnapshot,
         netInfo: PhysicalNetInfo,
+        topo: PCBTopologyPlan,
         padIndex: [PCB45Miter.IndexedPad]
     ) -> PCBLayout {
         var result = layout
         let edgeMargin = max(1.5, result.designRules.edgeClearanceMM)
         let minClear = result.designRules.minClearanceMM
         let mountCorners = result.mountingHoleCenters
+        let isoMidX = result.widthMM * 0.5
 
         let existingSignalVias = result.vias.filter { $0.purpose == .signal }
         var viaSeq = result.vias.count + 1
@@ -1840,8 +2001,9 @@ enum PCBAStarRouter {
                 let nx = via.xMM + dx, ny = via.yMM + dy
                 let nPt = PCBPointMM(x: nx, y: ny)
                 if nx < edgeMargin || nx > result.widthMM - edgeMargin || ny < edgeMargin || ny > result.heightMM - edgeMargin { continue }
+                if topo.hasIsolationBarrier && abs(nx - isoMidX) < 3.8 { continue }
                 if mountCorners.contains(where: { hypot(nx - $0.x, ny - $0.y) < 3.4 }) { continue }
-                if result.vias.contains(where: { hypot($0.xMM - nx, $0.yMM - ny) < via.outerMM + minClear + 0.1 }) { continue }
+                if result.vias.contains(where: { hypot($0.xMM - nx, $0.yMM - ny) < ($0.outerMM + via.outerMM) * 0.5 + minClear + 0.15 }) { continue }
 
                 var blocked = false
                 for tr in result.traces where tr.netID != via.netID && tr.points.count >= 2 {
@@ -1975,12 +2137,21 @@ enum PCBAStarRouter {
                 }
                 if hasAnchor { break }
             }
+            var startEndpointOtherLayers: Set<PCBLayer> = []
+            var endEndpointOtherLayers: Set<PCBLayer> = []
             if !hasAnchor {
                 for oIdx in result.traces.indices where oIdx != idxA && oIdx != idxB {
                     let otr = result.traces[oIdx]
                     guard otr.netID == via.netID, let of = otr.points.first, let ol = otr.points.last else { continue }
                     for ep in [of, ol] {
-                        if hypot(ep.x - startPt.x, ep.y - startPt.y) < 0.45 || hypot(ep.x - endPt.x, ep.y - endPt.y) < 0.45 { continue }
+                        if hypot(ep.x - startPt.x, ep.y - startPt.y) < 0.45 {
+                            startEndpointOtherLayers.insert(otr.layer)
+                            continue
+                        }
+                        if hypot(ep.x - endPt.x, ep.y - endPt.y) < 0.45 {
+                            endEndpointOtherLayers.insert(otr.layer)
+                            continue
+                        }
                         if hypot(ep.x - vPt.x, ep.y - vPt.y) < 0.95 { hasAnchor = true; break }
                         for k in 0..<(ptsA.count - 1) {
                             if PCBAutoLayoutEngine.distToSegment(p: ep, a: ptsA[k], b: ptsA[k + 1]) < 0.95 { hasAnchor = true; break }
@@ -1991,6 +2162,11 @@ enum PCBAStarRouter {
                     }
                     if hasAnchor { break }
                 }
+            }
+            func endpointBridgesLayers(_ pt: PCBPointMM) -> Bool {
+                let hasTHT = padIndex.contains { !$0.isSMD && $0.netID == via.netID && hypot($0.pt.x - pt.x, $0.pt.y - pt.y) < 0.55 }
+                if hasTHT { return true }
+                return result.vias.enumerated().contains { $0.offset != vIdx && $0.element.netID == via.netID && hypot($0.element.xMM - pt.x, $0.element.yMM - pt.y) < 0.55 }
             }
             if !hasAnchor {
                 for (oVIdx, oVia) in result.vias.enumerated() where oVIdx != vIdx && oVia.netID == via.netID {
@@ -2013,6 +2189,8 @@ enum PCBAStarRouter {
             var mergedSuccess = false
             for targetLayer in candidateLayers {
                 guard endpointAllowsLayer(startPt, layer: targetLayer) && endpointAllowsLayer(endPt, layer: targetLayer) else { continue }
+                if startEndpointOtherLayers.contains(where: { $0 != targetLayer }) && !endpointBridgesLayers(startPt) { continue }
+                if endEndpointOtherLayers.contains(where: { $0 != targetLayer }) && !endpointBridgesLayers(endPt) { continue }
                 // On 2-layer boards, avoid moving long traces onto B.Cu (would slot the GND plane!)
                 if result.stackup == .twoLayer && targetLayer == .backCopper && hypot(endPt.x - startPt.x, endPt.y - startPt.y) > 22.0 {
                     continue

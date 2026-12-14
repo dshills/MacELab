@@ -40,14 +40,48 @@ struct CommandPaletteSheet: View {
         let required: Bool
     }
 
+    private func resolveRef(_ obj: [String: JSONValue]) -> [String: JSONValue] {
+        var cur = obj
+        var depth = 0
+        while let ref = cur["$ref"]?.stringValue, depth < 6 {
+            depth += 1
+            let direct = store.catalog?.schemas?[ref]?.objectValue
+            let stripped = ref.replacingOccurrences(of: "#/$defs/", with: "")
+                .replacingOccurrences(of: "#/definitions/", with: "")
+            guard let target = direct ?? store.catalog?.schemas?[stripped]?.objectValue else { break }
+            // Preserve outer description if target has none
+            var merged = target
+            if merged["description"] == nil, let desc = cur["description"] {
+                merged["description"] = desc
+            }
+            cur = merged
+        }
+        // Unwrap nullable anyOf/oneOf (e.g. [{"type":"number"}, {"type":"null"}])
+        if cur["type"] == nil, let variants = (cur["anyOf"] ?? cur["oneOf"])?.arrayValue {
+            for variant in variants {
+                guard let vObj = variant.objectValue else { continue }
+                let resolved = resolveRef(vObj)
+                if resolved["type"]?.stringValue != "null" {
+                    var merged = resolved
+                    if merged["description"] == nil, let desc = cur["description"] {
+                        merged["description"] = desc
+                    }
+                    return merged
+                }
+            }
+        }
+        return cur
+    }
+
     private func fields(for command: CapabilitySpec) -> [SchemaField] {
         guard let schema = resolvedSchema(for: command),
               let props = schema["properties"]?.objectValue else { return [] }
         let reqSet = Set((schema["required"]?.arrayValue ?? []).compactMap(\.stringValue))
         return props.keys.sorted().map { key in
-            let prop = props[key]?.objectValue ?? [:]
+            let rawProp = props[key]?.objectValue ?? [:]
+            let prop = resolveRef(rawProp)
             let typeStr = prop["type"]?.stringValue ?? "string"
-            let desc = prop["description"]?.stringValue
+            let desc = rawProp["description"]?.stringValue ?? prop["description"]?.stringValue
             let enums = prop["enum"]?.arrayValue?.compactMap(\.stringValue)
             return SchemaField(
                 id: key,
@@ -61,14 +95,9 @@ struct CommandPaletteSheet: View {
     }
 
     private func resolvedSchema(for command: CapabilitySpec) -> [String: JSONValue]? {
-        let raw = command.paramsSchema ?? command.params
+        let raw = command.inputSchema ?? command.paramsSchema ?? command.params
         guard let obj = raw?.objectValue else { return nil }
-        if let ref = obj["$ref"]?.stringValue {
-            let refName = ref.replacingOccurrences(of: "#/$defs/", with: "")
-                .replacingOccurrences(of: "#/definitions/", with: "")
-            return store.catalog?.schemas?[refName]?.objectValue
-        }
-        return obj
+        return resolveRef(obj)
     }
 
     var body: some View {
@@ -256,7 +285,25 @@ struct CommandPaletteSheet: View {
         if let recID = store.snapshot?.recording?.id, !recID.isEmpty, commandID.hasPrefix("recording.") {
             fieldValues["id"] = recID
         }
-        rawJSONText = fieldValues.isEmpty ? "{}" : "{\n  \"id\": \"\(fieldValues["id"] ?? "")\"\n}"
+        let cmd = commands.first(where: { $0.id == commandID }) ?? store.catalog?.commands.first(where: { $0.id == commandID })
+        let schemaProps = cmd.flatMap { resolvedSchema(for: $0)?["properties"]?.objectValue } ?? [:]
+        var jsonPrefill: [String: String] = [:]
+        if schemaProps["id"] != nil, let idVal = fieldValues["id"], !idVal.isEmpty {
+            jsonPrefill["id"] = idVal
+        } else if schemaProps["component_id"] != nil, let cidVal = fieldValues["component_id"], !cidVal.isEmpty {
+            jsonPrefill["component_id"] = cidVal
+        }
+        if jsonPrefill.isEmpty {
+            rawJSONText = "{}"
+        } else {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(jsonPrefill), let str = String(data: data, encoding: .utf8) {
+                rawJSONText = str
+            } else {
+                rawJSONText = "{}"
+            }
+        }
     }
 
     private func execute(_ cmd: CapabilitySpec) {

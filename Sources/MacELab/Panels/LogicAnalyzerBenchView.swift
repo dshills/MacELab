@@ -117,7 +117,7 @@ enum LogicAnalyzerEngine {
     /// Digitizes an analog voltage `ScopeTrace` using Schmitt-trigger hysteresis and computes
     /// frequency, period, duty cycle, pulse widths, and narrow glitch detection.
     static func digitize(trace: ScopeTrace, family: LogicFamilyPreset) -> LogicChannelResult {
-        let pts = trace.points
+        let pts = trace.points.filter { $0.timeS.isFinite && $0.value.isFinite }
         guard !pts.isEmpty else {
             return LogicChannelResult(
                 id: trace.probe.id, label: trace.probe.label, segments: [], edges: [],
@@ -199,11 +199,13 @@ enum LogicAnalyzerEngine {
         }
         let sortedPeriods = periods.sorted()
         let medianPeriod: Double? = sortedPeriods.isEmpty ? nil : sortedPeriods[sortedPeriods.count / 2]
-        let avgPeriod: Double? = periods.isEmpty ? nil : (periods.reduce(0, +) / Double(periods.count))
-        let freqHz: Double? = avgPeriod.flatMap { $0 > 1e-12 ? 1.0 / $0 : nil }
+        // Filter out narrow bounce/glitch intervals (< 25% of median) before averaging period
+        let cleanPeriods = medianPeriod.map { mp in periods.filter { $0 >= mp * 0.25 } } ?? periods
+        let avgPeriod: Double? = cleanPeriods.isEmpty ? medianPeriod : (cleanPeriods.reduce(0, +) / Double(cleanPeriods.count))
+        let freqHz: Double? = (medianPeriod ?? avgPeriod).flatMap { $0 > 1e-12 ? 1.0 / $0 : nil }
 
-        // Complete interior HIGH / LOW pulse durations
-        let interior = rawSegments.count > 2 ? Array(rawSegments.dropFirst().dropLast()) : rawSegments
+        // Complete interior HIGH / LOW pulse durations only when complete pulses exist (>2 segments)
+        let interior = rawSegments.count > 2 ? Array(rawSegments.dropFirst().dropLast()) : []
         let highDurs = interior.filter(\.isHigh).map(\.durationS).filter { $0 > 0 }
         let lowDurs = interior.filter { !$0.isHigh }.map(\.durationS).filter { $0 > 0 }
         let avgHigh: Double? = highDurs.isEmpty ? nil : (highDurs.reduce(0, +) / Double(highDurs.count))
@@ -269,12 +271,19 @@ enum LogicAnalyzerEngine {
         times.append(tMax)
         times.sort()
 
-        // Deduplicate near-simultaneous bus transitions within 0.05% of window
+        // Deduplicate near-simultaneous bus transitions within 0.05% of window, always preserving exact tMax!
         let eps = max(1e-12, (tMax - tMin) * 0.0005)
         var uniqueTimes: [Double] = []
         for t in times {
             if let prev = uniqueTimes.last, abs(t - prev) <= eps { continue }
             uniqueTimes.append(t)
+        }
+        if let last = uniqueTimes.last, last < tMax {
+            if abs(tMax - last) <= eps && uniqueTimes.count >= 2 {
+                uniqueTimes[uniqueTimes.count - 1] = tMax
+            } else {
+                uniqueTimes.append(tMax)
+            }
         }
         guard uniqueTimes.count >= 2 else { return [] }
 
@@ -312,14 +321,19 @@ enum LogicAnalyzerEngine {
         var sampleTimes: [Double] = []
         for ch in channels {
             if let s = ch.segments.first?.startS { sampleTimes.append(s) }
-            for e in ch.edges { sampleTimes.append(e.timeS + 1e-12) }
+            for e in ch.edges { sampleTimes.append(e.timeS) }
             if let e = ch.segments.last?.endS { sampleTimes.append(e) }
         }
+        for b in bus { sampleTimes.append(b.startS) }
         sampleTimes.sort()
+        // When edges fall within 10 ps, keep the LATEST timestamp in the cluster so settled multi-channel bus words are exported!
         var dedup: [Double] = []
         for t in sampleTimes {
-            if let last = dedup.last, abs(t - last) < 1e-11 { continue }
-            dedup.append(t)
+            if let last = dedup.last, abs(t - last) < 1e-11 {
+                dedup[dedup.count - 1] = t
+            } else {
+                dedup.append(t)
+            }
         }
 
         for t in dedup {
@@ -349,7 +363,7 @@ enum LogicAnalyzerEngine {
     /// Recommends up to 6 digital/pulse/timer/LED voltage probes in the circuit for 1-click Logic Analyzer setup.
     static func recommendedDigitalProbeIDs(snapshot: WorkbenchSnapshot?) -> [String] {
         guard let available = snapshot?.scope?.available else { return [] }
-        let compsByID = Dictionary(uniqueKeysWithValues: (snapshot?.components ?? []).map { ($0.id, $0) })
+        let compsByID = Dictionary((snapshot?.components ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
         let voltageProbes = available.filter { $0.unit == "V" }
         let scored: [(id: String, score: Int)] = voltageProbes.map { probe in
@@ -515,7 +529,8 @@ struct LogicAnalyzerBenchView: View {
                             channelRailRow(index: idx, channel: ch, color: color, inBus: inBus)
                         }
                         if !busList.isEmpty {
-                            busRailRow(bitCount: busChannels.count, bus: busList, dom: dom)
+                            let firstBusIdx = chList.firstIndex(where: { !excludedFromBus.contains($0.id) }) ?? 0
+                            busRailRow(bitCount: min(8, busChannels.count), firstChannelIndex: firstBusIdx, bus: busList, dom: dom)
                         }
                     }
                     .frame(width: 196)
@@ -586,6 +601,10 @@ struct LogicAnalyzerBenchView: View {
                         Text(EngineeringFormat.frequency(f))
                             .font(.system(size: 9.5, design: .monospaced))
                             .foregroundStyle(palette.instrumentMuted)
+                    } else if !channel.edges.isEmpty {
+                        Text("\(channel.edges.count) edge\(channel.edges.count == 1 ? "" : "s")")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(palette.instrumentMuted)
                     } else {
                         Text(channel.currentHigh ? "Static HIGH" : "Static LOW")
                             .font(.system(size: 9.5, design: .monospaced))
@@ -637,7 +656,7 @@ struct LogicAnalyzerBenchView: View {
         }
     }
 
-    private func busRailRow(bitCount: Int, bus: [LogicBusSegment], dom: (tMin: Double, tMax: Double)) -> some View {
+    private func busRailRow(bitCount: Int, firstChannelIndex: Int, bus: [LogicBusSegment], dom: (tMin: Double, tMax: Double)) -> some View {
         let curWord = bus.last?.formatted(radix: busRadix) ?? "—"
         return HStack(spacing: 6) {
             RoundedRectangle(cornerRadius: 2)
@@ -649,7 +668,7 @@ struct LogicAnalyzerBenchView: View {
                 Text("BUS [\(bitCount - 1):0]")
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
                     .foregroundStyle(palette.accent)
-                Text("\(busRadix.rawValue) · \(lsbFirst ? "D0=LSB" : "D0=MSB")")
+                Text("\(busRadix.rawValue) · D\(firstChannelIndex)=\(lsbFirst ? "LSB" : "MSB")")
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(palette.instrumentMuted)
             }
@@ -790,14 +809,24 @@ struct LogicAnalyzerBenchView: View {
     }
 
     private func hoverTelemetryOverlay(timeS: Double, channels: [LogicChannelResult], bus: [LogicBusSegment]) -> some View {
-        let bits = channels.map { $0.state(at: timeS) ? "1" : "0" }.joined()
-        let busWord = bus.first(where: { timeS >= $0.startS && timeS <= $0.endS })?.formatted(radix: busRadix)
+        let orderedChannels = lsbFirst ? Array(channels.reversed()) : channels
+        let bits = orderedChannels.map { $0.state(at: timeS) ? "1" : "0" }.joined()
+        let bitsLabel = lsbFirst ? "D[\(channels.count - 1)..0]" : "D[0..\(channels.count - 1)]"
+        let busWord: String? = {
+            for (idx, seg) in bus.enumerated() {
+                let isLast = (idx == bus.count - 1)
+                if timeS >= seg.startS && (isLast ? timeS <= seg.endS : timeS < seg.endS) {
+                    return seg.formatted(radix: busRadix)
+                }
+            }
+            return nil
+        }()
 
         return HStack(spacing: 8) {
             Text("t = \(EngineeringFormat.time(timeS))")
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(palette.instrumentText)
-            Text("D[0..\(channels.count - 1)] = \(bits)")
+            Text("\(bitsLabel) = \(bits)")
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundStyle(palette.accent)
             if let busWord {

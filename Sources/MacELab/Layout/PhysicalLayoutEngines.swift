@@ -242,7 +242,7 @@ enum BreadboardAutoBuilder {
         }()
         let size: BreadboardSize = {
             guard let pref = preferredSize else { return autoSize }
-            return pref.columns >= autoSize.columns ? pref : pref
+            return pref
         }()
         let maxCol = size.columns
         let dense = physicalComps.count > 20
@@ -384,7 +384,10 @@ enum BreadboardAutoBuilder {
                             guard d >= 1 && d <= 5 else { continue }
                             let rows0 = freeRows(zone: s0.zone, col: s0.col, preferOrder: preferredRowOrder(zone: s0.zone, isSupplyOrGnd: false))
                             let rows1 = freeRows(zone: s1.zone, col: s1.col, preferOrder: preferredRowOrder(zone: s1.zone, isSupplyOrGnd: false))
-                            guard let r0 = rows0.first, let r1 = rows1.first else { continue }
+                            let minNeed0 = strips0.count > 1 ? 2 : 1
+                            let minNeed1 = strips1.count > 1 ? 2 : 1
+                            guard rows0.count >= minNeed0, rows1.count >= minNeed1,
+                                  let r0 = rows0.first, let r1 = rows1.first else { continue }
                             let sharedRow = rows0.first(where: { rows1.contains($0) })
                             let chosenR0 = sharedRow ?? r0
                             let chosenR1 = sharedRow ?? r1
@@ -492,7 +495,10 @@ enum BreadboardAutoBuilder {
                         return (fallbackZone == .lowerStrip, c, minSpan)
                     }
                 }
-                return (preferLower, max(2, min(maxCol - 2 - minSpan, preferLower ? lowerCursor : upperCursor)), minSpan)
+                // Last-resort placement: find individual compatible strips instead of overwriting foreign-net strips
+                let fallbackZone: BreadboardHole.Zone = preferLower ? .lowerStrip : .upperStrip
+                let fallbackStart = max(2, min(maxCol - 2 - minSpan, preferLower ? lowerCursor : upperCursor))
+                return (fallbackZone == .lowerStrip, fallbackStart, minSpan)
             }()
 
             let zone: BreadboardHole.Zone = chosen.lower ? .lowerStrip : .upperStrip
@@ -500,25 +506,49 @@ enum BreadboardAutoBuilder {
             let actualSpan = chosen.span
             let pinRow = 2
 
+            func safeColForPin(preferredCol: Int, net: String, preferredZone: BreadboardHole.Zone, excludingCols: Set<Int>) -> (BreadboardHole.Zone, Int) {
+                if !excludingCols.contains(preferredCol), canUseStrip(zone: preferredZone, col: preferredCol, forNet: net, minFreeHoles: 1) {
+                    return (preferredZone, preferredCol)
+                }
+                let altZone: BreadboardHole.Zone = preferredZone == .lowerStrip ? .upperStrip : .lowerStrip
+                for z in [preferredZone, altZone] {
+                    for delta in 0..<maxCol {
+                        for cand in [preferredCol + delta, preferredCol - delta] {
+                            guard cand >= 2 && cand <= maxCol - 1 && !excludingCols.contains(cand) else { continue }
+                            if canUseStrip(zone: z, col: cand, forNet: net, minFreeHoles: 1) {
+                                return (z, cand)
+                            }
+                        }
+                    }
+                }
+                return (preferredZone, max(2, min(maxCol - 1, preferredCol)))
+            }
+
             var pinHoles: [String: BreadboardHole] = [:]
+            var usedPinCols: Set<Int> = []
             if terms.count == 2 {
-                let c0 = startCol
-                let c1 = min(maxCol - 1, startCol + actualSpan)
-                let r0 = freeRows(zone: zone, col: c0, preferOrder: [pinRow, 1, 3, 0, 4]).first ?? pinRow
-                let r1 = freeRows(zone: zone, col: c1, preferOrder: [r0, 1, 3, 0, 4]).first ?? pinRow
-                let h0 = BreadboardHole(zone: zone, col: c0, row: r0)
-                let h1 = BreadboardHole(zone: zone, col: c1, row: r1)
+                let n0 = netKey(compID: comp.id, term: terms[0])
+                let n1 = netKey(compID: comp.id, term: terms[1])
+                let (z0, c0) = safeColForPin(preferredCol: startCol, net: n0, preferredZone: zone, excludingCols: usedPinCols)
+                usedPinCols.insert(c0)
+                let (z1, c1) = safeColForPin(preferredCol: min(maxCol - 1, c0 + actualSpan), net: n1, preferredZone: z0, excludingCols: usedPinCols)
+                let r0 = freeRows(zone: z0, col: c0, preferOrder: [pinRow, 1, 3, 0, 4]).first ?? pinRow
+                let r1 = freeRows(zone: z1, col: c1, preferOrder: [r0, 1, 3, 0, 4]).first ?? pinRow
+                let h0 = BreadboardHole(zone: z0, col: c0, row: r0)
+                let h1 = BreadboardHole(zone: z1, col: c1, row: r1)
                 pinHoles[terms[0]] = h0
                 pinHoles[terms[1]] = h1
-                registerPin(h0, net: netKey(compID: comp.id, term: terms[0]))
-                registerPin(h1, net: netKey(compID: comp.id, term: terms[1]))
+                registerPin(h0, net: n0)
+                registerPin(h1, net: n1)
             } else {
                 for (pIdx, t) in terms.enumerated() {
-                    let c = min(maxCol - 1, startCol + pIdx)
-                    let r = freeRows(zone: zone, col: c, preferOrder: [pinRow, 1, 3, 0, 4]).first ?? pinRow
-                    let h = BreadboardHole(zone: zone, col: c, row: r)
+                    let net = netKey(compID: comp.id, term: t)
+                    let (z, c) = safeColForPin(preferredCol: min(maxCol - 1, startCol + pIdx), net: net, preferredZone: zone, excludingCols: usedPinCols)
+                    usedPinCols.insert(c)
+                    let r = freeRows(zone: z, col: c, preferOrder: [pinRow, 1, 3, 0, 4]).first ?? pinRow
+                    let h = BreadboardHole(zone: z, col: c, row: r)
                     pinHoles[t] = h
-                    registerPin(h, net: netKey(compID: comp.id, term: t))
+                    registerPin(h, net: net)
                 }
             }
 
@@ -857,15 +887,26 @@ enum BreadboardAutoBuilder {
         return BreadboardBuildPlan(steps: numbered, wireKit: wireKit, sharedStripConnectionsSaved: sharedSaved)
     }
 
-    /// Translates a placed component to a new anchor column / half cleanly.
+    /// Translates a placed component to a new anchor column / half cleanly while preserving pin span and DIP trench straddling.
     static func movePlacement(_ placement: BreadboardPlacement, toCol newCol: Int, isLowerHalf: Bool, maxCol: Int) -> BreadboardPlacement {
         var next = placement
-        let dCol = newCol - placement.anchorCol
+        let pinCols = placement.pinHoles.values.map(\.col)
+        let minPinCol = pinCols.min() ?? placement.anchorCol
+        let maxPinCol = pinCols.max() ?? placement.anchorCol
+        let minDelta = 1 - minPinCol
+        let maxDelta = max(minDelta, maxCol - maxPinCol)
+        let dCol = max(minDelta, min(maxDelta, newCol - placement.anchorCol))
+
+        let hasUpper = placement.pinHoles.values.contains { $0.zone == .upperStrip }
+        let hasLower = placement.pinHoles.values.contains { $0.zone == .lowerStrip }
+        let straddlesTrench = hasUpper && hasLower
+        let effectiveIsLower = straddlesTrench ? placement.isLowerHalf : isLowerHalf
+
         var updatedHoles: [String: BreadboardHole] = [:]
         for (term, hole) in placement.pinHoles {
             let shiftedCol = max(1, min(maxCol, hole.col + dCol))
             let newZone: BreadboardHole.Zone = {
-                if placement.isLowerHalf == isLowerHalf { return hole.zone }
+                if straddlesTrench || placement.isLowerHalf == effectiveIsLower { return hole.zone }
                 switch hole.zone {
                 case .upperStrip: return .lowerStrip
                 case .lowerStrip: return .upperStrip
@@ -875,8 +916,8 @@ enum BreadboardAutoBuilder {
             updatedHoles[term] = BreadboardHole(zone: newZone, col: shiftedCol, row: hole.row)
         }
         next.pinHoles = updatedHoles
-        next.anchorCol = max(1, min(maxCol, newCol))
-        next.isLowerHalf = isLowerHalf
+        next.anchorCol = max(1, min(maxCol, placement.anchorCol + dCol))
+        next.isLowerHalf = effectiveIsLower
         return next
     }
 }
@@ -1195,12 +1236,13 @@ enum PCBAutoLayoutEngine {
     static func computeRatsnest(
         layout: PCBLayout,
         snapshot: WorkbenchSnapshot?,
-        precomputedNetInfo: PhysicalNetInfo? = nil
+        precomputedNetInfo: PhysicalNetInfo? = nil,
+        ignoreGroundPourSMD: Bool = false
     ) -> [PCBRatsnestLine] {
         guard let snap = snapshot else { return [] }
         let netInfo = precomputedNetInfo ?? PhysicalNetlistHelper.buildNetInfo(from: snap)
-        let compsByID = Dictionary(uniqueKeysWithValues: snap.components.map { ($0.id, $0) })
-        let placementsByID = Dictionary(uniqueKeysWithValues: layout.placements.map { ($0.componentID, $0) })
+        let compsByID = Dictionary(snap.components.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let placementsByID = Dictionary(layout.placements.map { ($0.componentID, $0) }, uniquingKeysWith: { _, latest in latest })
 
         // Map terminalRef -> world pad point + layer info
         var termToPad: [String: (pt: PCBPointMM, isSMD: Bool, side: PCBBoardSide)] = [:]
@@ -1222,18 +1264,24 @@ enum PCBAutoLayoutEngine {
         var airwires: [PCBRatsnestLine] = []
 
         for (netID, terms) in netInfo.netToTerminals.sorted(by: { $0.key < $1.key }) {
-            // If Ground Copper Pour is enabled, THT pads & pour-layer SMD pads connect directly to the plane.
-            if layout.groundPourEnabled && netID == netInfo.groundNetID {
+            let isGroundPourNet = layout.groundPourEnabled && netID == netInfo.groundNetID
+            if isGroundPourNet && ignoreGroundPourSMD {
                 continue
             }
 
             let padInfos = terms.compactMap { termToPad[$0] }
             guard padInfos.count >= 2 else { continue }
 
-            // Build layer-aware connectivity groups from existing copper traces + vias on this net
+            // Build layer-aware connectivity groups from existing copper traces + vias (+ ground pour plane!) on this net
             let netTraces = tracesByNet[netID] ?? []
             let netVias = viasByNet[netID] ?? []
-            let connectedComponents = connectedPadClusters(pads: padInfos, traces: netTraces, vias: netVias)
+            let connectedComponents = connectedPadClusters(
+                pads: padInfos,
+                traces: netTraces,
+                vias: netVias,
+                hasGroundPlane: isGroundPourNet,
+                hasDedicatedGroundPlane: layout.stackup.hasDedicatedGroundPlane
+            )
             guard connectedComponents.count >= 2 else { continue }
 
             // Prim's MST between disconnected pad clusters
@@ -1274,9 +1322,16 @@ enum PCBAutoLayoutEngine {
         return side == .front ? (layer == .frontCopper) : (layer == .backCopper)
     }
 
-    private static func connectedPadClusters(pads: [(pt: PCBPointMM, isSMD: Bool, side: PCBBoardSide)], traces: [PCBTrace], vias: [PCBVia]) -> [[PCBPointMM]] {
+    private static func connectedPadClusters(
+        pads: [(pt: PCBPointMM, isSMD: Bool, side: PCBBoardSide)],
+        traces: [PCBTrace],
+        vias: [PCBVia],
+        hasGroundPlane: Bool = false,
+        hasDedicatedGroundPlane: Bool = false
+    ) -> [[PCBPointMM]] {
         let n = pads.count
-        let total = n + traces.count + vias.count
+        let planeNode = n + traces.count + vias.count
+        let total = planeNode + (hasGroundPlane ? 1 : 0)
         var parent = Array(0..<total)
         func find(_ x: Int) -> Int {
             var r = x
@@ -1288,6 +1343,21 @@ enum PCBAutoLayoutEngine {
         func union(_ a: Int, _ b: Int) {
             let ra = find(a), rb = find(b)
             if ra != rb { parent[ra] = rb }
+        }
+
+        if hasGroundPlane {
+            // THT pads, all GND vias, and 2-layer B.Cu SMD pads connect directly to the solid ground plane;
+            // F.Cu SMD pads (and 4L/6L B.Cu SMD pads) still need a fanout via or trace into the plane!
+            for i in 0..<n {
+                let p = pads[i]
+                let touchesPlane = !p.isSMD || (!hasDedicatedGroundPlane && p.side == .back)
+                if touchesPlane {
+                    union(i, planeNode)
+                }
+            }
+            for vIdx in 0..<vias.count {
+                union(n + traces.count + vIdx, planeNode)
+            }
         }
 
         let tol = 0.75
@@ -1507,8 +1577,20 @@ enum PCBDrcEngine {
             }
         }
 
-        // 3b. Trace-to-other-net-pad clearance check (AABB-accelerated exact rectangular/circular pad distance)
+        // 3b. Trace-to-other-net-pad clearance & cross-component pad-to-pad clearance checks
         var padHits = 0
+        struct PlacedPadRecord {
+            let compID: String
+            let term: String
+            let netID: String?
+            let side: PCBBoardSide
+            let pt: PCBPointMM
+            let hw: Double
+            let hh: Double
+            let isSMD: Bool
+        }
+        var placedPads: [PlacedPadRecord] = []
+        placedPads.reserveCapacity(layout.placements.count * 3)
         for pl in layout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
@@ -1516,6 +1598,16 @@ enum PCBDrcEngine {
                 let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]
                 let padPt = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                 let (padHW, padHH) = PhysicalNetlistHelper.padWorldHalfSize(pad: pad, placement: pl)
+                placedPads.append(PlacedPadRecord(
+                    compID: pl.componentID,
+                    term: pad.terminalName,
+                    netID: padNet,
+                    side: pl.side,
+                    pt: padPt,
+                    hw: padHW,
+                    hh: padHH,
+                    isSMD: pad.isSMD
+                ))
                 for (tIdx, tr) in layout.traces.enumerated() where tr.netID != padNet && tr.points.count >= 2 {
                     let layerClash = !pad.isSMD || (pl.side == .front ? tr.layer == .frontCopper : tr.layer == .backCopper)
                     guard layerClash else { continue }
@@ -1551,7 +1643,83 @@ enum PCBDrcEngine {
             }
         }
 
-        // 3c. Through-Hole Via Manufacturing & Clearance Checks (size, board edge, via-to-via, via-to-foreign-trace)
+        // Cross-component shared-layer pad-to-pad clearance check (catches Back-SMD vs Front-THT B.Cu collisions)
+        var padPadHits = 0
+        for i in 0..<placedPads.count {
+            let a = placedPads[i]
+            for j in (i + 1)..<placedPads.count {
+                let b = placedPads[j]
+                guard a.compID != b.compID else { continue }
+                if let na = a.netID, let nb = b.netID, na == nb { continue }
+                let sharesLayer = !a.isSMD || !b.isSMD || a.side == b.side
+                guard sharesLayer else { continue }
+                let dx = max(0.0, abs(a.pt.x - b.pt.x) - (a.hw + b.hw))
+                let dy = max(0.0, abs(a.pt.y - b.pt.y) - (a.hh + b.hh))
+                if hypot(dx, dy) < minClearanceMM {
+                    padPadHits += 1
+                    if padPadHits <= 3 {
+                        violations.append(PCBDrcViolation(
+                            code: "pad-to-pad-clearance",
+                            severity: "error",
+                            title: "Pads \(a.compID).\(a.term) and \(b.compID).\(b.term) violate copper clearance",
+                            action: "Separate \(a.compID) and \(b.compID) so pads on shared copper layers clear by ≥ \(String(format: "%.2f", minClearanceMM)) mm.",
+                            locationMM: a.pt,
+                            componentID: a.compID
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 3b2. Trace-to-board-edge & trace-to-mounting-hole drill clearance checks
+        var traceEdgeHits = 0
+        var traceMountHits = 0
+        let traceEdgeLimit = max(0.35, rules.edgeClearanceMM * 0.5)
+        for tr in layout.traces where tr.points.count >= 2 {
+            let halfW = tr.widthMM * 0.5
+            let minEdge = traceEdgeLimit + halfW
+            let edgeHit = tr.points.contains { pt in
+                pt.x < minEdge || pt.x > layout.widthMM - minEdge || pt.y < minEdge || pt.y > layout.heightMM - minEdge
+            }
+            if edgeHit {
+                traceEdgeHits += 1
+                if traceEdgeHits <= 3 {
+                    violations.append(PCBDrcViolation(
+                        code: "trace-edge",
+                        severity: "error",
+                        title: "Trace \(tr.id) (\(tr.netID)) violates board-edge clearance",
+                        action: "Pull trace \(tr.id) away from the milled board outline.",
+                        locationMM: tr.points.first,
+                        componentID: nil
+                    ))
+                }
+            }
+            let mountReq = 1.6 + minClearanceMM + halfW
+            var hitHole: PCBPointMM?
+            for hole in mountCorners {
+                for k in 0..<(tr.points.count - 1) {
+                    if PCBAutoLayoutEngine.distToSegment(p: hole, a: tr.points[k], b: tr.points[k + 1]) < mountReq {
+                        hitHole = hole; break
+                    }
+                }
+                if hitHole != nil { break }
+            }
+            if let hh = hitHole {
+                traceMountHits += 1
+                if traceMountHits <= 3 {
+                    violations.append(PCBDrcViolation(
+                        code: "trace-mounting-keepout",
+                        severity: "error",
+                        title: "Trace \(tr.id) (\(tr.netID)) collides with M3 mounting hole",
+                        action: "Reroute trace \(tr.id) around the corner M3 mounting drill.",
+                        locationMM: hh,
+                        componentID: nil
+                    ))
+                }
+            }
+        }
+
+        // 3c. Through-Hole Via Manufacturing & Clearance Checks (size, board edge, via-to-via, via-to-foreign-trace, via-to-foreign-pad)
         var viaHits = 0
         for (vIdx, via) in layout.vias.enumerated() {
             let vPt = PCBPointMM(x: via.xMM, y: via.yMM)
@@ -1615,6 +1783,27 @@ enum PCBDrcEngine {
                         }
                         break
                     }
+                }
+            }
+            let viaPadReq = via.outerMM * 0.5 + minClearanceMM
+            for pad in placedPads where pad.netID != via.netID {
+                let reach = max(pad.hw, pad.hh) + viaPadReq
+                if abs(pad.pt.x - vPt.x) > reach || abs(pad.pt.y - vPt.y) > reach { continue }
+                if PhysicalNetlistHelper.segmentToPadEdgeDistance(
+                    a: vPt, b: vPt, padPt: pad.pt, hw: pad.hw, hh: pad.hh, isSMD: pad.isSMD
+                ) < viaPadReq {
+                    viaHits += 1
+                    if viaHits <= 3 {
+                        violations.append(PCBDrcViolation(
+                            code: "via-pad-clearance",
+                            severity: "error",
+                            title: "Via \(via.id) (\(via.netID)) violates clearance near \(pad.compID).\(pad.term)",
+                            action: "Move via \(via.id) away from foreign-net pad \(pad.compID).\(pad.term).",
+                            locationMM: vPt,
+                            componentID: pad.compID
+                        ))
+                    }
+                    break
                 }
             }
         }
@@ -1863,10 +2052,11 @@ enum SmartBOMGenerator {
         for pl in sorted {
             let layer = pl.side == .back ? "Bottom" : "Top"
             let xStr = String(format: "%.3fmm", pl.xMM)
-            // JLCPCB uses bottom-left Y-up origin; negate CW Y-down angle to CCW Y-up rotation
+            // JLCPCB uses bottom-left Y-up origin; Top layer negates CW Y-down to CCW Y-up, Bottom layer mirrors X so rotation sign flips
             let yUp = max(0, pcb.heightMM - pl.yMM)
             let yStr = String(format: "%.3fmm", yUp)
-            let ccwRot = (((-pl.rotationDeg) % 360) + 360) % 360
+            let rawRot = pl.side == .back ? pl.rotationDeg : -pl.rotationDeg
+            let ccwRot = ((rawRot % 360) + 360) % 360
             lines.append("\(esc(pl.componentID)),\(xStr),\(yStr),\(layer),\(ccwRot)")
         }
         return lines.joined(separator: "\n") + "\n"
@@ -1893,6 +2083,7 @@ enum ManufacturingExporter {
     static func generateGerbers(title: String, layout: PCBLayout, snapshot: WorkbenchSnapshot?) -> GerberBundle {
         let compsByID = Dictionary((snapshot?.components ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snapshot)
+        let topo = snapshot.map { PCBSignalFlowAnalyzer.analyze(snapshot: $0, netInfo: netInfo) }
         let gndNet = netInfo.groundNetID
         let clearMM = max(0.15, layout.designRules.minClearanceMM)
 
@@ -1979,8 +2170,21 @@ enum ManufacturingExporter {
             pourRegion += "\(fmtXY(inset, inset))D01*\n"
             pourRegion += "G37*\n"
 
-            // Clear polarity (%LPC*%) cutouts around every non-GND feature on the pour layer
+            // Clear polarity (%LPC*%) cutouts around every non-GND feature + galvanic isolation moat on the pour layer
             var clearPass = "G04 Ground pour anti-pads and clearances*\n%LPC*%\n"
+            if topo?.hasIsolationBarrier == true {
+                let moatX0 = max(inset, layout.widthMM * 0.5 - 3.8)
+                let moatX1 = min(layout.widthMM - inset, layout.widthMM * 0.5 + 3.8)
+                if moatX1 > moatX0 {
+                    clearPass += "G04 Galvanic isolation moat cutout*\nG36*\n"
+                    clearPass += "\(fmtXY(moatX0, 0))D02*\n"
+                    clearPass += "\(fmtXY(moatX1, 0))D01*\n"
+                    clearPass += "\(fmtXY(moatX1, layout.heightMM))D01*\n"
+                    clearPass += "\(fmtXY(moatX0, layout.heightMM))D01*\n"
+                    clearPass += "\(fmtXY(moatX0, 0))D01*\n"
+                    clearPass += "G37*\n"
+                }
+            }
             for corner in mountCorners {
                 clearPass += "\(circleAp(3.6 + 2 * clearMM))\n\(fmtXY(corner.x, corner.y))D03*\n"
             }
@@ -1989,7 +2193,7 @@ enum ManufacturingExporter {
                 let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
                 for pad in fp.pads {
                     let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]
-                    if padNet == gndNet { continue }
+                    if let gnd = gndNet, padNet == gnd { continue }
                     // THT pads pierce every layer; back-side SMD pads sit on B.Cu
                     let touchesPour = !pad.isSMD || (pLayer == .backCopper && pl.side == .back)
                     guard touchesPour else { continue }
@@ -2005,6 +2209,21 @@ enum ManufacturingExporter {
                 clearPass += "\(circleAp(tr.widthMM + 2 * clearMM))\n\(fmtXY(tr.points[0].x, tr.points[0].y))D02*\n"
                 for pt in tr.points.dropFirst() {
                     clearPass += "\(fmtXY(pt.x, pt.y))D01*\n"
+                }
+                if layout.teardropsEnabled {
+                    let tearClearAp = circleAp(max(tr.widthMM * 1.45, 0.55) + 2 * clearMM)
+                    let ends: [(PCBPointMM, PCBPointMM)] = [
+                        (tr.points[0], tr.points[1]),
+                        (tr.points[tr.points.count - 1], tr.points[tr.points.count - 2])
+                    ]
+                    for (e, adj) in ends {
+                        let dx = adj.x - e.x, dy = adj.y - e.y
+                        let len = hypot(dx, dy)
+                        if len > 0.45 {
+                            let t = min(0.35, 0.42 / len)
+                            clearPass += "\(tearClearAp)\n\(fmtXY(e.x, e.y))D02*\n\(fmtXY(e.x + dx * t, e.y + dy * t))D01*\n"
+                        }
+                    }
                 }
             }
             for via in layout.vias where via.netID != gndNet {
@@ -2030,10 +2249,11 @@ enum ManufacturingExporter {
             let silkRect = "\(silkAp)\n\(fmtXY(pl.xMM - bw, pl.yMM - bh))D02*\n\(fmtXY(pl.xMM + bw, pl.yMM - bh))D01*\n\(fmtXY(pl.xMM + bw, pl.yMM + bh))D01*\n\(fmtXY(pl.xMM - bw, pl.yMM + bh))D01*\n\(fmtXY(pl.xMM - bw, pl.yMM - bh))D01*\n"
             if pl.side == .front { fSilkBody += silkRect } else { bSilkBody += silkRect }
 
-            // Pick-and-Place CPL row (Y-up CCW rotation + properly escaped CSV)
+            // Pick-and-Place CPL row (Y-up CCW rotation; Bottom side mirrors X so rotation sign flips)
             let valStr = comp.value.flatMap { v in comp.unit.map { EngineeringFormat.value(v, unit: $0, digits: 3) } } ?? comp.model ?? comp.name
             let sideLabel = pl.side == .front ? "top" : "bottom"
-            let ccwRot = (((-pl.rotationDeg) % 360) + 360) % 360
+            let rawRot = pl.side == .back ? pl.rotationDeg : -pl.rotationDeg
+            let ccwRot = ((rawRot % 360) + 360) % 360
             cplLines.append("\(escCSV(pl.componentID)),\(escCSV(valStr)),\(escCSV(fp.id)),\(String(format: "%.3fmm", pl.xMM)),\(String(format: "%.3fmm", max(0, layout.heightMM - pl.yMM))),\(ccwRot),\(sideLabel)")
 
             for pad in fp.pads {
@@ -2050,10 +2270,22 @@ enum ManufacturingExporter {
                         bMaskBody += "\(maskAp)\n\(fmtXY(pt.x, pt.y))D03*\n"
                     }
                 } else {
-                    fCuBody += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                    let flash = "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                    fCuBody += flash
                     fMaskBody += "\(maskAp)\n\(fmtXY(pt.x, pt.y))D03*\n"
-                    bCuBody += "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                    bCuBody += flash
                     bMaskBody += "\(maskAp)\n\(fmtXY(pt.x, pt.y))D03*\n"
+                    if layout.stackup.hasDedicatedGroundPlane {
+                        let padNet = netInfo.terminalToNet["\(pl.componentID).\(pad.terminalName)"]
+                        if !layout.groundPourEnabled || (gndNet != nil && padNet == gndNet) {
+                            in1CuBody += flash
+                        }
+                        in2CuBody += flash
+                    }
+                    if layout.stackup == .sixLayer {
+                        in3CuBody += flash
+                        in4CuBody += flash
+                    }
                     addDrill(diaMM: max(0.35, pad.drillMM > 0 ? pad.drillMM : 0.85), at: pt)
                 }
             }
@@ -2091,13 +2323,13 @@ enum ManufacturingExporter {
             }
         }
 
-        // Split Inner Power Plane Zone Outlines (In2.Cu on 4L / In4.Cu on 6L)
+        // Split Inner Power Plane Zone Metadata (G04 comment only — never draw dark-polarity copper boxes across inner layers!)
         for pz in layout.powerZones {
-            let zBlock = "\(outlineAp)\n\(fmtXY(pz.xMM, pz.yMM))D02*\n\(fmtXY(pz.xMM + pz.widthMM, pz.yMM))D01*\n\(fmtXY(pz.xMM + pz.widthMM, pz.yMM + pz.heightMM))D01*\n\(fmtXY(pz.xMM, pz.yMM + pz.heightMM))D01*\n\(fmtXY(pz.xMM, pz.yMM))D01*\n"
+            let note = String(format: "G04 Split power zone %@ (%.2f,%.2f %.2fx%.2f mm)*\n", pz.label, pz.xMM, pz.yMM, pz.widthMM, pz.heightMM)
             if pz.layer == .innerPower4 {
-                in4CuBody += zBlock
+                in4CuBody += note
             } else {
-                in2CuBody += zBlock
+                in2CuBody += note
             }
         }
 

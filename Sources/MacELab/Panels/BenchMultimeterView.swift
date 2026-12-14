@@ -109,8 +109,21 @@ enum BenchMultimeterEngine {
                     if let t = w.to { termVoltage[t] = v }
                 }
                 if let c = w.current, c.isFinite {
-                    if let f = w.from { termCurrent[f] = max(termCurrent[f] ?? 0, abs(c)) }
-                    if let t = w.to { termCurrent[t] = max(termCurrent[t] ?? 0, abs(c)) }
+                    // Preserve signed branch current direction (keep largest magnitude per terminal)
+                    if let f = w.from {
+                        if let cur = termCurrent[f] {
+                            if abs(c) > abs(cur) { termCurrent[f] = c }
+                        } else {
+                            termCurrent[f] = c
+                        }
+                    }
+                    if let t = w.to {
+                        if let cur = termCurrent[t] {
+                            if abs(c) > abs(cur) { termCurrent[t] = -c }
+                        } else {
+                            termCurrent[t] = -c
+                        }
+                    }
                 }
             }
         }
@@ -146,16 +159,16 @@ enum BenchMultimeterEngine {
             return nil
         }
 
-        func resolvedCurrent(_ probe: DMMProbeTarget) -> Double? {
-            if let t = probe.terminalRef, let c = termCurrent[t] { return c }
+        func resolvedBranchCurrent(_ probe: DMMProbeTarget) -> (value: Double, isNetFallback: Bool)? {
+            if let t = probe.terminalRef, let c = termCurrent[t] { return (c, false) }
             if let sid = probe.breadboardStripID {
                 let root = bbFind(sid)
                 for ref in stripToTerms[root] ?? [] {
-                    if let c = termCurrent[ref] { return c }
+                    if let c = termCurrent[ref] { return (c, false) }
                 }
             }
             if let net = resolvedNet(probe), let pk = netInfo.netPeakCurrentA[net] {
-                return pk
+                return (pk, true)
             }
             return nil
         }
@@ -164,7 +177,7 @@ enum BenchMultimeterEngine {
             return BenchDMMReading(
                 primaryDisplay: "---",
                 secondaryLine: "Click any pin, breadboard hole, or PCB pad to place Red (+) probe",
-                redVoltageV: nil, blackVoltageV: 0.0, deltaVoltageV: nil,
+                redVoltageV: nil, blackVoltageV: resolvedVoltage(effectiveBlack), deltaVoltageV: nil,
                 rmsVoltageV: nil, peakToPeakV: nil, currentA: nil,
                 isContinuous: false, isPositivePolarity: true, componentSummary: nil
             )
@@ -175,23 +188,33 @@ enum BenchMultimeterEngine {
         let vRed = resolvedVoltage(red)
         let vBlk = resolvedVoltage(effectiveBlack)
         let deltaV: Double? = (vRed != nil && vBlk != nil) ? (vRed! - vBlk!) : nil
-        let iBranch = resolvedCurrent(red) ?? resolvedCurrent(effectiveBlack)
+        let redBranch = resolvedBranchCurrent(red)
+        let blkBranch = resolvedBranchCurrent(effectiveBlack)
+        let iBranchInfo: (value: Double, label: String, isNetFallback: Bool)? = {
+            if let r = redBranch { return (r.value, red.label, r.isNetFallback) }
+            if let b = blkBranch { return (b.value, effectiveBlack.label, b.isNetFallback) }
+            return nil
+        }()
+        let iBranch = iBranchInfo?.value
 
-        // Continuity: true if same breadboard strip group OR same schematic net!
+        // Continuity: when both probes are on the physical breadboard, test actual breadboard wiring (never fall through to schematic net!)
         let continuous: Bool = {
             if let rSid = red.breadboardStripID, let bSid = effectiveBlack.breadboardStripID {
-                if bbFind(rSid) == bbFind(bSid) { return true }
+                return bbFind(rSid) == bbFind(bSid)
             }
+            if red.isGround && effectiveBlack.isGround { return true }
+            if let rt = red.terminalRef, !rt.isEmpty, rt == effectiveBlack.terminalRef { return true }
             if let rn = redNet, let bn = blkNet, !rn.isEmpty, rn == bn { return true }
             return false
         }()
 
-        // Detect probing across two DISTINCT pins of the same component (e.g. R1.1 <-> R1.2)
-        func acStats(from vals: [Double]) -> (rms: Double, pkPk: Double)? {
-            guard !vals.isEmpty, let lo = vals.min(), let hi = vals.max() else { return nil }
-            let mean = vals.reduce(0.0, +) / Double(vals.count)
-            let acSq = vals.reduce(0.0) { $0 + ($1 - mean) * ($1 - mean) } / Double(vals.count)
-            return (sqrt(max(0.0, acSq)), hi - lo)
+        // Time-weighted piecewise-linear AC RMS & Pk-Pk on variable-timestep scope traces
+        func acStats(from points: [ScopePoint]) -> (rms: Double, pkPk: Double)? {
+            let finite = points.filter { $0.timeS.isFinite && $0.value.isFinite }
+            guard finite.count >= 2,
+                  let stats = ScopeTriggerEngine.timeWeightedStats(for: finite) else { return nil }
+            let acSq = max(0.0, stats.rms * stats.rms - stats.avg * stats.avg)
+            return (sqrt(acSq), stats.vpp)
         }
 
         var compSummary: String?
@@ -201,8 +224,19 @@ enum BenchMultimeterEngine {
             let rComp = String(rRef.split(separator: ".").first ?? "")
             let bComp = String(bRef.split(separator: ".").first ?? "")
             if !rComp.isEmpty && rComp == bComp {
-                if let tr = snapshot?.scope?.traces?.first(where: { $0.probe.id == "v:\(rComp)" }),
-                   let stats = acStats(from: tr.points.map(\.value).filter(\.isFinite)) {
+                // Only accept a scope trace whose actual (positive, reference) terminals or nets match the two probed pins!
+                if let tr = snapshot?.scope?.traces?.first(where: { tr in
+                    let pPos = tr.probe.positive
+                    let pRef = tr.probe.reference
+                    let exactPair = (pPos == rRef && pRef == bRef) || (pPos == bRef && pRef == rRef)
+                    let netPair: Bool = {
+                        guard let rn = redNet, let bn = blkNet,
+                              let posNet = pPos.flatMap({ netInfo.terminalToNet[$0] }),
+                              let refNet = pRef.flatMap({ netInfo.terminalToNet[$0] }) else { return false }
+                        return (posNet == rn && refNet == bn) || (posNet == bn && refNet == rn)
+                    }()
+                    return exactPair || netPair
+                }), let stats = acStats(from: tr.points) {
                     scopePkPk = stats.pkPk
                     scopeRMS = stats.rms
                 }
@@ -215,11 +249,17 @@ enum BenchMultimeterEngine {
                 }
             }
         }
-        // Fallback AC RMS/Pk-Pk only when Black is on GND and Red matches a node-to-ground trace
+        // Fallback AC RMS/Pk-Pk only when Black is on GND and Red matches a node-to-ground trace (by exact terminal OR shared net)
         let blackIsOnGround = effectiveBlack.isGround || (blkNet != nil && blkNet == netInfo.groundNetID)
-        if scopeRMS == nil, !continuous, blackIsOnGround, let rRef = red.terminalRef {
-            if let tr = snapshot?.scope?.traces?.first(where: { $0.probe.positive == rRef && ($0.probe.reference == nil || $0.probe.reference == "GND" || $0.probe.reference == "ground") }),
-               let stats = acStats(from: tr.points.map(\.value).filter(\.isFinite)) {
+        if scopeRMS == nil, !continuous, blackIsOnGround {
+            if let tr = snapshot?.scope?.traces?.first(where: { tr in
+                let refIsGnd = tr.probe.reference == nil || tr.probe.reference == "GND" || tr.probe.reference == "ground"
+                    || tr.probe.reference.flatMap({ netInfo.terminalToNet[$0] }) == netInfo.groundNetID
+                guard refIsGnd else { return false }
+                if let rRef = red.terminalRef, tr.probe.positive == rRef { return true }
+                if let rn = redNet, let pPos = tr.probe.positive, netInfo.terminalToNet[pPos] == rn { return true }
+                return false
+            }), let stats = acStats(from: tr.points) {
                 scopePkPk = stats.pkPk
                 scopeRMS = stats.rms
             }
@@ -258,9 +298,11 @@ enum BenchMultimeterEngine {
                 ? "Continuous path (\(redNet ?? red.breadboardStripID ?? "same node"))"
                 : "Isolated nodes (\(redNet ?? "A") ≠ \(blkNet ?? "B"))"
         case .current:
-            if let ia = iBranch {
-                primary = EngineeringFormat.value(ia, unit: "A", digits: 4)
-                secondary = "Branch current at \(red.label)\(redNet.map { " (\($0))" } ?? "")"
+            if let info = iBranchInfo {
+                let sign = info.value > 0 ? "+" : ""
+                primary = "\(sign)\(EngineeringFormat.value(info.value, unit: "A", digits: 4))"
+                let kindLabel = info.isNetFallback ? "Net peak current" : "Branch current"
+                secondary = "\(kindLabel) at \(info.label)\(redNet.map { " (\($0))" } ?? "")"
             } else {
                 primary = "0.000 A"
                 secondary = "No conducting current on \(red.label)"
@@ -427,9 +469,10 @@ struct BenchMultimeterHUD: View {
                 .controlSize(.mini)
 
                 Button {
+                    guard store.dmmRedProbe != nil || store.dmmBlackProbe != nil else { return }
                     let prevRed = store.dmmRedProbe
                     store.dmmRedProbe = store.dmmBlackProbe ?? .ground
-                    store.dmmBlackProbe = prevRed ?? .ground
+                    store.dmmBlackProbe = prevRed
                 } label: {
                     Label("Swap", systemImage: "arrow.left.arrow.right")
                 }
@@ -460,8 +503,12 @@ struct BenchMultimeterHUD: View {
                     dragOffset = .zero
                 }
         )
-        .onChange(of: reading.isContinuous) { _, isCont in
-            if store.dmmMode == .continuity && isCont && continuityBeepEnabled {
+        .onChange(of: "\(store.dmmMode.rawValue)|\(reading.isContinuous)|\(store.dmmRedProbe?.label ?? "")|\(store.dmmBlackProbe?.label ?? "")") { _, _ in
+            if !reading.isContinuous {
+                lastBeepKey = ""
+                return
+            }
+            if store.dmmMode == .continuity && continuityBeepEnabled {
                 let key = "\(store.dmmRedProbe?.label ?? "")|\(store.dmmBlackProbe?.label ?? "")"
                 if key != lastBeepKey {
                     lastBeepKey = key

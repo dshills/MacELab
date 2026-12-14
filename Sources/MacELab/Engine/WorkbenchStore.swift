@@ -141,9 +141,13 @@ struct LearningActivity: Identifiable, Equatable {
 @MainActor
 final class WorkbenchStore: ObservableObject {
     let engineManager: EngineProcessManager
-    let persistCookie: Bool
+    private(set) var persistCookie: Bool
     private let ownsEngineLifecycle: Bool
     private(set) var client: ELabClient?
+    private let sessionInstanceKey = UUID().uuidString.prefix(8)
+    private var isDetached = false
+    private var audioLoadTask: Task<Void, Never>?
+    private var suppressNextSheetAutoFit = false
 
     // Connection & core backend state
     @Published var isConnected = false
@@ -216,6 +220,9 @@ final class WorkbenchStore: ObservableObject {
     @Published var dmmArmedProbe: DMMProbeColor = .red
     @Published var dmmRedProbe: DMMProbeTarget? = nil
     @Published var dmmBlackProbe: DMMProbeTarget? = nil
+    // Persisted Function Generator mute state (survives Dock <-> Pop-Out transition)
+    @Published var funcGenMutedChannelIDs: Set<String> = []
+    @Published var funcGenPreMuteAmplitudes: [String: Double] = [:]
     private var breadboardLayoutRevision: UInt64 = 0
     private var cachedBreadboardIssues: (key: String, value: [BreadboardIssue])?
     private var cachedBreadboardBuildPlan: (key: String, value: BreadboardBuildPlan)?
@@ -314,9 +321,11 @@ final class WorkbenchStore: ObservableObject {
     // MARK: - Lifecycle
 
     func bootstrap() async {
+        guard !isDetached else { return }
         startupError = nil
         do {
             let url = try await engineManager.start()
+            guard !isDetached && !Task.isCancelled else { return }
             let apiClient = ELabClient(
                 baseURL: url,
                 dataDirectory: engineManager.dataDirectory,
@@ -324,28 +333,57 @@ final class WorkbenchStore: ObservableObject {
             )
             self.client = apiClient
             let cat = try await apiClient.fetchCatalog()
+            guard !isDetached && !Task.isCancelled else {
+                await apiClient.invalidate()
+                return
+            }
             self.catalog = cat
             if let initial = try await apiClient.fetchState() {
+                guard !isDetached && !Task.isCancelled else {
+                    await apiClient.invalidate()
+                    return
+                }
                 applyEnvelope(initial, forceFit: true)
+            }
+            guard !isDetached && !Task.isCancelled else {
+                await apiClient.invalidate()
+                return
             }
             self.isConnected = true
             startPollingLoop()
             await refreshProjects()
         } catch {
+            guard !isDetached else { return }
             self.startupError = error.localizedDescription
             self.isConnected = false
         }
     }
 
+    func promoteToPrimaryCookie() {
+        persistCookie = true
+        let dataDir = engineManager.dataDirectory
+        if let client {
+            Task { await client.enableCookiePersistence(dataDirectory: dataDir) }
+        }
+    }
+
     /// Detaches this window's polling & audio playback cleanly without stopping a shared engine.
     func detachWindow() {
+        isDetached = true
         pollTask?.cancel()
         pollTask = nil
+        commandQueueTail?.cancel()
+        commandQueueTail = nil
+        audioLoadTask?.cancel()
+        audioLoadTask = nil
         if let obs = appearanceObserver {
             NotificationCenter.default.removeObserver(obs)
             appearanceObserver = nil
         }
         stopAudioPlayback()
+        if let client {
+            Task { await client.invalidate() }
+        }
     }
 
     func shutdown() {
@@ -390,7 +428,7 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func pollOnce(force: Bool = false) async {
-        guard let client else { return }
+        guard !isDetached, let client else { return }
         if isViewingLocalIndustrialPCB && !force { return }
         do {
             let afterRev = force ? nil : snapshot?.revision
@@ -402,6 +440,8 @@ final class WorkbenchStore: ObservableObject {
                 storageError: workspace.error,
                 agentEnabled: agent.enabled
             )
+            guard !isDetached else { return }
+            if isViewingLocalIndustrialPCB && !force { return }
             if let env {
                 applyEnvelope(env, forceFit: false)
             }
@@ -480,7 +520,7 @@ final class WorkbenchStore: ObservableObject {
         } else if let live = env.sceneLive, var currentScene = self.scene {
             currentScene.markers = live.markers
             if let liveParts = live.parts, !liveParts.isEmpty {
-                let byID = Dictionary(uniqueKeysWithValues: liveParts.map { ($0.id, $0) })
+                let byID = Dictionary(liveParts.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
                 for idx in currentScene.parts.indices {
                     if let updated = byID[currentScene.parts[idx].id] {
                         currentScene.parts[idx].paths = updated.paths
@@ -492,6 +532,15 @@ final class WorkbenchStore: ObservableObject {
         }
 
         self.snapshot = nextState
+
+        if generationChanged {
+            dmmRedProbe = nil
+            dmmBlackProbe = nil
+            funcGenMutedChannelIDs.removeAll()
+            funcGenPreMuteAmplitudes.removeAll()
+            scopeTrigger.enabled = false
+            scopeMath.enabled = false
+        }
 
         // Sync selection when backend changes selected ID
         if let backendSel = nextState.selected, !backendSel.isEmpty {
@@ -507,10 +556,12 @@ final class WorkbenchStore: ObservableObject {
             activeLesson = nil
         }
 
-        if forceFit || bypassStaleCheck || generationChanged || sheetChanged {
+        if suppressNextSheetAutoFit && sheetChanged && !forceFit && !generationChanged {
+            suppressNextSheetAutoFit = false
+        } else if forceFit || bypassStaleCheck || generationChanged || sheetChanged {
             fitRequestCounter += 1
         }
-        syncPhysicalLayoutsIfNeeded()
+        syncPhysicalLayoutsIfNeeded(generationChanged: generationChanged)
     }
 
     // MARK: - Guarded Command Dispatch
@@ -631,7 +682,7 @@ final class WorkbenchStore: ObservableObject {
         if let cached = cachedPCBAnalysis, cached.key == key {
             return cached.value
         }
-        let compsByID = Dictionary(uniqueKeysWithValues: (snap?.components ?? []).map { ($0.id, $0) })
+        let compsByID = Dictionary((snap?.components ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
         let ratsnest = PCBAutoLayoutEngine.computeRatsnest(layout: pcbLayout, snapshot: snap, precomputedNetInfo: netInfo)
         let drc = PCBDrcEngine.runDRC(layout: pcbLayout, snapshot: snap, precomputedNetInfo: netInfo, precomputedAirwires: ratsnest)
@@ -785,29 +836,38 @@ final class WorkbenchStore: ObservableObject {
             notify("Live oscilloscope probing is available on live-simulated circuits.", isError: false)
             return
         }
-        let available = Set((snapshot?.scope?.available ?? []).map(\.id))
-        var selected = snapshot?.scope?.selected ?? []
-        var added: [String] = []
-        let candidates = ["v:\(componentID)", "i:\(componentID)"]
-        for probe in candidates {
-            if (available.isEmpty || available.contains(probe)) && !selected.contains(probe) {
-                selected.append(probe)
-                added.append(probe)
-            }
-        }
-        guard !added.isEmpty else {
-            notify("\(componentID) is already pinned on the Scope")
-            return
-        }
         showInstruments = true
         instrumentTab = .scope
-        Task {
-            await runCommand(
-                "scope.probes.set",
+        let previous = commandQueueTail
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            if let previous { await previous.value }
+            guard let self, !self.isDetached else { return }
+            let isRec = self.isViewingRecording
+            let available = Set(((isRec ? self.snapshot?.recording?.scope.available : self.snapshot?.scope?.available) ?? []).map(\.id))
+            var selected = (isRec ? self.snapshot?.recording?.scope.selected : self.snapshot?.scope?.selected) ?? []
+            let candidates = ["v:\(componentID)", "i:\(componentID)", "i:\(componentID).collector", "i:\(componentID).drain"]
+            var added: [String] = []
+            for probe in candidates {
+                guard available.contains(probe), !selected.contains(probe) else { continue }
+                if selected.count >= 6 {
+                    selected.removeFirst()
+                }
+                selected.append(probe)
+                added.append(probe)
+                if added.count >= 2 { break }
+            }
+            guard !added.isEmpty else {
+                self.notify("\(componentID) is already pinned or has no scope probe")
+                return
+            }
+            _ = await self.executeCommandSerialized(
+                isRec ? "recording.probes.set" : "scope.probes.set",
                 params: ["ids": .array(selected.map { .string($0) })],
-                toastMessage: "Pinned \(componentID) to Oscilloscope"
+                toastMessage: "Pinned \(componentID) to Oscilloscope",
+                silentError: false
             )
         }
+        commandQueueTail = task
     }
 
     // MARK: - Interactive Physical Hardware Controls (3D & Breadboard)
@@ -862,26 +922,27 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func setLightSensorLux(_ id: String, lux: Double) {
-        let clamped = max(0.0, min(5000.0, lux))
         if isViewingLocalIndustrialPCB { return }
         let kind = snapshot?.components.first(where: { $0.id == id })?.kind
         Task {
             if kind == "photodiode" {
+                let clampedUW = max(0.0, min(1000.0, lux))
                 await runCommand("photodiode.light.set", params: [
                     "id": .string(id),
-                    "incident_light_uw": .number(clamped)
+                    "incident_light_uw": .number(clampedUW)
                 ], silentError: true)
             } else {
+                let clampedLux = max(0.0, min(10000.0, lux))
                 await runCommand("sensor.light.set", params: [
                     "id": .string(id),
-                    "illuminance_lux": .number(clamped)
+                    "illuminance_lux": .number(clampedLux)
                 ], silentError: true)
             }
         }
     }
 
     func setThermistorTempC(_ id: String, tempC: Double) {
-        let clamped = max(-20.0, min(125.0, tempC))
+        let clamped = max(-40.0, min(125.0, tempC))
         if isViewingLocalIndustrialPCB { return }
         Task {
             await runCommand("sensor.temperature.set", params: [
@@ -1186,6 +1247,29 @@ final class WorkbenchStore: ObservableObject {
 
     func moveParts(_ moves: [(id: String, to: ELabPoint)]) {
         guard !moves.isEmpty else { return }
+        if moves.count > 1, let first = moves.first,
+           let orig = scene?.parts.first(where: { $0.id == first.id })?.position {
+            let dx = ((first.to.x - orig.x) / 10.0).rounded() * 10.0
+            let dy = ((first.to.y - orig.y) / 10.0).rounded() * 10.0
+            if dx != 0 || dy != 0 {
+                let ids = moves.map(\.id)
+                Task {
+                    let res = await runCommand("selection.move", params: [
+                        "ids": .array(ids.map { .string($0) }),
+                        "delta": .object(["x": .number(dx), "y": .number(dy)])
+                    ], silentError: true)
+                    if res == nil {
+                        for move in moves {
+                            await runCommand("component.move", params: [
+                                "id": .string(move.id),
+                                "position": .object(["x": .number(move.to.x), "y": .number(move.to.y)])
+                            ])
+                        }
+                    }
+                }
+                return
+            }
+        }
         Task {
             for move in moves {
                 await runCommand("component.move", params: [
@@ -1196,7 +1280,7 @@ final class WorkbenchStore: ObservableObject {
         }
     }
 
-    func placePart(kind: String, at point: ELabPoint) {
+    func placePart(kind: String, at point: ELabPoint, ignoreArmedRealPart: Bool = false) {
         if kind.hasPrefix("realpart:") {
             let partID = String(kind.dropFirst("realpart:".count))
             if let rp = PartsBinStore.shared.part(id: partID) {
@@ -1204,7 +1288,7 @@ final class WorkbenchStore: ObservableObject {
                 return
             }
         }
-        if let armed = armedRealPart, armed.compatibleKinds.contains(kind) {
+        if !ignoreArmedRealPart, let armed = armedRealPart, armed.compatibleKinds.contains(kind) {
             Task { _ = await placeRealPart(armed, at: point) }
             return
         }
@@ -1324,6 +1408,7 @@ final class WorkbenchStore: ObservableObject {
 
         Task {
             if targetSheet != (snap.activeSheet ?? "") {
+                suppressNextSheetAutoFit = true
                 await runCommand("sheet.open", params: ["id": .string(targetSheet)])
             }
             selectObject(targetID)
@@ -1332,6 +1417,14 @@ final class WorkbenchStore: ObservableObject {
                     focusTargetPoint = ELabPoint(x: pin.x, y: pin.y)
                 } else {
                     focusTargetPoint = part.position
+                }
+            } else if let wire = scene?.wires.first(where: { $0.id == targetID }), !wire.points.isEmpty {
+                let mid = wire.points[wire.points.count / 2]
+                if wire.points.count == 2 {
+                    focusTargetPoint = ELabPoint(x: (wire.points[0].x + wire.points[1].x) * 0.5,
+                                                 y: (wire.points[0].y + wire.points[1].y) * 0.5)
+                } else {
+                    focusTargetPoint = mid
                 }
             }
         }
@@ -1390,11 +1483,7 @@ final class WorkbenchStore: ObservableObject {
             title: "Open example circuit?",
             message: "Your current circuit has unsaved changes. A recovery copy will be archived before loading this example."
         ) { [weak self] in
-            if self?.isViewingLocalIndustrialPCB == true {
-                self?.isViewingLocalIndustrialPCB = false
-                self?.optimizingIndustrialSignature = nil
-                self?.forceAcceptNextBackendEnvelope = true
-            }
+            // Let executeCommandSerialized perform atomic Industrial PCB exit + pollOnce(force: true)
             await self?.runCommand("example.load", params: ["id": .string(exampleID), "discard_changes": .bool(true)], toastMessage: title.map { "Loaded \($0)" })
         }
     }
@@ -1453,11 +1542,10 @@ final class WorkbenchStore: ObservableObject {
         }
 
         // Populate immediate placed board so 2D & 3D views never show a stale/empty board
+        // Do NOT increment busyCount here so switching to another live circuit isn't blocked from polling
         pcbLayout = PCBAutoLayoutEngine.autoPlace(from: nextSnap, existing: nil, strategy: strategy)
         optimizingIndustrialSignature = sig
         isOptimizingPCB = true
-        busyCount += 1
-        isBusy = true
         notify("Loaded \(exInfo.title) — routing 6-Layer PCB in background…")
 
         // Use a dedicated Foundation.Thread with a 4 MB stack for large multi-layer portfolio optimization
@@ -1480,9 +1568,7 @@ final class WorkbenchStore: ObservableObject {
             let optimized = PCBAutoLayoutEngine.autoOptimize(from: box.snap, existing: nil, strategy: box.strategy)
             let report = PCBPhysicsAnalyzer.analyze(layout: optimized, snapshot: box.snap)
             Task { @MainActor in
-                guard let store = box.store else { return }
-                store.busyCount = max(0, store.busyCount - 1)
-                store.isBusy = store.busyCount > 0
+                guard let store = box.store, !store.isDetached else { return }
                 if store.optimizingIndustrialSignature == box.sig {
                     store.optimizingIndustrialSignature = nil
                     store.isOptimizingPCB = false
@@ -1534,6 +1620,11 @@ final class WorkbenchStore: ObservableObject {
 
     @discardableResult
     func performProjectSave(name: String, existingID: String?) async -> Bool {
+        if isViewingLocalIndustrialPCB {
+            notify("Industrial PCB references are read-only; export Gerbers, BOM, or Shop Drawings instead.", isError: false)
+            return false
+        }
+        await commandQueueTail?.value
         guard let client, let guards = currentGuards else { return false }
         do {
             let env = try await client.projectAction(
@@ -1544,6 +1635,7 @@ final class WorkbenchStore: ObservableObject {
                 generation: guards.generation
             )
             applyEnvelope(env, forceFit: false)
+            savePhysicalLayouts()
             await refreshProjects()
             if let savedID = env.workspace?.projectID ?? existingID {
                 RecentCircuitsStore.shared.recordLibraryProject(id: savedID, name: name)
@@ -1561,7 +1653,9 @@ final class WorkbenchStore: ObservableObject {
             title: isRecovery ? "Recover circuit copy?" : "Open “\(entry.name)”?",
             message: "Your current circuit has unsaved changes. It will be archived in Recovery History before opening."
         ) { [weak self] in
-            guard let self, let client = self.client, let guards = self.currentGuards else { return }
+            guard let self else { return }
+            await self.commandQueueTail?.value
+            guard let client = self.client, let guards = self.currentGuards else { return }
             do {
                 let env = try await client.projectAction(
                     action: isRecovery ? "recover" : "open",
@@ -1592,6 +1686,7 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func setProjectTrashed(_ entry: ProjectEntry, trashed: Bool) async {
+        await commandQueueTail?.value
         guard let client, let guards = currentGuards else { return }
         do {
             let env = try await client.projectAction(
@@ -1631,7 +1726,9 @@ final class WorkbenchStore: ObservableObject {
             title: "Open \(url.lastPathComponent)?",
             message: "Your current circuit has unsaved changes. A recovery copy will be archived before importing."
         ) { [weak self] in
-            guard let self, let client = self.client, let guards = self.currentGuards else { return }
+            guard let self else { return }
+            await self.commandQueueTail?.value
+            guard let client = self.client, let guards = self.currentGuards else { return }
             do {
                 let data = try Data(contentsOf: url)
                 _ = try await client.uploadProject(
@@ -1689,6 +1786,10 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func exportArtifact(kind: String, defaultFilename: String, fileExtension: String, id: String? = nil) {
+        if isViewingLocalIndustrialPCB {
+            notify("Use PCB Export or Shop Drawing Studio to export Industrial PCB references.", isError: false)
+            return
+        }
         let panel = NSSavePanel()
         panel.title = "Export \(fileExtension.uppercased())"
         panel.nameFieldStringValue = defaultFilename
@@ -1698,6 +1799,7 @@ final class WorkbenchStore: ObservableObject {
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
+            await commandQueueTail?.value
             guard let client, let guards = currentGuards else { return }
             do {
                 let data = try await client.downloadArtifact(kind: kind, id: id, revision: guards.revision, generation: guards.generation)
@@ -1711,7 +1813,12 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func shareArtifact(kind: String, defaultFilename: String, id: String? = nil) {
+        if isViewingLocalIndustrialPCB {
+            notify("Use Shop Drawing Studio or PCB Export to share Industrial PCB references.", isError: false)
+            return
+        }
         Task {
+            await commandQueueTail?.value
             guard let client, let guards = currentGuards else { return }
             do {
                 let data = try await client.downloadArtifact(kind: kind, id: id, revision: guards.revision, generation: guards.generation)
@@ -1731,6 +1838,7 @@ final class WorkbenchStore: ObservableObject {
         panel.allowedContentTypes = [.json]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
+            await commandQueueTail?.value
             guard let client, let guards = currentGuards else { return }
             do {
                 let data = try Data(contentsOf: url)
@@ -1744,18 +1852,21 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func printSchematic() {
+        if isViewingLocalIndustrialPCB {
+            activeModal = .shopDrawing
+            return
+        }
         Task {
+            await commandQueueTail?.value
             guard let client, let guards = currentGuards else { return }
             do {
                 let pdfData = try await client.downloadArtifact(kind: "pdf", revision: guards.revision, generation: guards.generation)
-                let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("MacELab-Print-\(UUID().uuidString.prefix(6)).pdf")
-                try pdfData.write(to: tmpURL)
                 if let pdfDoc = NSPDFImageRep(data: pdfData) {
                     let imageView = NSImageView(frame: NSRect(origin: .zero, size: pdfDoc.size))
                     let image = NSImage(size: pdfDoc.size)
                     image.addRepresentation(pdfDoc)
                     imageView.image = image
-                    let printInfo = NSPrintInfo.shared
+                    let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo()
                     printInfo.orientation = pdfDoc.size.width > pdfDoc.size.height ? .landscape : .portrait
                     printInfo.horizontalPagination = .fit
                     printInfo.verticalPagination = .fit
@@ -1764,6 +1875,8 @@ final class WorkbenchStore: ObservableObject {
                     op.showsProgressPanel = true
                     op.run()
                 } else {
+                    let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("MacELab-Print-\(UUID().uuidString.prefix(6)).pdf")
+                    try pdfData.write(to: tmpURL)
                     NSWorkspace.shared.open(tmpURL)
                 }
             } catch {
@@ -1857,8 +1970,9 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func playAudioPreview() {
-        Task { [weak self] in
-            guard let self, let client = self.client, let guards = self.currentGuards else { return }
+        audioLoadTask?.cancel()
+        audioLoadTask = Task { [weak self] in
+            guard let self, !self.isDetached, let client = self.client, let guards = self.currentGuards else { return }
             guard let audio = self.snapshot?.audio, audio.status == "completed", audio.sourceCurrent == true, let audioID = audio.id else {
                 self.notify("Render a current audio preview first.", isError: true)
                 return
@@ -1869,10 +1983,12 @@ final class WorkbenchStore: ObservableObject {
                     wavData = cached
                 } else {
                     wavData = try await client.downloadArtifact(kind: "audio-wav", id: audioID, revision: guards.revision, generation: guards.generation)
+                    guard !self.isDetached && !Task.isCancelled else { return }
                     self.cachedAudioWAV = wavData
                     self.loadedAudioID = audioID
                     self.audioWaveformPeaks = Self.extractWAVPeaks(from: wavData, buckets: 72)
                 }
+                guard !self.isDetached && !Task.isCancelled else { return }
                 let player = try AVAudioPlayer(data: wavData)
                 player.prepareToPlay()
                 self.audioPlayer = player
@@ -1917,10 +2033,10 @@ final class WorkbenchStore: ObservableObject {
     private var layoutStorageKey: String {
         if let pid = workspace.projectID, !pid.isEmpty { return "proj_\(pid)" }
         if let exID = snapshot?.example?.info.id, !exID.isEmpty { return "ex_\(exID)" }
-        return "workspace_active"
+        return persistCookie ? "workspace_active" : "workspace_tab_\(sessionInstanceKey)"
     }
 
-    func syncPhysicalLayoutsIfNeeded() {
+    func syncPhysicalLayoutsIfNeeded(generationChanged: Bool = false) {
         let sig = PhysicalNetlistHelper.circuitSignature(for: snapshot)
         guard !sig.isEmpty else { return }
         if optimizingIndustrialSignature == sig {
@@ -1946,9 +2062,28 @@ final class WorkbenchStore: ObservableObject {
             clearPCBUndoHistory()
             return
         }
-        assignedRealParts = [:]
+        // Only clear real part assignments when switching documents; normal schematic edits preserve existing assignments!
+        if generationChanged {
+            assignedRealParts = [:]
+        } else {
+            let validIDs = Set((snapshot?.components ?? []).map(\.id))
+            assignedRealParts = assignedRealParts.filter { validIDs.contains($0.key) }
+        }
         breadboardLayout = BreadboardAutoBuilder.autoBuild(from: snapshot)
         pcbLayout = PCBAutoLayoutEngine.autoOptimize(from: snapshot, existing: pcbLayout.placements.isEmpty ? nil : pcbLayout, strategy: pcbLayoutStrategy)
+        // Re-apply surviving realPartIDs onto rebuilt PCB placements
+        if !assignedRealParts.isEmpty {
+            let bin = PartsBinStore.shared
+            for i in pcbLayout.placements.indices {
+                let cid = pcbLayout.placements[i].componentID
+                if let rpID = assignedRealParts[cid] {
+                    pcbLayout.placements[i].realPartID = rpID
+                    if let spec = bin.part(id: rpID) {
+                        pcbLayout.placements[i].footprintStyle = spec.packageCode.mountingStyle
+                    }
+                }
+            }
+        }
         savePhysicalLayouts()
         clearPCBUndoHistory()
     }
@@ -2019,16 +2154,30 @@ final class WorkbenchStore: ObservableObject {
 
         // Apply live electrical & thermal parameters to the ELab Go engine
         if syncSolver, let comp = snapshot?.components.first(where: { $0.id == cid }) {
-            // 1. Update component value if part has a fixed value that differs meaningfully (resistors/caps/inductors/zeners)
-            if let fixedVal = part.fixedValue, let fixedUnit = part.fixedUnit,
-               ["resistor", "capacitor", "inductor", "zener"].contains(comp.kind) {
-                let currentVal = comp.value ?? 0
-                if currentVal <= 0 || abs(fixedVal - currentVal) / max(fixedVal, currentVal) > 0.01 {
-                    let formatted = EngineeringFormat.value(fixedVal, unit: fixedUnit, digits: 3)
-                    _ = await runCommand("component.set", params: [
-                        "id": .string(cid),
-                        "value": .string(formatted)
-                    ])
+            let posix = Locale(identifier: "en_US_POSIX")
+            // 1. Update component value if part has a fixed value within ELab's domain (formatted as POSIX plain SI number to avoid unsupported mΩ prefix)
+            if let fixedVal = part.fixedValue, fixedVal.isFinite, fixedVal > 0,
+               ["resistor", "capacitor", "inductor", "zener", "linear-regulator", "ldo-regulator"].contains(comp.kind) {
+                let domain: ClosedRange<Double>? = {
+                    switch comp.kind {
+                    case "resistor": return 10.0...100_000.0
+                    case "capacitor": return 1e-12...1.0
+                    case "inductor": return 1e-6...100.0
+                    case "zener": return 1.0...24.0
+                    case "linear-regulator", "ldo-regulator": return 1.2...12.0
+                    default: return nil
+                    }
+                }()
+                if let range = domain {
+                    let clampedVal = min(max(fixedVal, range.lowerBound), range.upperBound)
+                    let currentVal = comp.value ?? 0
+                    if currentVal <= 0 || abs(clampedVal - currentVal) / max(clampedVal, currentVal) > 0.01 {
+                        let formatted = String(format: "%.6g", locale: posix, clampedVal)
+                        _ = await runCommand("component.set", params: [
+                            "id": .string(cid),
+                            "value": .string(formatted)
+                        ], silentError: true)
+                    }
                 }
             }
 
@@ -2064,6 +2213,20 @@ final class WorkbenchStore: ObservableObject {
                 ])
             }
 
+            // 2b-ii. JFET IDSS / Vp cutoff / lambda profile (ELab jfet.configure)
+            if let jf = part.simulation.jfet, (comp.kind == "njfet" || comp.kind == "pjfet") {
+                let idss = min(max(jf.idssA, 1e-4), 1.0)
+                let magVp = min(max(abs(jf.cutoffV), 0.5), 15.0)
+                let signedVp = comp.kind == "njfet" ? -magVp : magVp
+                let lam = min(max(jf.lambdaPerV, 0.0), 0.1)
+                _ = await runCommand("jfet.configure", params: [
+                    "id": .string(cid),
+                    "idss_a": .number(idss),
+                    "cutoff_v": .number(signedVp),
+                    "lambda_per_v": .number(lam)
+                ], silentError: true)
+            }
+
             // 2c. Diode / Schottky / LED forward-drop profile (Is, n, Rs)
             if let d = part.simulation.diode, ["diode", "schottky", "zener", "led"].contains(comp.kind) {
                 _ = await runCommand("diode.profile.set", params: [
@@ -2080,12 +2243,6 @@ final class WorkbenchStore: ObservableObject {
 
             // 2d. Linear / LDO Regulator dropout, output resistance & current limit profile
             if let r = part.simulation.regulator, (comp.kind == "linear-regulator" || comp.kind == "ldo-regulator") {
-                if let fixedV = part.fixedValue, fixedV > 0 {
-                    _ = await runCommand("component.set", params: [
-                        "id": .string(cid),
-                        "value": .string(EngineeringFormat.value(fixedV, unit: "V", digits: 3))
-                    ])
-                }
                 _ = await runCommand("regulator.profile.set", params: [
                     "id": .string(cid),
                     "enabled": .bool(true),
@@ -2110,23 +2267,29 @@ final class WorkbenchStore: ObservableObject {
                 ])
             }
 
-            // 4. Passive ESR / leakage / inductor winding DCR (zero out kind-inapplicable fields per ELab validator)
+            // 4. Passive ESR / leakage / inductor winding DCR (clamped to ELab passive_losses.go bounds)
             if let p = part.simulation.passive, (comp.kind == "capacitor" || comp.kind == "inductor") {
                 let isCap = comp.kind == "capacitor"
+                let esr = (isCap && p.esrOhm > 0) ? min(max(p.esrOhm, 0.001), 1e5) : 0.0
+                let leak = (isCap && p.leakageOhm > 0) ? min(max(p.leakageOhm, 1000.0), 1e12) : 0.0
+                let wind = (!isCap && p.windingOhm > 0) ? min(max(p.windingOhm, 0.001), 1e5) : 0.0
                 _ = await runCommand("passive.configure", params: [
                     "id": .string(cid),
                     "enabled": .bool(true),
                     "parameters": .object([
                         "version": .string("elab.passive-loss.v1"),
-                        "esr_ohm": .number(isCap ? max(0, p.esrOhm) : 0),
-                        "leakage_resistance_ohm": .number(isCap ? max(0, p.leakageOhm) : 0),
-                        "winding_resistance_ohm": .number(isCap ? 0 : max(0, p.windingOhm))
+                        "esr_ohm": .number(esr),
+                        "leakage_resistance_ohm": .number(leak),
+                        "winding_resistance_ohm": .number(wind)
                     ])
-                ])
+                ], silentError: true)
             }
 
-            // 5. Thermal self-heating model (resistor/diode/npn/pnp)
+            // 5. Thermal self-heating model (clamped to ELab thermal.go bounds; alpha only on resistors)
             if let th = part.simulation.thermal, ["resistor", "diode", "npn", "pnp"].contains(comp.kind) {
+                let rth = min(max(th.rthJAKPerW, 0.1), 2000.0)
+                let cth = min(max(th.cthJPerK, 0.001), 10.0)
+                let alpha = comp.kind == "resistor" ? min(max(th.alphaPerK, -0.005), 0.005) : 0.0
                 _ = await runCommand("thermal.configure", params: [
                     "id": .string(cid),
                     "enabled": .bool(true),
@@ -2134,11 +2297,11 @@ final class WorkbenchStore: ObservableObject {
                         "version": .string("elab.electrothermal.v1"),
                         "ambient_c": .number(25.0),
                         "self_heating": .bool(true),
-                        "thermal_resistance_k_per_w": .number(th.rthJAKPerW),
-                        "thermal_capacitance_j_per_k": .number(th.cthJPerK),
-                        "resistance_coefficient_per_k": .number(th.alphaPerK)
+                        "thermal_resistance_k_per_w": .number(rth),
+                        "thermal_capacitance_j_per_k": .number(cth),
+                        "resistance_coefficient_per_k": .number(alpha)
                     ])
-                ])
+                ], silentError: true)
             }
         }
 
@@ -2158,13 +2321,37 @@ final class WorkbenchStore: ObservableObject {
             pcbLayout.placements[idx].realPartID = nil
         }
         savePhysicalLayouts()
+        if let comp = snapshot?.components.first(where: { $0.id == cid }), !isViewingLocalIndustrialPCB {
+            Task { [weak self] in
+                guard let self else { return }
+                switch comp.kind {
+                case "npn", "pnp":
+                    _ = await self.runCommand("transistor.profile.set", params: ["id": .string(cid), "enabled": .bool(false)], silentError: true)
+                case "nmos", "pmos":
+                    _ = await self.runCommand("mosfet.profile.set", params: ["id": .string(cid), "enabled": .bool(false)], silentError: true)
+                case "diode", "schottky", "zener", "led":
+                    _ = await self.runCommand("diode.profile.set", params: ["id": .string(cid), "enabled": .bool(false)], silentError: true)
+                case "linear-regulator", "ldo-regulator":
+                    _ = await self.runCommand("regulator.profile.set", params: ["id": .string(cid), "enabled": .bool(false)], silentError: true)
+                case "opamp":
+                    _ = await self.runCommand("opamp.dynamics.set", params: ["id": .string(cid), "enabled": .bool(false)], silentError: true)
+                case "capacitor", "inductor":
+                    _ = await self.runCommand("passive.configure", params: ["id": .string(cid), "enabled": .bool(false)], silentError: true)
+                default:
+                    break
+                }
+                if ["resistor", "diode", "npn", "pnp"].contains(comp.kind) {
+                    _ = await self.runCommand("thermal.configure", params: ["id": .string(cid), "enabled": .bool(false)], silentError: true)
+                }
+            }
+        }
         notify("Reset \(cid) to generic part")
     }
 
     @discardableResult
     func autoAssignRealParts(preferSMD: Bool = true, syncSolver: Bool = true, binStore: PartsBinStore? = nil) async -> RealPartAutoAssignReport {
         let activeBin = binStore ?? PartsBinStore.shared
-        let binQty = Dictionary(uniqueKeysWithValues: activeBin.binEntries.map { ($0.key, $0.value.quantityOnHand) })
+        let binQty = Dictionary(activeBin.binEntries.map { ($0.key, $0.value.quantityOnHand) }, uniquingKeysWith: { _, latest in latest })
         let report = RealPartAutoAssigner.autoAssign(
             snapshot: snapshot,
             netInfo: pcbAnalysis.netInfo,
@@ -2181,9 +2368,9 @@ final class WorkbenchStore: ObservableObject {
         }
         savePhysicalLayouts()
 
-        // Push live solver parameters for assigned active parts (BJTs, MOSFETs, Diodes/LEDs, Regulators, Op-Amps)
+        // Push live solver parameters & fixed values for assigned parts
         if syncSolver {
-            for (cid, part) in report.assignments where part.simulation.hasSolverParameters {
+            for (cid, part) in report.assignments where part.simulation.hasSolverParameters || part.fixedValue != nil {
                 await assignRealPart(part, toComponentID: cid, syncSolver: true)
             }
         }

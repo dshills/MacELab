@@ -203,9 +203,16 @@ struct RealRegulatorPreset: Codable, Equatable, Hashable, Sendable {
     let currentLimitA: Double
 }
 
+struct RealJFETPreset: Codable, Equatable, Hashable, Sendable {
+    let idssA: Double
+    let cutoffV: Double
+    let lambdaPerV: Double
+}
+
 struct RealPartSimulationProfile: Codable, Equatable, Hashable, Sendable {
     var bipolar: RealBipolarPreset?
     var mosfet: RealMOSFETPreset?
+    var jfet: RealJFETPreset?
     var diode: RealDiodePreset?
     var regulator: RealRegulatorPreset?
     var opamp: RealOpAmpPreset?
@@ -213,7 +220,7 @@ struct RealPartSimulationProfile: Codable, Equatable, Hashable, Sendable {
     var thermal: RealThermalPreset?
 
     var hasSolverParameters: Bool {
-        bipolar != nil || mosfet != nil || diode != nil || regulator != nil || opamp != nil || passive != nil || thermal != nil
+        bipolar != nil || mosfet != nil || jfet != nil || diode != nil || regulator != nil || opamp != nil || passive != nil || thermal != nil
     }
 
     static let none = RealPartSimulationProfile()
@@ -368,11 +375,20 @@ enum RealPartFitEvaluator {
             maxV = abs(only)
         }
 
-        // Fallback resistor current/power estimate if netInfo is light
-        if component.kind == "resistor", let r = component.value, r > 0, powerW == 0, maxV > 0 {
+        // Fallback resistor current/power estimate ONLY when both terminals are measured (prevents open-circuit false overload)
+        if component.kind == "resistor", let r = component.value, r > 0, powerW == 0, termVoltages.count >= 2, maxV > 0 {
             let estI = maxV / r
             maxI = max(maxI, estI)
             powerW = (maxV * maxV) / r
+        }
+
+        var worstHeadline: String?
+        func record(_ sev: RealPartFitSeverity, _ msg: String) {
+            details.append(msg)
+            if sev > worst || (sev == worst && worstHeadline == nil) {
+                worst = sev
+                worstHeadline = msg
+            }
         }
 
         var pRatio: Double?
@@ -380,11 +396,9 @@ enum RealPartFitEvaluator {
             let r = powerW / pMax
             pRatio = r
             if r > 0.95 {
-                worst = max(worst, .overload)
-                details.append("Power \(EngineeringFormat.value(powerW, unit: "W", digits: 3)) exceeds \(EngineeringFormat.value(pMax, unit: "W", digits: 3)) limit")
+                record(.overload, "Power \(EngineeringFormat.value(powerW, unit: "W", digits: 3)) exceeds \(EngineeringFormat.value(pMax, unit: "W", digits: 3)) limit")
             } else if r > 0.65 {
-                worst = max(worst, .tight)
-                details.append("Power at \(Int((r * 100).rounded()))% of \(EngineeringFormat.value(pMax, unit: "W", digits: 3)) rating")
+                record(.tight, "Power at \(Int((r * 100).rounded()))% of \(EngineeringFormat.value(pMax, unit: "W", digits: 3)) rating")
             } else if powerW > 1e-6 {
                 details.append("Power \(EngineeringFormat.value(powerW, unit: "W", digits: 3)) / \(EngineeringFormat.value(pMax, unit: "W", digits: 3)) (\(Int((r * 100).rounded()))%)")
             }
@@ -395,11 +409,9 @@ enum RealPartFitEvaluator {
             let r = maxV / vMax
             vRatio = r
             if r > 0.95 {
-                worst = max(worst, .overload)
-                details.append("Voltage \(EngineeringFormat.value(maxV, unit: "V", digits: 3)) exceeds \(EngineeringFormat.value(vMax, unit: "V", digits: 3)) max")
+                record(.overload, "Voltage \(EngineeringFormat.value(maxV, unit: "V", digits: 3)) exceeds \(EngineeringFormat.value(vMax, unit: "V", digits: 3)) max")
             } else if r > 0.75 {
-                worst = max(worst, .tight)
-                details.append("Voltage at \(Int((r * 100).rounded()))% of \(EngineeringFormat.value(vMax, unit: "V", digits: 3)) max")
+                record(.tight, "Voltage at \(Int((r * 100).rounded()))% of \(EngineeringFormat.value(vMax, unit: "V", digits: 3)) max")
             }
         }
 
@@ -408,11 +420,9 @@ enum RealPartFitEvaluator {
             let r = maxI / iMax
             iRatio = r
             if r > 0.95 {
-                worst = max(worst, .overload)
-                details.append("Current \(EngineeringFormat.value(maxI, unit: "A", digits: 3)) exceeds \(EngineeringFormat.value(iMax, unit: "A", digits: 3)) max")
+                record(.overload, "Current \(EngineeringFormat.value(maxI, unit: "A", digits: 3)) exceeds \(EngineeringFormat.value(iMax, unit: "A", digits: 3)) max")
             } else if r > 0.75 {
-                worst = max(worst, .tight)
-                details.append("Current at \(Int((r * 100).rounded()))% of \(EngineeringFormat.value(iMax, unit: "A", digits: 3)) max")
+                record(.tight, "Current at \(Int((r * 100).rounded()))% of \(EngineeringFormat.value(iMax, unit: "A", digits: 3)) max")
             }
         }
 
@@ -420,8 +430,7 @@ enum RealPartFitEvaluator {
         if let fixed = part.fixedValue, fixed > 0, let compVal = component.value, compVal > 0 {
             let relDiff = abs(fixed - compVal) / max(fixed, compVal)
             if relDiff > 0.12 {
-                if worst == .excellent { worst = .valueMismatch }
-                details.append("Part is \(part.valueDisplay ?? "") vs schematic \(EngineeringFormat.value(compVal, unit: component.unit ?? "", digits: 3))")
+                record(.valueMismatch, "Part is \(part.valueDisplay ?? "") vs schematic \(EngineeringFormat.value(compVal, unit: component.unit ?? "", digits: 3))")
             }
         }
 
@@ -430,11 +439,11 @@ enum RealPartFitEvaluator {
         case .excellent:
             headline = details.first ?? "Safe operating margin in this circuit"
         case .valueMismatch:
-            headline = details.first ?? "Value differs from schematic (assigning updates value)"
+            headline = worstHeadline ?? "Value differs from schematic (assigning updates value)"
         case .tight:
-            headline = details.first ?? "Running warm — consider next larger package"
+            headline = worstHeadline ?? "Running warm — consider next larger package"
         case .overload:
-            headline = details.first ?? "Exceeds datasheet absolute maximum rating!"
+            headline = worstHeadline ?? "Exceeds datasheet absolute maximum rating!"
         }
 
         return RealPartFitResult(

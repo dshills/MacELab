@@ -75,11 +75,13 @@ struct CapabilitySpec: Codable, Identifiable, Equatable, Sendable {
     let summary: String?
     let description: String?
     let mutation: Bool?
+    let inputSchema: JSONValue?
     let paramsSchema: JSONValue?
     let params: JSONValue?
 
     enum CodingKeys: String, CodingKey {
         case id, summary, description, mutation, params
+        case inputSchema = "input_schema"
         case paramsSchema = "params_schema"
     }
 }
@@ -702,14 +704,21 @@ struct MeasurementReading: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+struct MeasurementTarget: Codable, Equatable, Sendable {
+    let kind: String?
+    let id: String?
+    let anchor: String?
+}
+
 struct MeasurementInspection: Codable, Equatable, Sendable {
+    let target: MeasurementTarget?
     let resultKind: String?
     let available: Bool?
     let reason: String?
     let readings: [MeasurementReading]?
 
     enum CodingKeys: String, CodingKey {
-        case available, reason, readings
+        case target, available, reason, readings
         case resultKind = "result_kind"
     }
 }
@@ -784,16 +793,27 @@ struct LEDState: Codable, Equatable, Sendable {
     }
 }
 
-struct TransientResult: Codable, Equatable, Sendable {
+struct TransientSample: Codable, Equatable, Sendable {
     let timeS: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case timeS = "time_s"
+    }
+}
+
+struct TransientResult: Codable, Equatable, Sendable {
+    let rawTimeS: Double?
+    let sample: TransientSample?
     let stale: Bool?
     let inputMode: String?
     let pendingInputMode: String?
     let sourceID: String?
 
+    var timeS: Double? { rawTimeS ?? sample?.timeS }
+
     enum CodingKeys: String, CodingKey {
-        case stale
-        case timeS = "time_s"
+        case sample, stale
+        case rawTimeS = "time_s"
         case inputMode = "input_mode"
         case pendingInputMode = "pending_input_mode"
         case sourceID = "source_id"
@@ -820,16 +840,34 @@ struct PulseTiming: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let frequencyText: String?
     let dutyText: String?
-    let highS: Double?
-    let lowS: Double?
+    let frequencyHz: Double?
+    let dutyPercent: Double?
+    let rawHighS: Double?
+    let rawLowS: Double?
     let periodS: Double?
+
+    var highS: Double? {
+        if let rawHighS { return rawHighS }
+        guard let p = periodS ?? frequencyHz.flatMap({ $0 > 0 ? 1.0 / $0 : nil }),
+              let d = dutyPercent else { return nil }
+        return p * (d / 100.0)
+    }
+
+    var lowS: Double? {
+        if let rawLowS { return rawLowS }
+        guard let p = periodS ?? frequencyHz.flatMap({ $0 > 0 ? 1.0 / $0 : nil }),
+              let d = dutyPercent else { return nil }
+        return p * (1.0 - d / 100.0)
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
         case frequencyText = "frequency_text"
         case dutyText = "duty_text"
-        case highS = "high_s"
-        case lowS = "low_s"
+        case frequencyHz = "frequency_hz"
+        case dutyPercent = "duty_percent"
+        case rawHighS = "high_s"
+        case rawLowS = "low_s"
         case periodS = "period_s"
     }
 }
@@ -839,10 +877,16 @@ struct PulseTiming: Codable, Identifiable, Equatable, Sendable {
 struct ScopeWindow: Codable, Equatable, Sendable {
     var startS: Double?
     var endS: Double?
+    var mode: String?
     var auto: Bool?
 
+    var isAuto: Bool {
+        if let mode { return mode == "live" }
+        return auto ?? true
+    }
+
     enum CodingKeys: String, CodingKey {
-        case auto
+        case mode, auto
         case startS = "start_s"
         case endS = "end_s"
     }
@@ -904,6 +948,20 @@ struct ScopeStatistics: Codable, Identifiable, Equatable, Sendable {
     let peakToPeak: Double?
 
     var id: String { probeID ?? probe?.id ?? UUID().uuidString }
+
+    var effectivePeakToPeak: Double? {
+        if let pp = peakToPeak, pp.isFinite { return pp }
+        if let lo = min, let hi = max, lo.isFinite, hi.isFinite { return Swift.max(0.0, hi - lo) }
+        return nil
+    }
+
+    var effectiveACRMS: Double? {
+        if let ac = acRMS, ac.isFinite { return ac }
+        if let r = rms, let m = mean, r.isFinite, m.isFinite {
+            return sqrt(Swift.max(0.0, r * r - m * m))
+        }
+        return nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case probe, count, min, max

@@ -17,10 +17,20 @@ struct ParsedSpiceModel: Equatable, Sendable, Identifiable {
         case "NJF": return "njfet"
         case "PJF": return "pjfet"
         case "D":
-            // Schottky diodes have high saturation current Is (>= 1e-8 A) or low emission coeff (<= 1.25)
+            // Detect Zener diodes when BV is in standard Zener range with IBV or a Zener model name
+            if let bv = params["BV"].map({ abs($0) }), bv >= 1.8, bv <= 200.0 {
+                let upperName = modelName.uppercased()
+                let hasZenerName = upperName.contains("BZX") || upperName.contains("BZT")
+                    || upperName.contains("1N47") || upperName.contains("1N52")
+                    || upperName.contains("MMBZ") || upperName.contains("ZENER")
+                if params["IBV"] != nil || hasZenerName {
+                    return "zener"
+                }
+            }
+            // Schottky diodes have high saturation current Is (>= 1e-6 A) or Is >= 1e-7 A with low emission coeff (<= 1.25)
             let isA = params["IS"] ?? 1e-12
             let n = params["N"] ?? 1.6
-            if isA >= 1e-8 || n <= 1.25 { return "schottky" }
+            if isA >= 1e-6 || (isA >= 1e-7 && n <= 1.25) { return "schottky" }
             return "diode"
         default: return "npn"
         }
@@ -28,6 +38,7 @@ struct ParsedSpiceModel: Equatable, Sendable, Identifiable {
 
     var compatibleKinds: [String] {
         if spiceType.uppercased() == "D" {
+            if elabKind == "zener" { return ["zener"] }
             return elabKind == "schottky" ? ["schottky", "diode"] : ["diode"]
         }
         return [elabKind]
@@ -89,11 +100,11 @@ struct ParsedSpiceModel: Equatable, Sendable, Identifiable {
                 cbcF: cjc
             )
             sim.thermal = RealThermalPreset(rthJAKPerW: defaultRth, cthJPerK: 0.015, alphaPerK: 0)
-        } else if upperType == "NMOS" || upperType == "PMOS" || upperType == "NJF" || upperType == "PJF" {
+        } else if upperType == "NMOS" || upperType == "PMOS" {
             let vtoRaw = abs(params["VTO"] ?? params["VT0"] ?? 1.5)
-            let vth = min(max(vtoRaw, 0.2), 12.0)
+            let vth = min(max(vtoRaw, 0.2), 10.0)
             let kpRaw = params["KP"] ?? params["BETA"] ?? 2.0
-            let beta = min(max(kpRaw, 0.01), 100.0)
+            let beta = min(max(kpRaw, 1e-4), 500.0)
             let lambda = min(max(params["LAMBDA"] ?? 0.02, 0.0), 0.5)
             sim.mosfet = RealMOSFETPreset(
                 thresholdV: vth,
@@ -101,8 +112,20 @@ struct ParsedSpiceModel: Equatable, Sendable, Identifiable {
                 lambdaPerV: lambda
             )
             sim.thermal = RealThermalPreset(rthJAKPerW: defaultRth, cthJPerK: 0.02, alphaPerK: 0)
+        } else if upperType == "NJF" || upperType == "PJF" {
+            let vtoMag = min(max(abs(params["VTO"] ?? params["VT0"] ?? 2.0), 0.2), 15.0)
+            let cutoffV = upperType == "NJF" ? -vtoMag : vtoMag
+            let betaRaw = max(1e-6, params["BETA"] ?? 1e-3)
+            let idssA = min(max(betaRaw * vtoMag * vtoMag, 1e-5), 5.0)
+            let lambda = min(max(params["LAMBDA"] ?? 0.01, 0.0), 0.5)
+            sim.jfet = RealJFETPreset(
+                idssA: idssA,
+                cutoffV: cutoffV,
+                lambdaPerV: lambda
+            )
+            sim.thermal = RealThermalPreset(rthJAKPerW: defaultRth, cthJPerK: 0.02, alphaPerK: 0)
         } else if upperType == "D" {
-            let isA = min(max(params["IS"] ?? 1e-12, 1e-18), 1e-4)
+            let isA = min(max(params["IS"] ?? 1e-12, 1e-30), 1e-2)
             let n = min(max(params["N"] ?? 1.6, 0.8), 4.0)
             let rs = min(max(params["RS"] ?? 0.2, 0.001), 100.0)
             sim.diode = RealDiodePreset(
@@ -123,17 +146,24 @@ struct ParsedSpiceModel: Equatable, Sendable, Identifiable {
             if let m = sim.mosfet {
                 return String(format: "SPICE Import · Vth=%.2fV, β=%.2fA/V²", m.thresholdV, m.betaAPerV2)
             }
+            if let j = sim.jfet {
+                return String(format: "SPICE Import · Idss=%.2fmA, Vp=%.2fV", j.idssA * 1000, j.cutoffV)
+            }
+            if elabKind == "zener", let bv = params["BV"] {
+                return String(format: "SPICE Import · Zener Vz=%.2fV", abs(bv))
+            }
             if let d = sim.diode {
                 return String(format: "SPICE Import · n=%.2f, Rs=%.2fΩ", d.emissionCoeff, d.seriesResistanceOhm)
             }
             if let bv = params["BV"] {
-                return "SPICE Import · BV=\(Int(bv))V"
+                return "SPICE Import · BV=\(Int(abs(bv)))V"
             }
             return "SPICE .model (\(upperType)) · \(params.count) params"
         }()
 
         let defaultP = DatasheetSpecExtractor.defaultPowerForPackage(pkg)
         let isPowerPkg = (pkg == .dpak || pkg == .d2pak || pkg == .to220)
+        let zenerFixedV: Double? = (elabKind == "zener") ? params["BV"].map { abs($0) } : nil
 
         return RealPartSpec(
             id: "custom-spice-\(slug.isEmpty ? UUID().uuidString.prefix(8).lowercased() : slug)",
@@ -143,11 +173,11 @@ struct ParsedSpiceModel: Equatable, Sendable, Identifiable {
             compatibleKinds: compatibleKinds,
             summary: "Imported from vendor SPICE .model (\(upperType)) card with \(params.count) extracted parameters.",
             packageCode: pkg,
-            fixedValue: nil,
-            fixedUnit: nil,
+            fixedValue: zenerFixedV,
+            fixedUnit: zenerFixedV != nil ? "V" : nil,
             pinout: pinout,
             ratings: RealPartRatings(
-                maxVoltageV: maxVoltageV ?? params["BV"] ?? (upperType == "D" ? 100 : 40),
+                maxVoltageV: maxVoltageV ?? params["BV"].map { abs($0) } ?? (upperType == "D" ? 100 : 40),
                 maxCurrentA: maxCurrentA ?? (isPowerPkg ? 3.0 : 0.2),
                 maxPowerW: maxPowerW ?? defaultP,
                 rthJA: defaultRth,
@@ -172,13 +202,20 @@ enum SpiceModelParser {
 
     /// Parses all standard SPICE `.model <NAME> <TYPE>(KEY=VAL ...)` cards (supports multiline `+` continuations & SPICE unit suffixes).
     static func parseAll(_ rawText: String) -> [ParsedSpiceModel] {
-        // Strip comment lines (* ...), join SPICE '+' continuation lines
+        // Strip comment lines (* ...), inline ';' and '$' comments BEFORE empty check so comment-only lines never break '+' continuations
         var logicalLines: [String] = []
         for rawLine in rawText.components(separatedBy: .newlines) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("*") { continue }
-            // Strip inline ';' comments
-            let noComment = trimmed.components(separatedBy: ";").first ?? trimmed
+            var stripped = trimmed
+            if let semiIdx = stripped.firstIndex(of: ";") {
+                stripped = String(stripped[..<semiIdx])
+            }
+            if let dollarIdx = stripped.firstIndex(of: "$") {
+                stripped = String(stripped[..<dollarIdx])
+            }
+            let noComment = stripped.trimmingCharacters(in: .whitespaces)
+            if noComment.isEmpty { continue }
             if noComment.hasPrefix("+"), !logicalLines.isEmpty {
                 logicalLines[logicalLines.count - 1] += " " + noComment.dropFirst()
             } else {
@@ -204,8 +241,15 @@ enum SpiceModelParser {
 
             var params: [String: Double] = [:]
             var i = 3
+            var insideParens = false
             while i < tokens.count {
-                if tokens[i] == "(" || tokens[i] == ")" {
+                if tokens[i] == "(" {
+                    insideParens = true
+                    i += 1
+                    continue
+                }
+                if tokens[i] == ")" {
+                    if insideParens { break }
                     i += 1
                     continue
                 }
@@ -240,10 +284,15 @@ enum SpiceModelParser {
         let tail = String(s[rTail]).trimmingCharacters(in: .whitespaces)
         if tail.isEmpty { return base }
 
-        // Multi-char SPICE scale prefixes first ("meg", "mil"), then single-char ("f","p","n","u","µ","m","k","g","t")
+        // Explicit bare "amp"/"amps" unit before SPICE single-letter 'a' (atto = 1e-18)
+        if tail == "amp" || tail == "amps" {
+            return base
+        }
+
+        // Multi-char SPICE scale prefixes first ("meg", "mil"), then single-char ("a","f","p","n","u","µ","m","k","g","t")
         let prefixes: [(String, Double)] = [
             ("meg", 1e6), ("mil", 25.4e-6),
-            ("f", 1e-15), ("p", 1e-12), ("n", 1e-9), ("u", 1e-6), ("µ", 1e-6), ("μ", 1e-6),
+            ("a", 1e-18), ("f", 1e-15), ("p", 1e-12), ("n", 1e-9), ("u", 1e-6), ("µ", 1e-6), ("μ", 1e-6),
             ("m", 1e-3), ("k", 1e3), ("g", 1e9), ("t", 1e12)
         ]
         for (pre, mult) in prefixes {
@@ -252,7 +301,7 @@ enum SpiceModelParser {
             }
         }
         // Bare unit without scale prefix (e.g. "40v", "0.2ohm", "100hz")
-        if ["v", "a", "w", "h", "s", "f", "ohm", "ohms", "hz"].contains(where: { tail.hasPrefix($0) }) {
+        if ["v", "w", "h", "s", "ohm", "ohms", "hz"].contains(where: { tail.hasPrefix($0) }) {
             return base
         }
         return nil

@@ -20,7 +20,8 @@ enum ELabClientError: LocalizedError {
 actor ELabClient {
     let baseURL: URL
     private let session: URLSession
-    private let cookieFileURL: URL?
+    private var isInvalidated = false
+    private var cookieFileURL: URL?
     private var workspaceCookieValue: String?
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
@@ -48,10 +49,26 @@ actor ELabClient {
         workspaceCookieValue
     }
 
+    /// Promotes this client to persist its workspace token (e.g. when primary Tab 0 is closed).
+    func enableCookiePersistence(dataDirectory: URL) {
+        let url = dataDirectory.appendingPathComponent("workspace-cookie.txt")
+        self.cookieFileURL = url
+        if let token = workspaceCookieValue, !token.isEmpty {
+            try? token.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    func invalidate() {
+        isInvalidated = true
+        session.invalidateAndCancel()
+    }
+
     // MARK: - Core HTTP plumbing
 
     private func makeRequest(path: String, query: [URLQueryItem] = [], method: String = "GET", contentType: String? = nil, body: Data? = nil) throws -> URLRequest {
-        var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+        guard var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false) else {
+            throw ELabClientError.invalidResponse
+        }
         if !query.isEmpty {
             components.queryItems = query
         }
@@ -92,6 +109,7 @@ actor ELabClient {
     }
 
     private func performRaw(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard !isInvalidated else { throw CancellationError() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw ELabClientError.invalidResponse

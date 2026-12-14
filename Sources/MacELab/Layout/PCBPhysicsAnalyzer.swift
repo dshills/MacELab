@@ -879,7 +879,7 @@ enum PCBPhysicsAnalyzer {
                                 code: "emi-broadside",
                                 category: .emi,
                                 severity: "warning",
-                                title: "Broadside parallel overlap: \(a.netID) (F.Cu) over \(b.netID) (B.Cu)",
+                                title: "Broadside parallel overlap: \(a.netID) (\(a.layer.rawValue)) over \(b.netID) (\(b.layer.rawValue))",
                                 explanation: "Running a switching trace directly above an analog trace on opposite layers creates strong broadside coupling.",
                                 action: "Cross traces orthogonally at 90° so overlap area is minimal.",
                                 locationMM: hitPt,
@@ -1352,6 +1352,9 @@ enum PCBPhysicsAnalyzer {
             let ring = (via.outerMM - via.drillMM) * 0.5
             minAnnularRing = min(minAnnularRing, ring)
             drillHoles.append((PCBPointMM(x: via.xMM, y: via.yMM), via.drillMM * 0.5))
+        }
+        for mh in layout.mountingHoleCenters {
+            drillHoles.append((mh, 1.60)) // Ø3.2 mm M3 mounting hole
         }
         var drillViolations = 0
         for i in 0..<drillHoles.count {

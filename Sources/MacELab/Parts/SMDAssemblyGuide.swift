@@ -109,9 +109,17 @@ enum SMDTopMarkingDecoder {
         case "resistor", "inductor":
             return "Non-polarized — either orientation works."
         case "capacitor":
-            let isElec = realPart?.packageCode == .smdElec6x5 || realPart?.packageCode == .smdElec8x10 || (comp.value ?? 0) >= 10e-6
+            let isElec: Bool
+            if let rp = realPart {
+                isElec = rp.packageCode == .smdElec6x5 || rp.packageCode == .smdElec8x10 || rp.packageCode == .radialCap
+            } else {
+                isElec = (comp.value ?? 0) >= 10e-6
+            }
             return isElec ? "POLARIZED: align black crescent / chamfered edge to (−) pad." : "Non-polarized MLCC — keep in labeled tape until placing."
         case "led":
+            if realPart?.isSMD == false {
+                return "POLARIZED: align flat side / shorter lead to square K (−) pad."
+            }
             return "POLARIZED: match green dot / arrow / cathode mark on underside to K pad."
         case "diode", "schottky", "zener":
             return "POLARIZED: align laser/silver cathode band to square K pad."
@@ -147,9 +155,14 @@ enum SMDTopMarkingDecoder {
     static func resistorEIA4Digit(ohms: Double) -> String {
         guard ohms > 0 && ohms.isFinite else { return "—" }
         if ohms < 1.0 {
-            let centi = Int((ohms * 100.0).rounded())
-            if centi >= 100 { return "1R00" }
-            return String(format: "R%02d", centi)
+            let milli = Int((ohms * 1000.0).rounded())
+            if milli >= 1000 { return "1R00" }
+            return String(format: "R%03d", max(1, milli))
+        }
+        if ohms < 10.0 {
+            let hundredths = Int((ohms * 100.0).rounded())
+            if hundredths >= 1000 { return "10R0" }
+            return String(format: "%dR%02d", hundredths / 100, hundredths % 100)
         }
         if ohms < 100.0 {
             let tenths = Int((ohms * 10.0).rounded())
@@ -169,6 +182,11 @@ enum SMDTopMarkingDecoder {
             return "\(max(1, Int(nH.rounded())))N"
         }
         let uH = henries * 1e6
+        if uH < 1.0 {
+            let hundredths = Int((uH * 100.0).rounded())
+            if hundredths >= 100 { return "1R0" }
+            return String(format: "R%02d", max(1, hundredths))
+        }
         if uH < 10.0 {
             let tenths = Int((uH * 10.0).rounded())
             if tenths >= 100 { return "100" }
@@ -227,6 +245,7 @@ enum SMDAssemblyPlanBuilder {
         }
 
         struct Acc {
+            let keyKind: String
             let title: String
             let value: String
             let mpn: String?
@@ -267,6 +286,7 @@ enum SMDAssemblyPlanBuilder {
                 let binLoc = rp.flatMap { binEntries[$0.id]?.locationLabel }
                 let rank = solderingOrderRank(pkg: rp?.packageCode, isSMD: fp.style == .smd, kind: comp.kind)
                 map[key] = Acc(
+                    keyKind: key.mpnOrKind,
                     title: rp?.mpn ?? comp.name,
                     value: valStr,
                     mpn: rp?.mpn,
@@ -283,13 +303,17 @@ enum SMDAssemblyPlanBuilder {
 
         let sorted = map.values.sorted { a, b in
             if a.sortRank != b.sortRank { return a.sortRank < b.sortRank }
-            return a.title < b.title
+            if a.title != b.title { return a.title < b.title }
+            if a.value != b.value { return a.value < b.value }
+            if a.pkg != b.pkg { return a.pkg < b.pkg }
+            if a.keyKind != b.keyKind { return a.keyKind < b.keyKind }
+            return (a.ids.min() ?? "") < (b.ids.min() ?? "")
         }
 
         let groups: [SMDAssemblyGroup] = sorted.enumerated().map { idx, item in
             let ids = item.ids.sorted()
             return SMDAssemblyGroup(
-                id: "\(side.rawValue)-\(item.title)-\(item.value)-\(item.pkg)",
+                id: "\(side.rawValue)-\(item.keyKind)-\(item.title)-\(item.value)-\(item.pkg)",
                 stepNumber: idx + 1,
                 title: item.title,
                 valueDisplay: item.value,
@@ -379,10 +403,15 @@ enum SMDAssemblyHTMLExporter {
                 let p = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                 let pw = isRot ? pad.padHeightMM : pad.padWidthMM
                 let ph = isRot ? pad.padWidthMM : pad.padHeightMM
+                let isPin1OrCathode = pad.isSquare || pad.pinNumber == 1 || pad.terminalName.lowercased() == "cathode"
+                let padClass = isPin1OrCathode ? "pad pin1" : "pad"
                 if pad.isSMD || pad.isSquare {
-                    padSVG += String(format: "<rect x=\"%.2f\" y=\"%.2f\" width=\"%.2f\" height=\"%.2f\" rx=\"0.15\" class=\"pad\"/>", p.x - pw / 2, p.y - ph / 2, pw, ph)
+                    padSVG += String(format: "<rect x=\"%.2f\" y=\"%.2f\" width=\"%.2f\" height=\"%.2f\" rx=\"0.15\" class=\"%@\"/>", p.x - pw / 2, p.y - ph / 2, pw, ph, padClass)
                 } else {
-                    padSVG += String(format: "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" class=\"pad\"/>", p.x, p.y, max(pw, ph) / 2)
+                    padSVG += String(format: "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" class=\"%@\"/>", p.x, p.y, max(pw, ph) / 2, padClass)
+                }
+                if isPin1OrCathode && fp.pads.count >= 2 {
+                    padSVG += String(format: "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"0.28\" class=\"pin1dot\"/>", p.x, p.y)
                 }
             }
             svgParts += String(
@@ -448,6 +477,8 @@ enum SMDAssemblyHTMLExporter {
           svg { max-width: 100%; max-height: 100%; background: #0d3a36; border-radius: 8px; box-shadow: 0 10px 35px rgba(0,0,0,0.55); border: 1.5px solid #2dd4bf; }
           .fp .body { fill: rgba(15,23,34,0.88); stroke: #cbd5e1; stroke-width: 0.18; }
           .fp .pad { fill: #eab308; }
+          .fp .pad.pin1 { stroke: #ffffff; stroke-width: 0.16; }
+          .fp .pin1dot { fill: #f97316; pointer-events: none; }
           .fp .ref { fill: #f8fafc; font-size: 1.5px; font-family: ui-monospace, monospace; text-anchor: middle; pointer-events: none; }
           .fp.hl .body { fill: rgba(34,211,238,0.45); stroke: #22d3ee; stroke-width: 0.55; }
           .fp.hl .pad { fill: #fb923c; }
@@ -476,7 +507,8 @@ enum SMDAssemblyHTMLExporter {
         </main>
         <script>
         const KEY = '\(storageKey)';
-        let placed = JSON.parse(localStorage.getItem(KEY) || '{}');
+        let placed = {};
+        try { placed = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { placed = {}; }
         let curSide = 'front';
         function updateStats() {
           let total = document.querySelectorAll('.fp').length;
@@ -491,7 +523,7 @@ enum SMDAssemblyHTMLExporter {
         }
         function togglePlaced(cb, key, csv) {
           placed[key] = cb.checked;
-          localStorage.setItem(KEY, JSON.stringify(placed));
+          try { localStorage.setItem(KEY, JSON.stringify(placed)); } catch (e) {}
           cb.closest('.row').classList.toggle('placed', cb.checked);
           csv.split(',').forEach(id => {
             const g = document.querySelector('.fp[data-id="' + id + '"]');

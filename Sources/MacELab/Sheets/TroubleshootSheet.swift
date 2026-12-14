@@ -64,6 +64,7 @@ struct TroubleshootSheet: View {
                                         }
                                         .buttonStyle(.borderedProminent)
                                         .controlSize(.small)
+                                        .disabled(isLoading)
                                     }
                                     .padding(10)
                                     .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
@@ -90,7 +91,7 @@ struct TroubleshootSheet: View {
                                 }
                             } else if isLoading {
                                 ProgressView("Inspecting circuit…")
-                            } else {
+                            } else if response != nil {
                                 Label("No wiring or startup problems were detected.", systemImage: "checkmark.circle.fill")
                                     .foregroundStyle(.green)
                                     .font(.system(size: 12.5, weight: .medium))

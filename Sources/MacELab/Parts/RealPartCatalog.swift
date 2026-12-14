@@ -107,8 +107,8 @@ enum CuratedRealPartLibrary {
 
     private static func smdResistors() -> [RealPartSpec] {
         let twoPin = [
-            RealPartPinMapping(pinNumber: 1, terminalName: "a", label: "1"),
-            RealPartPinMapping(pinNumber: 2, terminalName: "b", label: "2")
+            RealPartPinMapping(pinNumber: 1, terminalName: "1", label: "1"),
+            RealPartPinMapping(pinNumber: 2, terminalName: "2", label: "2")
         ]
 
         // 0805 1% 1/8W Yageo RC0805FR-07 series (JLCPCB Basic staples)
@@ -240,8 +240,8 @@ enum CuratedRealPartLibrary {
 
     private static func smdCapacitors() -> [RealPartSpec] {
         let twoPin = [
-            RealPartPinMapping(pinNumber: 1, terminalName: "a", label: "+ / 1"),
-            RealPartPinMapping(pinNumber: 2, terminalName: "b", label: "- / 2")
+            RealPartPinMapping(pinNumber: 1, terminalName: "1", label: "+ / 1"),
+            RealPartPinMapping(pinNumber: 2, terminalName: "2", label: "- / 2")
         ]
         let mlcc0805: [(f: Double, code: String, v: Double, diel: String, esr: Double, lcsc: String)] = [
             (10e-12, "10p", 50, "C0G/NP0", 0.05, "C1791"),
@@ -346,8 +346,8 @@ enum CuratedRealPartLibrary {
 
     private static func smdInductors() -> [RealPartSpec] {
         let twoPin = [
-            RealPartPinMapping(pinNumber: 1, terminalName: "a", label: "1"),
-            RealPartPinMapping(pinNumber: 2, terminalName: "b", label: "2")
+            RealPartPinMapping(pinNumber: 1, terminalName: "1", label: "1"),
+            RealPartPinMapping(pinNumber: 2, terminalName: "2", label: "2")
         ]
         let coils: [(id: String, mpn: String, h: Double, dcr: Double, iSat: Double, pkg: SMDPackageCode, lcsc: String)] = [
             ("smd-ind-4u7-4x4", "NR4018T4R7M", 4.7e-6, 0.09, 2.0, .smdInd4x4, "C169395"),
@@ -983,7 +983,13 @@ enum CuratedRealPartLibrary {
             RealPartSpec(
                 id: "tht-ic-lm358n", mpn: "LM358P", manufacturer: "Texas Instruments", category: .opampAnalog,
                 compatibleKinds: ["opamp"], summary: "DIP-8 breadboard dual op-amp (1 MHz GBW, 0.3 V/µs slew).",
-                packageCode: .dip8, fixedValue: nil, fixedUnit: nil, pinout: [],
+                packageCode: .dip8, fixedValue: nil, fixedUnit: nil, pinout: [
+                    RealPartPinMapping(pinNumber: 1, terminalName: "out", label: "OUT A"),
+                    RealPartPinMapping(pinNumber: 2, terminalName: "inverting", label: "IN- A"),
+                    RealPartPinMapping(pinNumber: 3, terminalName: "noninverting", label: "IN+ A"),
+                    RealPartPinMapping(pinNumber: 4, terminalName: "vminus", label: "V- / GND"),
+                    RealPartPinMapping(pinNumber: 8, terminalName: "vplus", label: "V+")
+                ],
                 ratings: RealPartRatings(maxVoltageV: 32, maxCurrentA: 0.04, maxPowerW: 0.5, rthJA: 100, maxTjC: 125, materialNote: "DIP-8 · 1 MHz · 0.3 V/µs"),
                 simulation: RealPartSimulationProfile(opamp: RealOpAmpPreset(gbwHz: 1_000_000, slewVPerS: 300_000)),
                 lcscCode: "C7951", typicalUnitPriceUSD: 0.25, tags: ["Breadboard", "THT", "DIP-8"], source: .bundled, catalogRevision: catalogRevision
@@ -991,7 +997,16 @@ enum CuratedRealPartLibrary {
             RealPartSpec(
                 id: "tht-ic-ne555p", mpn: "NE555P", manufacturer: "Texas Instruments", category: .logicTimer,
                 compatibleKinds: ["timer555"], summary: "Classic DIP-8 breadboard 555 timer IC.",
-                packageCode: .dip8, fixedValue: nil, fixedUnit: nil, pinout: [],
+                packageCode: .dip8, fixedValue: nil, fixedUnit: nil, pinout: [
+                    RealPartPinMapping(pinNumber: 1, terminalName: "gnd", label: "GND"),
+                    RealPartPinMapping(pinNumber: 2, terminalName: "trigger", label: "TRIG"),
+                    RealPartPinMapping(pinNumber: 3, terminalName: "out", label: "OUT"),
+                    RealPartPinMapping(pinNumber: 4, terminalName: "reset", label: "RST"),
+                    RealPartPinMapping(pinNumber: 5, terminalName: "control", label: "CTRL"),
+                    RealPartPinMapping(pinNumber: 6, terminalName: "threshold", label: "THRES"),
+                    RealPartPinMapping(pinNumber: 7, terminalName: "discharge", label: "DISCH"),
+                    RealPartPinMapping(pinNumber: 8, terminalName: "vcc", label: "VCC")
+                ],
                 ratings: RealPartRatings(maxVoltageV: 16, maxCurrentA: 0.2, maxPowerW: 0.6, rthJA: 100, maxTjC: 150, materialNote: "DIP-8 555 Timer"),
                 simulation: .none, lcscCode: "C7593", typicalUnitPriceUSD: 0.28, tags: ["Breadboard", "THT", "DIP-8"], source: .bundled, catalogRevision: catalogRevision
             ),
@@ -1231,6 +1246,7 @@ final class PartsBinStore: ObservableObject {
 
     func clearBin() {
         binEntries.removeAll()
+        lastBuildDeduction = nil
         saveBin()
     }
 
@@ -1246,6 +1262,13 @@ final class PartsBinStore: ObservableObject {
     func deleteCustomPart(id: String) {
         customParts.removeAll(where: { $0.id == id })
         binEntries.removeValue(forKey: id)
+        if let last = lastBuildDeduction {
+            var remaining = last.deductedByPartID
+            remaining.removeValue(forKey: id)
+            lastBuildDeduction = remaining.isEmpty
+                ? nil
+                : BinBuildDeduction(id: last.id, projectTitle: last.projectTitle, boardCount: last.boardCount, deductedByPartID: remaining)
+        }
         saveCustomParts()
         saveBin()
     }
@@ -1263,30 +1286,26 @@ final class PartsBinStore: ObservableObject {
         let decoded = try JSONDecoder().decode([RealPartSpec].self, from: data)
         let bundledIDs = Set(CuratedRealPartLibrary.allBundledParts.map(\.id))
         for rawPart in decoded {
-            let safePart: RealPartSpec
-            if bundledIDs.contains(rawPart.id) {
-                safePart = RealPartSpec(
-                    id: "custom-import-\(rawPart.id)",
-                    mpn: rawPart.mpn,
-                    manufacturer: rawPart.manufacturer,
-                    category: rawPart.category,
-                    compatibleKinds: rawPart.compatibleKinds,
-                    summary: rawPart.summary,
-                    packageCode: rawPart.packageCode,
-                    fixedValue: rawPart.fixedValue,
-                    fixedUnit: rawPart.fixedUnit,
-                    pinout: rawPart.pinout,
-                    ratings: rawPart.ratings,
-                    simulation: rawPart.simulation,
-                    lcscCode: rawPart.lcscCode,
-                    typicalUnitPriceUSD: rawPart.typicalUnitPriceUSD,
-                    tags: rawPart.tags,
-                    source: .custom,
-                    catalogRevision: rawPart.catalogRevision
-                )
-            } else {
-                safePart = rawPart
-            }
+            let resolvedID = bundledIDs.contains(rawPart.id) ? "custom-import-\(rawPart.id)" : rawPart.id
+            let safePart = RealPartSpec(
+                id: resolvedID,
+                mpn: rawPart.mpn,
+                manufacturer: rawPart.manufacturer,
+                category: rawPart.category,
+                compatibleKinds: rawPart.compatibleKinds,
+                summary: rawPart.summary,
+                packageCode: rawPart.packageCode,
+                fixedValue: rawPart.fixedValue,
+                fixedUnit: rawPart.fixedUnit,
+                pinout: rawPart.pinout,
+                ratings: rawPart.ratings,
+                simulation: rawPart.simulation,
+                lcscCode: rawPart.lcscCode,
+                typicalUnitPriceUSD: rawPart.typicalUnitPriceUSD,
+                tags: rawPart.tags,
+                source: .custom,
+                catalogRevision: rawPart.catalogRevision
+            )
             customParts.removeAll(where: { $0.id == safePart.id })
             customParts.append(safePart)
         }

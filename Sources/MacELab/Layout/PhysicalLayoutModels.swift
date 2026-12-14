@@ -174,6 +174,8 @@ enum PhysicalFootprintLibrary {
                 }
                 // Fuzzy match common aliases (e.g., "a"/"b" vs "1"/"2", "in_pos" vs "noninverting")
                 let lower = mapped.lowercased()
+                if (lower == "a" || lower == "1"), let t = terms.first(where: { $0 == "1" || $0.lowercased() == "a" }) { return t }
+                if (lower == "b" || lower == "2"), let t = terms.first(where: { $0 == "2" || $0.lowercased() == "b" }) { return t }
                 if lower == "anode", let t = terms.first(where: { $0.lowercased().contains("anod") || $0 == "+" || $0 == "positive" }) { return t }
                 if lower == "cathode", let t = terms.first(where: { $0.lowercased().contains("cath") || $0 == "-" || $0 == "negative" }) { return t }
                 if lower == "base", let t = terms.first(where: { $0.lowercased().hasPrefix("b") }) { return t }
@@ -291,11 +293,11 @@ enum PhysicalFootprintLibrary {
                     FootprintPad(terminalName: t3, pinNumber: 3, xMM: 2.28 * scale, yMM: 2.8 * scale, drillMM: 0, padWidthMM: 1.3 * scale, padHeightMM: 2.1 * scale, isSquare: false, isSMD: true)
                 ]
             )
-        case .soic8, .tssop8, .soic14, .soic16:
+        case .soic8, .tssop8, .soic14, .soic16, .dip8, .dip14, .dip16:
             let pkgPinCount: Int = {
                 switch realPart.packageCode {
-                case .soic16: return 16
-                case .soic14: return 14
+                case .soic16, .dip16: return 16
+                case .soic14, .dip14: return 14
                 default: return 8
                 }
             }()
@@ -325,7 +327,21 @@ enum PhysicalFootprintLibrary {
                 }
                 return terms
             }()
-            return dualRowFootprint(id: realPart.packageCode.rawValue, name: "\(realPart.mpn) (\(realPart.packageCode.rawValue))", terminals: orderedTerms, artwork: .dipIC, smd: true)
+            let isSMD = realPart.packageCode.isSMD
+            if realPart.packageCode == .tssop8 {
+                return dualRowFootprint(
+                    id: realPart.packageCode.rawValue,
+                    name: "\(realPart.mpn) (\(realPart.packageCode.rawValue))",
+                    terminals: orderedTerms,
+                    artwork: .dipIC,
+                    smd: true,
+                    pitchMM: 0.65,
+                    rowSpanMM: 5.7,
+                    padWMM: 0.40,
+                    padHMM: 1.45
+                )
+            }
+            return dualRowFootprint(id: realPart.packageCode.rawValue, name: "\(realPart.mpn) (\(realPart.packageCode.rawValue))", terminals: orderedTerms, artwork: .dipIC, smd: isSMD)
         case .to92, .to220:
             let isPower = realPart.packageCode == .to220
             return FootprintSpec(
@@ -473,10 +489,22 @@ enum PhysicalFootprintLibrary {
         )
     }
 
-    private static func dualRowFootprint(id: String, name: String, terminals: [String], artwork: PhysicalArtworkKind, smd: Bool) -> FootprintSpec {
+    private static func dualRowFootprint(
+        id: String,
+        name: String,
+        terminals: [String],
+        artwork: PhysicalArtworkKind,
+        smd: Bool,
+        pitchMM customPitch: Double? = nil,
+        rowSpanMM customRowSpan: Double? = nil,
+        padWMM customPadW: Double? = nil,
+        padHMM customPadH: Double? = nil
+    ) -> FootprintSpec {
         let half = max(2, (terminals.count + 1) / 2)
-        let pitch = smd ? 1.27 : pitchMM
-        let rowSpan = smd ? 5.4 : 7.62
+        let pitch = customPitch ?? (smd ? 1.27 : pitchMM)
+        let rowSpan = customRowSpan ?? (smd ? 5.4 : 7.62)
+        let padW = customPadW ?? (smd ? 0.60 : 1.65)
+        let padH = customPadH ?? (smd ? 1.55 : 1.65)
         let startX = -Double(half - 1) * pitch * 0.5
         let pads = (0..<terminals.count).map { i -> FootprintPad in
             let isTopRow = i >= half
@@ -484,14 +512,14 @@ enum PhysicalFootprintLibrary {
             return FootprintPad(
                 terminalName: terminals[i], pinNumber: i + 1,
                 xMM: startX + Double(colIdx) * pitch, yMM: isTopRow ? -rowSpan * 0.5 : rowSpan * 0.5,
-                drillMM: smd ? 0 : 0.85, padWidthMM: smd ? 0.60 : 1.65, padHeightMM: smd ? 1.55 : 1.65,
+                drillMM: smd ? 0 : 0.85, padWidthMM: padW, padHeightMM: padH,
                 isSquare: !smd && i == 0, isSMD: smd
             )
         }
         return FootprintSpec(
             id: id, name: name, style: smd ? .smd : .tht,
-            bodyWidthMM: Double(half) * pitch + (smd ? 1.2 : 1.4), bodyHeightMM: smd ? 7.2 : (rowSpan - 0.8),
-            artwork: artwork, straddlesTrench: true, breadboardSpanCols: half, pads: pads
+            bodyWidthMM: Double(half) * pitch + (smd ? 1.2 : 1.4), bodyHeightMM: smd ? (rowSpan + padH + 0.25) : (rowSpan - 0.8),
+            artwork: artwork, straddlesTrench: !smd, breadboardSpanCols: half, pads: pads
         )
     }
 }

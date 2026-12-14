@@ -172,7 +172,8 @@ enum LabReportExporter {
                 let readings = snap.measurementInspection?.readings ?? []
                 var readingMap: [String: String] = [:]
                 for r in readings {
-                    let compID = String(r.probe.id.dropFirst(2))
+                    let raw = r.probe.id.hasPrefix("v:") || r.probe.id.hasPrefix("i:") ? String(r.probe.id.dropFirst(2)) : r.probe.id
+                    let compID = String(raw.split(separator: ".").first ?? Substring(raw))
                     if let val = r.value, val.isFinite {
                         let txt = EngineeringFormat.value(val, unit: r.probe.unit, digits: 3)
                         if let prev = readingMap[compID] {
@@ -181,6 +182,28 @@ enum LabReportExporter {
                             readingMap[compID] = txt
                         }
                     }
+                }
+                // Populate live wire voltage/current fallback for parts not currently in measurementInspection
+                var wireVByComp: [String: [Double]] = [:]
+                var wireIByComp: [String: Double] = [:]
+                for w in snap.display?.wires ?? [] {
+                    for ep in [w.from, w.to].compactMap({ $0 }) {
+                        if let dot = ep.firstIndex(of: ".") {
+                            let cid = String(ep[..<dot])
+                            if let v = w.voltage, v.isFinite { wireVByComp[cid, default: []].append(v) }
+                            if let c = w.current, c.isFinite { wireIByComp[cid] = max(wireIByComp[cid] ?? 0, abs(c)) }
+                        }
+                    }
+                }
+                for comp in physicalParts where readingMap[comp.id] == nil {
+                    var bits: [String] = []
+                    if let vs = wireVByComp[comp.id], vs.count >= 2, let lo = vs.min(), let hi = vs.max() {
+                        bits.append("ΔV \(EngineeringFormat.value(hi - lo, unit: "V", digits: 3))")
+                    }
+                    if let i = wireIByComp[comp.id], i > 1e-9 {
+                        bits.append("I \(EngineeringFormat.value(i, unit: "A", digits: 3))")
+                    }
+                    if !bits.isEmpty { readingMap[comp.id] = bits.joined(separator: " · ") }
                 }
 
                 let rowH: CGFloat = 18
@@ -191,7 +214,7 @@ enum LabReportExporter {
                 drawTableRow(in: ctx, y: hdrRect.minY + 4, cols: ["Ref", "Component", "Value / Model", "Live Measurement / Power"], bold: true)
                 cursorY -= rowH
 
-                for (idx, comp) in physicalParts.prefix(40).enumerated() {
+                for (idx, comp) in physicalParts.enumerated() {
                     if cursorY - rowH < bottomLimit {
                         beginNewPage()
                         let nh = CGRect(x: marginX, y: cursorY - rowH, width: contentW, height: rowH)
@@ -235,37 +258,56 @@ enum LabReportExporter {
             fillRoundedRect(ctx, rect: boxRect, radius: 6, color: NSColor(red: 0.95, green: 0.98, blue: 0.99, alpha: 1))
             strokeRoundedRect(ctx, rect: boxRect, radius: 6, color: NSColor(red: 0.72, green: 0.85, blue: 0.90, alpha: 1), lineWidth: 0.8)
 
-            let line1 = "Board: \(Int(pcbLayout.widthMM)) × \(Int(pcbLayout.heightMM)) mm (2-Layer FR-4, \(pcbLayout.solderMask.rawValue))   ·   Overall Score: \(report.overallScore)/100"
-            let line2 = "Thermal: \(report.thermalScore)/100 (Peak ~\(Int(report.maxBoardTempC.rounded())) °C, \(EngineeringFormat.value(report.totalPowerW, unit: "W")))   ·   EMI/3W: \(report.emiScore)/100   ·   GND Plane: \(report.groundIntegrityScore)/100   ·   DRC: \(report.manufacturabilityScore)/100"
-            let line3 = "Routing: \(pcbLayout.traces.count) traces · \(pcbLayout.vias.filter { $0.purpose == .signal }.count) signal vias · \(report.thermalViaCount) thermal vias · \(report.gndStitchViaCount) EMI GND fence vias"
+            let peakTempStr = report.maxBoardTempC.isFinite ? "\(Int(report.maxBoardTempC.rounded())) °C" : "—"
+            let line1 = "Board: \(Int(pcbLayout.widthMM)) × \(Int(pcbLayout.heightMM)) mm (\(pcbLayout.stackup.shortLabel) FR-4, \(pcbLayout.solderMask.rawValue))  ·  Score: \(report.overallScore)/100"
+            let line2 = "Thermal: \(report.thermalScore)/100 (~\(peakTempStr), \(EngineeringFormat.value(report.totalPowerW, unit: "W"))) · EMI: \(report.emiScore) · GND: \(report.groundIntegrityScore) · DRC: \(report.manufacturabilityScore)"
+            let line3 = "Routing: \(pcbLayout.traces.count) traces · \(pcbLayout.vias.filter { $0.purpose == .signal }.count) sig vias · \(report.thermalViaCount) thermal · \(report.gndStitchViaCount) GND fence"
 
-            drawText(line1, in: ctx, at: CGPoint(x: boxRect.minX + 12, y: boxRect.maxY - 20), font: .systemFont(ofSize: 10, weight: .bold), color: NSColor(white: 0.12, alpha: 1))
-            drawText(line2, in: ctx, at: CGPoint(x: boxRect.minX + 12, y: boxRect.maxY - 38), font: .systemFont(ofSize: 9.2, weight: .medium), color: NSColor(white: 0.25, alpha: 1))
-            drawText(line3, in: ctx, at: CGPoint(x: boxRect.minX + 12, y: boxRect.maxY - 54), font: .systemFont(ofSize: 9.0, weight: .regular), color: NSColor(white: 0.35, alpha: 1))
+            drawText(line1, in: ctx, at: CGPoint(x: boxRect.minX + 12, y: boxRect.maxY - 20), font: .systemFont(ofSize: 9.8, weight: .bold), color: NSColor(white: 0.12, alpha: 1))
+            drawText(line2, in: ctx, at: CGPoint(x: boxRect.minX + 12, y: boxRect.maxY - 38), font: .systemFont(ofSize: 8.8, weight: .medium), color: NSColor(white: 0.25, alpha: 1))
+            drawText(line3, in: ctx, at: CGPoint(x: boxRect.minX + 12, y: boxRect.maxY - 54), font: .systemFont(ofSize: 8.8, weight: .regular), color: NSColor(white: 0.35, alpha: 1))
             cursorY -= (boxH + 16)
         }
 
-        // 7. User Lab Notes & Observations
+        // 7. User Lab Notes & Observations (paginated by paragraph chunks so long notes never clip)
         let trimmedNotes = options.notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedNotes.isEmpty {
             let noteFont = NSFont.systemFont(ofSize: 10)
             let attrs: [NSAttributedString.Key: Any] = [.font: noteFont, .foregroundColor: NSColor(white: 0.16, alpha: 1)]
-            let attrStr = NSAttributedString(string: trimmedNotes, attributes: attrs)
-            let bounding = attrStr.boundingRect(with: NSSize(width: contentW - 20, height: 400), options: [.usesLineFragmentOrigin, .usesFontLeading])
-            let boxH = max(44, ceil(bounding.height) + 18)
-            ensureSpace(boxH + 34)
-            cursorY = drawSectionHeading("Lab Notes & Observations", in: ctx, y: cursorY)
+            let paragraphs = trimmedNotes.components(separatedBy: "\n")
+            var remaining = paragraphs[...]
+            var firstChunk = true
+            while !remaining.isEmpty {
+                ensureSpace(88)
+                cursorY = drawSectionHeading(firstChunk ? "Lab Notes & Observations" : "Lab Notes (Continued)", in: ctx, y: cursorY)
+                firstChunk = false
+                let maxBoxH = max(60, cursorY - bottomLimit - 12)
+                var chunkLines: [String] = []
+                while let nextLine = remaining.first {
+                    let candidate = (chunkLines + [nextLine]).joined(separator: "\n")
+                    let b = NSAttributedString(string: candidate, attributes: attrs)
+                        .boundingRect(with: NSSize(width: contentW - 20, height: CGFloat.greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading])
+                    if !chunkLines.isEmpty && ceil(b.height) + 18 > maxBoxH {
+                        break
+                    }
+                    chunkLines.append(nextLine)
+                    remaining = remaining.dropFirst()
+                }
+                let attrStr = NSAttributedString(string: chunkLines.joined(separator: "\n"), attributes: attrs)
+                let bounding = attrStr.boundingRect(with: NSSize(width: contentW - 20, height: maxBoxH - 16), options: [.usesLineFragmentOrigin, .usesFontLeading])
+                let boxH = min(maxBoxH, max(44, ceil(bounding.height) + 18))
+                let boxRect = CGRect(x: marginX, y: cursorY - boxH, width: contentW, height: boxH)
+                fillRoundedRect(ctx, rect: boxRect, radius: 6, color: NSColor(white: 0.985, alpha: 1))
+                strokeRoundedRect(ctx, rect: boxRect, radius: 6, color: NSColor(white: 0.85, alpha: 1), lineWidth: 0.8)
 
-            let boxRect = CGRect(x: marginX, y: cursorY - boxH, width: contentW, height: boxH)
-            fillRoundedRect(ctx, rect: boxRect, radius: 6, color: NSColor(white: 0.985, alpha: 1))
-            strokeRoundedRect(ctx, rect: boxRect, radius: 6, color: NSColor(white: 0.85, alpha: 1), lineWidth: 0.8)
-
-            NSGraphicsContext.saveGraphicsState()
-            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
-            NSGraphicsContext.current = nsCtx
-            attrStr.draw(in: boxRect.insetBy(dx: 10, dy: 8))
-            NSGraphicsContext.restoreGraphicsState()
-            cursorY -= (boxH + 14)
+                ctx.saveGState()
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+                attrStr.draw(in: boxRect.insetBy(dx: 10, dy: 8))
+                NSGraphicsContext.restoreGraphicsState()
+                ctx.restoreGState()
+                cursorY -= (boxH + 14)
+            }
         }
 
         drawFooter(in: ctx, page: pageNum, title: options.title)
@@ -314,13 +356,25 @@ enum LabReportExporter {
         let rightMargin: CGFloat = (hasV && hasI) ? 54 : 18
         let plotRect = CGRect(x: rect.minX + 54, y: rect.minY + 34, width: max(20, rect.width - 54 - rightMargin), height: max(20, rect.height - 58))
 
-        // Graticule grid
+        // Graticule grid — stroke ALL grid lines BEFORE drawing any text so AppKit text never wipes the CG path!
+        ctx.saveGState()
         ctx.setStrokeColor(NSColor(white: 1.0, alpha: 0.12).cgColor)
         ctx.setLineWidth(0.5)
         for i in 0...4 {
             let y = plotRect.minY + plotRect.height * CGFloat(i) / 4.0
             ctx.move(to: CGPoint(x: plotRect.minX, y: y))
             ctx.addLine(to: CGPoint(x: plotRect.maxX, y: y))
+        }
+        for i in 0...5 {
+            let x = plotRect.minX + plotRect.width * CGFloat(i) / 5.0
+            ctx.move(to: CGPoint(x: x, y: plotRect.minY))
+            ctx.addLine(to: CGPoint(x: x, y: plotRect.maxY))
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        for i in 0...4 {
+            let y = plotRect.minY + plotRect.height * CGFloat(i) / 4.0
             if hasV || !hasI {
                 let v = vMin + (vMax - vMin) * Double(i) / 4.0
                 drawText(EngineeringFormat.value(v, unit: "V", digits: 2), in: ctx, at: CGPoint(x: rect.minX + 8, y: y - 4), font: .monospacedSystemFont(ofSize: 7.5, weight: .regular), color: NSColor(white: 0.65, alpha: 1))
@@ -335,12 +389,9 @@ enum LabReportExporter {
         }
         for i in 0...5 {
             let x = plotRect.minX + plotRect.width * CGFloat(i) / 5.0
-            ctx.move(to: CGPoint(x: x, y: plotRect.minY))
-            ctx.addLine(to: CGPoint(x: x, y: plotRect.maxY))
             let t = frame.tMin + (frame.tMax - frame.tMin) * Double(i) / 5.0
             drawText(EngineeringFormat.time(t, digits: 2), in: ctx, at: CGPoint(x: x - 14, y: plotRect.minY - 12), font: .monospacedSystemFont(ofSize: 7.5, weight: .regular), color: NSColor(white: 0.65, alpha: 1))
         }
-        ctx.strokePath()
 
         // Traces
         let brightPalette: [NSColor] = [
@@ -386,7 +437,7 @@ enum LabReportExporter {
             ctx.strokePath()
         }
         // Trigger line if enabled
-        if trigger.enabled {
+        if trigger.enabled && trigger.level.isFinite {
             let trigCurr = frame.resolvedUnit == "A" && hasI
             let yLo = trigCurr ? iMin : vMin
             let yHi = trigCurr ? iMax : vMax
@@ -402,19 +453,21 @@ enum LabReportExporter {
         }
         ctx.restoreGState()
 
-        // Legend & Trigger/Cursor Readout Strip at top & bottom of plot box
+        // Legend & Trigger/Cursor Readout Strip (evenly fitted within rect width)
+        let legendCount = min(4, frame.traces.count) + (frame.mathTrace != nil ? 1 : 0)
+        let legendStep = max(72.0, (rect.width - 24) / CGFloat(max(1, legendCount)))
         var lx = rect.minX + 12
         for (idx, tr) in frame.traces.prefix(4).enumerated() {
             let c = brightPalette[idx % brightPalette.count]
             ctx.setFillColor(c.cgColor)
             ctx.fillEllipse(in: CGRect(x: lx, y: rect.maxY - 15, width: 6, height: 6))
-            drawText(tr.probe.label, in: ctx, at: CGPoint(x: lx + 9, y: rect.maxY - 17), font: .systemFont(ofSize: 8.5, weight: .semibold), color: .white)
-            lx += 105
+            drawText(String(tr.probe.label.prefix(16)), in: ctx, at: CGPoint(x: lx + 9, y: rect.maxY - 17), font: .systemFont(ofSize: 8.2, weight: .semibold), color: .white)
+            lx += legendStep
         }
-        if let mtr = frame.mathTrace {
+        if let mtr = frame.mathTrace, lx + 40 < rect.maxX {
             ctx.setFillColor(NSColor(red: 0.86, green: 0.42, blue: 1.0, alpha: 1).cgColor)
             ctx.fillEllipse(in: CGRect(x: lx, y: rect.maxY - 15, width: 6, height: 6))
-            drawText(mtr.probe.label, in: ctx, at: CGPoint(x: lx + 9, y: rect.maxY - 17), font: .systemFont(ofSize: 8.5, weight: .semibold), color: NSColor(red: 0.90, green: 0.65, blue: 1.0, alpha: 1))
+            drawText(String(mtr.probe.label.prefix(16)), in: ctx, at: CGPoint(x: lx + 9, y: rect.maxY - 17), font: .systemFont(ofSize: 8.2, weight: .semibold), color: NSColor(red: 0.90, green: 0.65, blue: 1.0, alpha: 1))
         }
 
         var footerBits: [String] = []
@@ -442,24 +495,53 @@ enum LabReportExporter {
         }
         let xs = finitePairs.map(\.x)
         let ys = finitePairs.map(\.y)
-        guard let xMin = xs.min(), let xMax = xs.max(), let yMinRaw = ys.min(), let yMaxRaw = ys.max(), xMax > xMin else { return }
+        guard let xMin = xs.min(), let xMax = xs.max(), let yMaxRaw = ys.max(), xMax > xMin else { return }
+        let isDB = activeProbe.unit == "dB"
+        let yMinRaw: Double = {
+            if isDB {
+                let useful = ys.filter { $0 > -290 }
+                let floorDB = max(yMaxRaw - 120.0, -120.0)
+                return max(floorDB, useful.min() ?? floorDB)
+            }
+            return ys.min() ?? 0
+        }()
         let ySpan = max(1e-9, yMaxRaw - yMinRaw)
         let yMin = yMinRaw - ySpan * 0.12
         let yMax = yMaxRaw + ySpan * 0.12
         let isLog = sweep.spacing == "logarithmic" && xMin > 0
+        let xUnit = sweep.target.unit ?? (isLog ? "Hz" : "")
 
         let plotRect = CGRect(x: rect.minX + 54, y: rect.minY + 26, width: rect.width - 70, height: rect.height - 46)
+        ctx.saveGState()
         ctx.setStrokeColor(NSColor(white: 0.88, alpha: 1).cgColor)
         ctx.setLineWidth(0.5)
         for i in 0...4 {
             let y = plotRect.minY + plotRect.height * CGFloat(i) / 4.0
             ctx.move(to: CGPoint(x: plotRect.minX, y: y))
             ctx.addLine(to: CGPoint(x: plotRect.maxX, y: y))
+        }
+        for i in 0...5 {
+            let x = plotRect.minX + plotRect.width * CGFloat(i) / 5.0
+            ctx.move(to: CGPoint(x: x, y: plotRect.minY))
+            ctx.addLine(to: CGPoint(x: x, y: plotRect.maxY))
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        for i in 0...4 {
+            let y = plotRect.minY + plotRect.height * CGFloat(i) / 4.0
             let val = yMin + (yMax - yMin) * Double(i) / 4.0
             drawText(EngineeringFormat.value(val, unit: activeProbe.unit, digits: 2), in: ctx, at: CGPoint(x: rect.minX + 8, y: y - 4), font: .monospacedSystemFont(ofSize: 7.5, weight: .regular), color: NSColor(white: 0.35, alpha: 1))
         }
-        ctx.strokePath()
+        for i in 0...5 {
+            let x = plotRect.minX + plotRect.width * CGFloat(i) / 5.0
+            let frac = Double(i) / 5.0
+            let xv = isLog ? pow(10.0, log10(xMin) + frac * (log10(xMax) - log10(xMin))) : (xMin + frac * (xMax - xMin))
+            drawText(EngineeringFormat.value(xv, unit: xUnit, digits: 2), in: ctx, at: CGPoint(x: x - 14, y: plotRect.minY - 12), font: .monospacedSystemFont(ofSize: 7.5, weight: .regular), color: NSColor(white: 0.35, alpha: 1))
+        }
 
+        ctx.saveGState()
+        ctx.clip(to: plotRect)
         ctx.setStrokeColor(plotColors[0].cgColor)
         ctx.setLineWidth(1.6)
         var started = false
@@ -467,12 +549,14 @@ enum LabReportExporter {
             let fx: Double = isLog
                 ? (log10(max(1e-12, pair.x)) - log10(xMin)) / max(1e-12, log10(xMax) - log10(xMin))
                 : (pair.x - xMin) / (xMax - xMin)
-            let fy = (pair.y - yMin) / max(1e-12, yMax - yMin)
+            let clampedY = max(yMin, min(yMax, pair.y))
+            let fy = (clampedY - yMin) / max(1e-12, yMax - yMin)
             let sx = plotRect.minX + plotRect.width * CGFloat(fx)
             let sy = plotRect.minY + plotRect.height * CGFloat(fy)
             if !started { ctx.move(to: CGPoint(x: sx, y: sy)); started = true } else { ctx.addLine(to: CGPoint(x: sx, y: sy)) }
         }
         ctx.strokePath()
+        ctx.restoreGState()
 
         drawText("\(activeProbe.label) vs \(sweep.target.componentID) \(sweep.target.parameter ?? "sweep")", in: ctx, at: CGPoint(x: rect.minX + 12, y: rect.maxY - 15), font: .systemFont(ofSize: 9, weight: .semibold), color: NSColor(white: 0.15, alpha: 1))
     }
@@ -491,11 +575,12 @@ enum LabReportExporter {
 
     private static func drawTableRow(in ctx: CGContext, y: CGFloat, cols: [String], bold: Bool) {
         let xs: [CGFloat] = [marginX + 6, marginX + 62, marginX + 204, marginX + 312]
+        let maxChars: [Int] = [9, 25, 18, 36]
         let font = bold ? NSFont.systemFont(ofSize: 8.8, weight: .bold) : NSFont.systemFont(ofSize: 8.6, weight: .regular)
         let color = bold ? NSColor(white: 0.12, alpha: 1) : NSColor(white: 0.20, alpha: 1)
         for (i, text) in cols.enumerated() where i < xs.count {
             let f = (i == 0 && !bold) ? NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold) : font
-            drawText(String(text.prefix(44)), in: ctx, at: CGPoint(x: xs[i], y: y), font: f, color: color)
+            drawText(String(text.prefix(maxChars[i])), in: ctx, at: CGPoint(x: xs[i], y: y), font: f, color: color)
         }
     }
 
@@ -510,11 +595,13 @@ enum LabReportExporter {
     }
 
     private static func drawText(_ text: String, in ctx: CGContext, at point: CGPoint, font: NSFont, color: NSColor) {
+        ctx.saveGState()
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         (text as NSString).draw(at: point, withAttributes: attrs)
         NSGraphicsContext.restoreGraphicsState()
+        ctx.restoreGState()
     }
 
     private static func fillRoundedRect(_ ctx: CGContext, rect: CGRect, radius: CGFloat, color: NSColor) {

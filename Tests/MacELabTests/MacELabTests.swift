@@ -2622,7 +2622,9 @@ final class MacELabTests: XCTestCase {
         let ampReport = CircuitExplainerEngine.analyze(snapshot: store.snapshot)
         XCTAssertEqual(ampReport.archetype, .audioPowerAmp, "Class-AB amplifier should be classified as Audio Power Amp")
         XCTAssertGreaterThanOrEqual(ampReport.stages.count, 4, "Class-AB amp should break into split power, preamp, VAS/bias, output, and load stages")
-        XCTAssertEqual(Set(ampReport.stages.flatMap(\.componentIDs)), Set(store.snapshot?.components.map(\.id) ?? []), "All 41 Class-AB parts must be accounted for across stages")
+        let nonElectricalKinds: Set<String> = ["junction", "net-label", "circuit-block"]
+        let expectedElectricalIDs = Set((store.snapshot?.components ?? []).filter { !nonElectricalKinds.contains($0.kind) }.map(\.id))
+        XCTAssertEqual(Set(ampReport.stages.flatMap(\.componentIDs)), expectedElectricalIDs, "All Class-AB electrical parts must be accounted for across stages (excluding non-electrical junctions/net-labels)")
     }
 
     @MainActor
@@ -3581,5 +3583,151 @@ final class MacELabTests: XCTestCase {
         let fabPage = try XCTUnwrap(drawing.vectorPages.first)
         let dxfString = String(decoding: PCBShopDrawingEngine.encodeDXF(page: fabPage), as: UTF8.self)
         XCTAssertTrue(dxfString.contains("TABLE\n2\nLAYER\n70\n\(PCBDrawingVectorPage.Layer.allCases.count)"), "DXF LAYER table must include group 70 count")
+    }
+
+    @MainActor
+    func testCodeReviewSweepPass2Regressions() throws {
+        // 1. CapabilitySpec must decode ELab's "input_schema" field
+        let capJSON = #"{"id":"component.set","name":"component.set","description":"Set value","input_schema":{"type":"object","properties":{"id":{"type":"string"}}}}"#.data(using: .utf8)!
+        let cap = try JSONDecoder().decode(CapabilitySpec.self, from: capJSON)
+        XCTAssertNotNil(cap.inputSchema, "CapabilitySpec must decode input_schema")
+
+        // 2. EngineeringFormat must always emit ASCII '.' decimal point (POSIX locale)
+        let formatted = EngineeringFormat.value(4700.0, unit: "Ω", digits: 3)
+        XCTAssertTrue(formatted.contains("4.7"), "EngineeringFormat must use POSIX decimal dot, got: \(formatted)")
+        XCTAssertFalse(formatted.contains(","), "EngineeringFormat must never emit locale decimal comma")
+
+        // 3. DIP-8 real part generates 8-pad THT DIP-8 with accurate pinout, and TSSOP-8 uses 0.65 mm JEDEC pitch
+        let dipLM358 = try XCTUnwrap(CuratedRealPartLibrary.allBundledParts.first(where: { $0.id == "tht-ic-lm358n" }))
+        let opAmpComp = ComponentModel(
+            id: "U1", kind: "opamp", name: "Op-Amp",
+            terminals: ["noninverting", "inverting", "out", "vplus", "vminus"],
+            position: ELabPoint(x: 0, y: 0), value: nil, unit: nil, model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let dipFP = PhysicalFootprintLibrary.footprint(for: opAmpComp, realPart: dipLM358)
+        XCTAssertEqual(dipFP.style, .tht)
+        XCTAssertEqual(dipFP.pads.count, 8)
+        XCTAssertEqual(dipFP.pads[0].terminalName, "out")
+        XCTAssertEqual(dipFP.pads[7].terminalName, "vplus")
+
+        let tssopPart = RealPartSpec(
+            id: "test-tssop8", mpn: "OPA2376DGK", manufacturer: "TI", category: .opampAnalog,
+            compatibleKinds: ["opamp"], summary: "TSSOP-8 op-amp", packageCode: .tssop8,
+            fixedValue: nil, fixedUnit: nil, pinout: dipLM358.pinout, ratings: RealPartRatings(),
+            simulation: .none, lcscCode: nil, typicalUnitPriceUSD: 1.0, tags: [], source: .custom, catalogRevision: 1
+        )
+        let tssopFP = PhysicalFootprintLibrary.footprint(for: opAmpComp, realPart: tssopPart)
+        XCTAssertEqual(tssopFP.pads.count, 8)
+        XCTAssertEqual(abs(tssopFP.pads[1].xMM - tssopFP.pads[0].xMM), 0.65, accuracy: 0.01, "TSSOP-8 pitch must be 0.65 mm")
+
+        // 4. SPICE parser: inline ';'/'$' comments across '+' continuations, NJF->RealJFETPreset, Zener detection, atto 'a'
+        let spiceText = """
+        .model J201 NJF(VTO=-0.8 BETA=1.5m $ JFET threshold & transconductance
+        ; comment-only line inside continuation
+        + LAMBDA=0.005 IS=100a)
+        .model BZX84C5V1 D(IS=1.5n N=1.5 BV=5.1 IBV=5m RS=10)
+        """
+        let parsedAll = SpiceModelParser.parseAll(spiceText)
+        XCTAssertEqual(parsedAll.count, 2)
+        let jfetSpec = parsedAll[0].toRealPartSpec()
+        XCTAssertEqual(parsedAll[0].elabKind, "njfet")
+        XCTAssertNotNil(jfetSpec.simulation.jfet, "NJF SPICE model must populate RealJFETPreset")
+        XCTAssertNil(jfetSpec.simulation.mosfet)
+        XCTAssertEqual(parsedAll[0].params["IS"] ?? 0, 100e-18, accuracy: 1e-19)
+        XCTAssertEqual(parsedAll[1].elabKind, "zener")
+        let zenerSpec = parsedAll[1].toRealPartSpec()
+        XCTAssertEqual(zenerSpec.fixedValue ?? 0, 5.1, accuracy: 0.01)
+
+        // 5. OrderCSVImporter: UTF-8 BOM stripping & unquoted inch marks (0.1")
+        let csvWithBOM = "\u{FEFF}MPN,Description,Qty\nHDR-1X4,Pin Header 0.1\" pitch,25\n"
+        let rows = OrderCSVImporter.parseCSVRows(csvWithBOM)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows[0][0], "MPN")
+        XCTAssertEqual(rows[1][1], "Pin Header 0.1\" pitch")
+        XCTAssertEqual(rows[1][2], "25")
+
+        // 6. SMD 4-digit EIA resistor & sub-1µH inductor marking codes
+        XCTAssertEqual(SMDTopMarkingDecoder.resistorEIA4Digit(ohms: 4.75), "4R75")
+        XCTAssertEqual(SMDTopMarkingDecoder.resistorEIA4Digit(ohms: 0.22), "R220")
+        XCTAssertEqual(SMDTopMarkingDecoder.inductorCode(henries: 470e-9), "R47")
+
+        // 7. ScopeTriggerEngine locks on picoamp-scale signals without 1e-9 hysteresis floor lockout
+        let picoPoints = (0..<100).map { i -> ScopePoint in
+            let t = Double(i) * 1e-4
+            return ScopePoint(timeS: t, value: 500e-12 * sin(2 * .pi * 1000 * t))
+        }
+        let crossings = ScopeTriggerEngine.findCrossings(points: picoPoints, level: 0.0, slope: .rising)
+        XCTAssertFalse(crossings.isEmpty, "Trigger must lock onto 500 pA waveform without 1e-9 hysteresis lockout")
+
+        // 8. BreadboardAutoBuilder.movePlacement preserves pin span at board edges & keeps DIP straddling trench
+        let dipPlacement = BreadboardPlacement(
+            componentID: "U1",
+            pinHoles: [
+                "p1": BreadboardHole(zone: .lowerStrip, col: 10, row: 0),
+                "p2": BreadboardHole(zone: .lowerStrip, col: 13, row: 0),
+                "p3": BreadboardHole(zone: .upperStrip, col: 10, row: 4),
+                "p4": BreadboardHole(zone: .upperStrip, col: 13, row: 4)
+            ],
+            anchorCol: 10,
+            isLowerHalf: false,
+            rotatedVertical: false
+        )
+        let movedEdge = BreadboardAutoBuilder.movePlacement(dipPlacement, toCol: 29, isLowerHalf: true, maxCol: 30)
+        let movedCols = Set(movedEdge.pinHoles.values.map(\.col))
+        XCTAssertEqual((movedCols.max() ?? 0) - (movedCols.min() ?? 0), 3, "Pin span must remain 3 columns when dragged past maxCol")
+        XCTAssertTrue(movedEdge.pinHoles.values.contains(where: { $0.zone == .upperStrip }))
+        XCTAssertTrue(movedEdge.pinHoles.values.contains(where: { $0.zone == .lowerStrip }), "Trench-straddling DIP must remain across both halves")
+
+        // 9. ManufacturingExporter: Back CPL rotation sign, inner-layer THT pads on 4L, no dark zBlock on In2.Cu
+        var pcb = PCBLayout()
+        pcb.stackup = .fourLayer
+        pcb.widthMM = 60
+        pcb.heightMM = 45
+        pcb.groundPourEnabled = true
+        pcb.placements = [
+            PCBPlacement(componentID: "R1", xMM: 20, yMM: 20, rotationDeg: 90, footprintStyle: .tht, side: .front),
+            PCBPlacement(componentID: "R2", xMM: 40, yMM: 20, rotationDeg: 90, footprintStyle: .smd, side: .back)
+        ]
+        pcb.powerZones = [PCBPowerZone(id: "Z1", netID: "VCC", label: "+5V", layer: .innerPower, xMM: 5, yMM: 5, widthMM: 40, heightMM: 30)]
+        let snapJSON = """
+        {
+          "document": {"dirty": false, "generation": 1},
+          "revision": 1, "command_revision": 1, "electrical_revision": 1, "run_id": 1,
+          "components": [
+            {"id": "R1", "kind": "resistor", "name": "R1", "terminals": ["1", "2"], "position": {"x": 0, "y": 0}, "rotation": 0, "value": 1000, "unit": "Ω"},
+            {"id": "R2", "kind": "resistor", "name": "R2", "terminals": ["1", "2"], "position": {"x": 100, "y": 0}, "rotation": 0, "value": 1000, "unit": "Ω"}
+          ],
+          "wires": [],
+          "status": "ok",
+          "analysis": "dc",
+          "paused": false,
+          "can_undo": false,
+          "can_redo": false
+        }
+        """.data(using: .utf8)!
+        let snap = try JSONDecoder().decode(WorkbenchSnapshot.self, from: snapJSON)
+        let bundle = ManufacturingExporter.generateGerbers(title: "Pass2Board", layout: pcb, snapshot: snap)
+        let cplData = try XCTUnwrap(bundle.files.first(where: { $0.name == "PickAndPlace.csv" })?.data)
+        let cplText = String(decoding: cplData, as: UTF8.self)
+        XCTAssertTrue(cplText.contains("\"R1\"") && cplText.contains(",270,top"), "Front +90° CW must export as 270° CCW top")
+        XCTAssertTrue(cplText.contains("\"R2\"") && cplText.contains(",90,bottom"), "Back +90° CW must mirror to 90° CCW bottom")
+        let jlcCPL = SmartBOMGenerator.jlcpcbCPLCSV(pcb: pcb, snapshot: snap)
+        XCTAssertTrue(jlcCPL.contains("R1,") && jlcCPL.contains(",Top,270"), "JLCPCB Top +90° CW must export as 270°")
+        XCTAssertTrue(jlcCPL.contains("R2,") && jlcCPL.contains(",Bottom,90"), "JLCPCB Bottom +90° CW must mirror to 90°")
+        let in2Data = try XCTUnwrap(bundle.files.first(where: { $0.name.hasSuffix("In2_Cu.gbr") })?.data)
+        let in2Text = String(decoding: in2Data, as: UTF8.self)
+        XCTAssertTrue(in2Text.contains("D03*"), "4L In2_Cu must flash THT inner-layer pads")
+        XCTAssertFalse(in2Text.contains("D01*"), "4L In2_Cu must not draw dark-polarity copper outlines for powerZones")
+
+        // 10. CustomPartCreatorSheet.parseEngineeringValueWithUnits RKM & validation
+        XCTAssertEqual(CustomPartCreatorSheet.parseEngineeringValueWithUnits("0.47R") ?? 0, 0.47, accuracy: 1e-6)
+        XCTAssertEqual(CustomPartCreatorSheet.parseEngineeringValueWithUnits("4u7") ?? 0, 4.7e-6, accuracy: 1e-12)
+        XCTAssertEqual(CustomPartCreatorSheet.parseEngineeringValueWithUnits("4n7") ?? 0, 4.7e-9, accuracy: 1e-15)
+        XCTAssertEqual(CustomPartCreatorSheet.parseEngineeringValueWithUnits("2p2") ?? 0, 2.2e-12, accuracy: 1e-18)
+        XCTAssertNil(CustomPartCreatorSheet.parseEngineeringValueWithUnits("0"))
+        XCTAssertNil(CustomPartCreatorSheet.parseEngineeringValueWithUnits("-100"))
     }
 }

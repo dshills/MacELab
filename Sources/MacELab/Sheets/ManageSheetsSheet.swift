@@ -106,11 +106,11 @@ struct ManageSheetsSheet: View {
                                     let trimmed = renameText.trimmingCharacters(in: .whitespaces)
                                     guard !trimmed.isEmpty else { return }
                                     Task {
-                                        await store.runCommand("sheet.rename", params: [
+                                        let ok = await store.runCommand("sheet.rename", params: [
                                             "id": .string(activeSheetID),
                                             "name": .string(trimmed)
                                         ], toastMessage: "Renamed sheet to \(trimmed)")
-                                        renameText = ""
+                                        if ok != nil { renameText = "" }
                                     }
                                 }
                                 .buttonStyle(.bordered)
@@ -130,12 +130,12 @@ struct ManageSheetsSheet: View {
                                 guard !name.isEmpty else { return }
                                 let id = "S\(Int.random(in: 100...9999))"
                                 Task {
-                                    await store.runCommand("sheet.create", params: [
+                                    let ok = await store.runCommand("sheet.create", params: [
                                         "id": .string(id),
                                         "name": .string(name),
                                         "parent": .string(activeSheetID)
                                     ], toastMessage: "Created sheet \(name)")
-                                    newChildName = ""
+                                    if ok != nil { newChildName = "" }
                                 }
                             }
                             .buttonStyle(.borderedProminent)
@@ -144,9 +144,11 @@ struct ManageSheetsSheet: View {
                         .padding(6)
                     }
 
-                    // Move Selected Parts
-                    if !store.selectedIDs.isEmpty {
-                        GroupBox("Move Selected Parts (\(store.selectedIDs.count))") {
+                    // Move Selected Parts (filter to component IDs only; sheet.move rejects wire IDs)
+                    let componentIDSet = Set((store.snapshot?.components ?? []).map(\.id))
+                    let movablePartIDs = store.selectedIDs.filter { componentIDSet.contains($0) }.sorted()
+                    if !movablePartIDs.isEmpty {
+                        GroupBox("Move Selected Parts (\(movablePartIDs.count))") {
                             HStack {
                                 Picker("Destination", selection: $destinationSheetID) {
                                     ForEach(allSheets) { s in
@@ -154,7 +156,7 @@ struct ManageSheetsSheet: View {
                                     }
                                 }
                                 Button("Move Selection") {
-                                    let ids = Array(store.selectedIDs)
+                                    let ids = movablePartIDs
                                     Task {
                                         await store.runCommand("sheet.move", params: [
                                             "ids": .array(ids.map { .string($0) }),
@@ -186,12 +188,12 @@ struct ManageSheetsSheet: View {
                                     Spacer()
                                     Button("Connect Port") {
                                         Task {
-                                            await store.runCommand("sheet.port.connect", params: [
+                                            let ok = await store.runCommand("sheet.port.connect", params: [
                                                 "name": .string(portName.trimmingCharacters(in: .whitespaces)),
                                                 "from": .string(localTerminal),
                                                 "to": .string(otherTerminal)
                                             ], toastMessage: "Connected port \(portName)")
-                                            portName = ""
+                                            if ok != nil { portName = "" }
                                         }
                                     }
                                     .buttonStyle(.borderedProminent)
@@ -216,13 +218,13 @@ struct ManageSheetsSheet: View {
                                     Button("Place Linked Sheet") {
                                         let id = "L\(Int.random(in: 100...9999))"
                                         Task {
-                                            await store.runCommand("sheet.instance.create", params: [
+                                            let ok = await store.runCommand("sheet.instance.create", params: [
                                                 "id": .string(id),
                                                 "name": .string(linkedName.trimmingCharacters(in: .whitespaces)),
                                                 "parent": .string(activeSheetID),
                                                 "template": .string(linkedSourceID)
                                             ], toastMessage: "Placed linked copy \(linkedName)")
-                                            linkedName = ""
+                                            if ok != nil { linkedName = "" }
                                         }
                                     }
                                     .buttonStyle(.bordered)
@@ -258,6 +260,9 @@ struct ManageSheetsSheet: View {
     }
 
     private func syncPickerDefaults() {
+        if !allSheets.contains(where: { $0.id == destinationSheetID }) {
+            destinationSheetID = allSheets.first?.id ?? ""
+        }
         if !localTerminals.contains(localTerminal) {
             localTerminal = localTerminals.first ?? ""
         }

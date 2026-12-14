@@ -1190,7 +1190,7 @@ enum PCBPhysicsPlacer {
             var count = 0
             for mID in sub.memberIDs {
                 guard let pl = placementsByID[mID], let idx = idToIdx[mID] else { continue }
-                let fp = PhysicalFootprintLibrary.footprint(for: parts[idx].comp, style: pl.footprintStyle)
+                let fp = PhysicalFootprintLibrary.footprint(for: parts[idx].comp, placement: pl)
                 let isRot = (abs(pl.rotationDeg) % 180) == 90
                 let hw = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5 + 2.2
                 let hh = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5 + 2.2
@@ -1237,7 +1237,7 @@ enum PCBPhysicsPlacer {
 
         for i in 0..<placements.count {
             let pl = placements[i]
-            let fp = PhysicalFootprintLibrary.footprint(for: parts[i].comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: parts[i].comp, placement: pl)
             let isRot = (abs(pl.rotationDeg) % 180) == 90
             let bw = isRot ? fp.bodyHeightMM : fp.bodyWidthMM
             let bh = isRot ? fp.bodyWidthMM : fp.bodyHeightMM
@@ -1253,7 +1253,7 @@ enum PCBPhysicsPlacer {
         var placedLabels: [(side: PCBBoardSide, rect: CGRect)] = []
         for i in 0..<placements.count {
             let pl = placements[i]
-            let fp = PhysicalFootprintLibrary.footprint(for: parts[i].comp, style: pl.footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: parts[i].comp, placement: pl)
             let isRot = (abs(pl.rotationDeg) % 180) == 90
             let hw = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5
             let hh = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5
@@ -1333,12 +1333,12 @@ enum PCBPhysicsPlacer {
             let curDist = hypot(placements[i].xMM - parentPl.xMM, placements[i].yMM - parentPl.yMM)
             guard curDist > 12.5 else { continue }
 
-            let fp = PhysicalFootprintLibrary.footprint(for: p.comp, style: placements[i].footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: p.comp, placement: placements[i])
             let isRot = (abs(placements[i].rotationDeg) % 180) == 90
             let hw = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5
             let hh = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5
 
-            let pFP = PhysicalFootprintLibrary.footprint(for: parts[parentIdx].comp, style: parentPl.footprintStyle)
+            let pFP = PhysicalFootprintLibrary.footprint(for: parts[parentIdx].comp, placement: parentPl)
             let pRot = (abs(parentPl.rotationDeg) % 180) == 90
             let phw = (pRot ? pFP.bodyHeightMM : pFP.bodyWidthMM) * 0.5
             let phh = (pRot ? pFP.bodyWidthMM : pFP.bodyHeightMM) * 0.5
@@ -1362,7 +1362,7 @@ enum PCBPhysicsPlacer {
 
                 var clash = false
                 for j in 0..<placements.count where j != i && placements[j].side == .front {
-                    let ofp = PhysicalFootprintLibrary.footprint(for: parts[j].comp, style: placements[j].footprintStyle)
+                    let ofp = PhysicalFootprintLibrary.footprint(for: parts[j].comp, placement: placements[j])
                     let orot = (abs(placements[j].rotationDeg) % 180) == 90
                     let ohw = (orot ? ofp.bodyHeightMM : ofp.bodyWidthMM) * 0.5
                     let ohh = (orot ? ofp.bodyWidthMM : ofp.bodyHeightMM) * 0.5
@@ -1392,7 +1392,7 @@ enum PCBPhysicsPlacer {
         // Collect all THT drill holes from front-side parts so back-side SMD pads never collide with THT leads
         var thtDrills: [(pt: PCBPointMM, rad: Double)] = []
         for i in 0..<placements.count {
-            let fp = PhysicalFootprintLibrary.footprint(for: parts[i].comp, style: placements[i].footprintStyle)
+            let fp = PhysicalFootprintLibrary.footprint(for: parts[i].comp, placement: placements[i])
             for pad in fp.pads where !pad.isSMD {
                 thtDrills.append((
                     PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: placements[i]),
@@ -1416,8 +1416,11 @@ enum PCBPhysicsPlacer {
             // Flip MLCC bypass caps (≤ 1 µF) > 10.5 mm away OR bulk ceramic decoupling (≤ 10 µF) > 12.0 mm away onto Back-side 0805 SMD!
             let triggerDist = (p.comp.value ?? 0) <= 1.05e-6 ? 10.5 : 12.0
             guard curDist > triggerDist else { continue }
+            // Never flip an explicitly assigned THT real part (e.g. radial electrolytic) to back-side SMD!
+            let currentFP = PhysicalFootprintLibrary.footprint(for: p.comp, placement: placements[i])
+            if placements[i].realPartID != nil && currentFP.style != .smd { continue }
 
-            let smdFP = PhysicalFootprintLibrary.footprint(for: p.comp, style: .smd)
+            let smdFP = placements[i].realPartID != nil ? currentFP : PhysicalFootprintLibrary.footprint(for: p.comp, style: .smd)
             let candidateOffsets: [(Double, Double, Int)] = [
                 (0, 0, 0), (0, 0, 90),
                 (1.27, 0, 0), (-1.27, 0, 0), (0, -2.54, 0), (0, 2.54, 0),
@@ -1790,17 +1793,21 @@ enum PCBStitchingEngine {
 
         let mountCorners = next.mountingHoleCenters
 
-        // Collect all pad locations & non-GND trace AABBs once for O(1)-culled collision checks
-        var allPads: [(pt: PCBPointMM, reach: Double)] = []
+        // Collect all pad rectangles/circles & non-GND trace AABBs once for O(1)-culled exact collision checks
+        var allPads: [(pt: PCBPointMM, hw: Double, hh: Double, isSMD: Bool, maxHalf: Double)] = []
         allPads.reserveCapacity(next.placements.count * 3)
         let padBaseReach = outerMM * 0.5 + clearMM
         for pl in next.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
             for pad in fp.pads {
+                let (hw, hh) = PhysicalNetlistHelper.padWorldHalfSize(pad: pad, placement: pl)
                 allPads.append((
                     PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl),
-                    max(pad.padWidthMM, pad.padHeightMM) * 0.5 + padBaseReach
+                    hw,
+                    hh,
+                    pad.isSMD,
+                    max(hw, hh) + padBaseReach
                 ))
             }
         }
@@ -1831,11 +1838,12 @@ enum PCBStitchingEngine {
                 if dx * dx + dy * dy < mountReq2 { return false }
             }
             for pad in allPads {
-                let r = pad.reach
-                let dx = pt.x - pad.pt.x
-                if abs(dx) >= r { continue }
-                let dy = pt.y - pad.pt.y
-                if abs(dy) < r && dx * dx + dy * dy < r * r { return false }
+                if abs(pt.x - pad.pt.x) >= pad.maxHalf || abs(pt.y - pad.pt.y) >= pad.maxHalf { continue }
+                if PhysicalNetlistHelper.segmentToPadEdgeDistance(
+                    a: pt, b: pt, padPt: pad.pt, hw: pad.hw, hh: pad.hh, isSMD: pad.isSMD
+                ) < padBaseReach {
+                    return false
+                }
             }
             for via in next.vias {
                 let r = (via.outerMM + outerMM) * 0.5 + clearMM + 0.3

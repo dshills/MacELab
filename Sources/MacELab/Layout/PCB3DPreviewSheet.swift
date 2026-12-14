@@ -674,6 +674,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             guard sig != lastGeometrySignature else { return }
             lastGeometrySignature = sig
 
+            for node in motorShaftNodes.values { node.removeAllActions() }
+            for node in buttonCapNodes.values { node.removeAllActions() }
             for child in boardRoot.childNodes where child !== haloNode && child !== currentFlowRoot {
                 child.removeFromParentNode()
             }
@@ -807,7 +809,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
                 switch fp.artwork {
                 case .axialResistor:
-                    if pl.footprintStyle == .smd {
+                    if fp.style == .smd {
                         let bw = max(0.11, CGFloat(fp.bodyWidthMM) * s * 0.72)
                         let bl = max(0.06, CGFloat(fp.bodyHeightMM) * s * 0.78)
                         let bh = max(0.045, min(0.095, bw * 0.24))
@@ -839,7 +841,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                         emission: NSColor(red: 1.0, green: 0.24, blue: 0.16, alpha: 1.0).withAlphaComponent(CGFloat(brightness))
                     )
                     ledMaterials[comp.id] = ledMat
-                    if pl.footprintStyle == .smd {
+                    if fp.style == .smd {
                         _ = add(SCNBox(width: 0.22, height: 0.07, length: 0.13, chamferRadius: 0.01), mat: whiteMat, at: SCNVector3(0, 0.035, 0), to: compNode)
                         _ = add(SCNBox(width: 0.13, height: 0.06, length: 0.11, chamferRadius: 0.02), mat: ledMat, at: SCNVector3(0, 0.09, 0), to: compNode)
                     } else {
@@ -848,7 +850,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     }
 
                 case .radialCapacitor, .ceramicCapacitor:
-                    if pl.footprintStyle == .smd {
+                    if fp.style == .smd {
                         if fp.id.hasPrefix("SMD_Elec") {
                             // Authentic SMD Aluminum Electrolytic can on black polymer baseplate
                             let canD = CGFloat(min(fp.bodyWidthMM, fp.bodyHeightMM)) * s * 0.86
@@ -880,7 +882,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     }
 
                 case .dipIC:
-                    let isSOIC = pl.footprintStyle == .smd
+                    let isSOIC = fp.style == .smd
                     let icH: CGFloat = isSOIC ? 0.15 : 0.34
                     let icY: CGFloat = isSOIC ? 0.085 : 0.19
                     _ = add(SCNBox(width: CGFloat(fp.bodyWidthMM) * s, height: icH, length: CGFloat(fp.bodyHeightMM) * s, chamferRadius: isSOIC ? 0.015 : 0.03), mat: darkPlasticMat, at: SCNVector3(0, icY, 0), to: compNode)
@@ -908,7 +910,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     sevenSegMaterials[comp.id] = mats
 
                 case .diode:
-                    if pl.footprintStyle == .smd {
+                    if fp.style == .smd {
                         _ = add(SCNBox(width: 0.42, height: 0.18, length: 0.25, chamferRadius: 0.02), mat: darkPlasticMat, at: SCNVector3(0, 0.095, 0), to: compNode)
                         _ = add(SCNBox(width: 0.06, height: 0.185, length: 0.255, chamferRadius: 0.005), mat: silverMat, at: SCNVector3(0.13, 0.095, 0), to: compNode)
                     } else {
@@ -916,7 +918,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                     }
 
                 case .inductor:
-                    if pl.footprintStyle == .smd {
+                    if fp.style == .smd {
                         _ = add(SCNBox(width: 0.58, height: 0.34, length: 0.58, chamferRadius: 0.05), mat: ferriteMat, at: SCNVector3(0, 0.17, 0), to: compNode)
                     } else {
                         _ = add(SCNCylinder(radius: 0.18, height: 0.56), mat: greenCoilMat, at: SCNVector3(0, 0.20, 0), to: compNode, euler: SCNVector3(0, 0, Float.pi / 2))
@@ -942,7 +944,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
                 case .to92Transistor, .to220Power:
                     let isPower = fp.artwork == .to220Power
-                    if pl.footprintStyle == .smd {
+                    if fp.style == .smd {
                         _ = add(SCNBox(width: isPower ? 0.62 : 0.28, height: isPower ? 0.22 : 0.11, length: isPower ? 0.54 : 0.16, chamferRadius: 0.02), mat: darkPlasticMat, at: SCNVector3(0, isPower ? 0.115 : 0.06, isPower ? 0.04 : 0), to: compNode)
                         if isPower {
                             _ = add(SCNBox(width: 0.52, height: 0.08, length: 0.22, chamferRadius: 0.01), mat: silverMat, at: SCNVector3(0, 0.045, -0.22), to: compNode)
@@ -1249,7 +1251,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 enum PCB3DGeometryDiff {
     static func signature(layout: PCBLayout, components: [ComponentModel], xRayMode: Bool) -> String {
         let plSig = layout.placements.map {
-            "\($0.componentID):\(Int(($0.xMM * 20).rounded())):\(Int(($0.yMM * 20).rounded())):\($0.rotationDeg):\($0.footprintStyle.rawValue):\($0.side.rawValue)"
+            "\($0.componentID):\(Int(($0.xMM * 20).rounded())):\(Int(($0.yMM * 20).rounded())):\($0.rotationDeg):\($0.footprintStyle.rawValue):\($0.side.rawValue):\($0.realPartID ?? "")"
         }.joined(separator: ";")
         let trList = layout.traces.map { tr in
             let pts = tr.points.map { "\(Int(($0.x * 20).rounded())),\(Int(($0.y * 20).rounded()))" }.joined(separator: ">")

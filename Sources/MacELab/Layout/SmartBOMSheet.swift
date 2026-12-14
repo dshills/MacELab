@@ -99,7 +99,7 @@ struct SmartBOMSheet: View {
             // Summary cards
             HStack(spacing: 10) {
                 summaryChip(title: "Board Size", value: "\(Int(store.pcbLayout.widthMM)) × \(Int(store.pcbLayout.heightMM)) mm")
-                summaryChip(title: "Copper Stackup", value: "\(store.pcbLayout.stackup.rawValue)")
+                summaryChip(title: "Copper Stackup", value: "\(store.pcbLayout.stackup.shortLabel)")
                 summaryChip(
                     title: "Parts Bin Coverage",
                     value: totalShortageUnits == 0 && assignedPartCount > 0

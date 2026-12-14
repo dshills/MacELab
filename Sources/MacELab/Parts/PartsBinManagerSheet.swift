@@ -123,7 +123,20 @@ struct PartsBinManagerSheet: View {
                 .sheet(item: $editingCustomPart) { part in
                     CustomPartCreatorSheet(binStore: binStore, editingPart: part, isDuplicateTemplate: false) { saved in
                         selectedPartID = saved.id
-                        store.notify("Updated custom part \(saved.mpn)")
+                        let affectedComponentIDs = store.assignedRealParts
+                            .filter { $0.value == saved.id }
+                            .map(\.key)
+                            .sorted()
+                        if !affectedComponentIDs.isEmpty {
+                            Task {
+                                for cid in affectedComponentIDs {
+                                    await store.assignRealPart(saved, toComponentID: cid, syncSolver: true)
+                                }
+                                store.notify("Updated custom part \(saved.mpn) & synced \(affectedComponentIDs.count) circuit part(s)")
+                            }
+                        } else {
+                            store.notify("Updated custom part \(saved.mpn)")
+                        }
                     }
                 }
                 .sheet(item: $duplicatingTemplatePart) { part in
@@ -688,9 +701,20 @@ struct PartsBinManagerSheet: View {
                             .controlSize(.small)
 
                             Button(role: .destructive) {
+                                let deletedID = part.id
                                 let deletedMPN = part.mpn
-                                binStore.deleteCustomPart(id: part.id)
-                                if selectedPartID == part.id {
+                                let affectedComponentIDs = store.assignedRealParts
+                                    .filter { $0.value == deletedID }
+                                    .map(\.key)
+                                    .sorted()
+                                binStore.deleteCustomPart(id: deletedID)
+                                for cid in affectedComponentIDs {
+                                    store.clearRealPart(forComponentID: cid)
+                                }
+                                for idx in store.pcbLayout.placements.indices where store.pcbLayout.placements[idx].realPartID == deletedID {
+                                    store.pcbLayout.placements[idx].realPartID = nil
+                                }
+                                if selectedPartID == deletedID {
                                     selectedPartID = nil
                                 }
                                 store.notify("Removed custom part \(deletedMPN)")
@@ -783,7 +807,14 @@ struct PartsBinManagerSheet: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let text = try String(contentsOf: url, encoding: .utf8)
+            let text: String
+            if let utf8 = try? String(contentsOf: url, encoding: .utf8) {
+                text = utf8
+            } else if let cp1252 = try? String(contentsOf: url, encoding: .windowsCP1252) {
+                text = cp1252
+            } else {
+                text = try String(contentsOf: url, encoding: .isoLatin1)
+            }
             let summary = OrderCSVImporter.importOrderCSV(text, into: binStore, defaultLocation: url.deletingPathExtension().lastPathComponent)
             store.notify(summary.headline, isError: summary.totalUnitsAdded == 0)
         } catch {

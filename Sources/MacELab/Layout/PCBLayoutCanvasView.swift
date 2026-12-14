@@ -940,7 +940,7 @@ struct PCBLayoutCanvasView: View {
             .filter { $0.netID == netID }
             .reduce(0.0) { $0 + $1.lengthMM }
         let peakI = netInfo.netPeakCurrentA[netID] ?? 0
-        let minWidthMM = max(store.pcbLayout.designRules.minTraceWidthMM, peakI > 0.01 ? (0.15 + peakI * 0.65) : 0.20)
+        let minWidthMM = max(store.pcbLayout.designRules.minTraceWidthMM, PCBAutoLayoutEngine.ipc2221RecommendedWidthMM(currentA: peakI))
         let isGnd = netID == netInfo.groundNetID
 
         return HStack(spacing: 8) {
@@ -1632,7 +1632,8 @@ struct PCBLayoutCanvasView: View {
         guard rect.width > 12 && rect.height > 12 else { return }
         let r = max(2, CGFloat(store.pcbLayout.cornerRadiusMM) * geom.pxPerMM - inset)
 
-        let dimFactor: Double = (!realisticPreview && visibility.dimInactiveLayer && activeLayer != .backCopper) ? 0.50 : 1.0
+        let pourLayer: PCBLayer = store.pcbLayout.stackup.hasDedicatedGroundPlane ? .innerGround : .backCopper
+        let dimFactor: Double = (!realisticPreview && visibility.dimInactiveLayer && activeLayer != pourLayer) ? 0.50 : 1.0
         let isGndHighlighted = highlightedNetID != nil && highlightedNetID == netInfo.groundNetID
         let pourFill: Color = {
             if realisticPreview { return Color.white.opacity(0.065) }
@@ -1660,16 +1661,18 @@ struct PCBLayoutCanvasView: View {
             context.fill(Path(moatRect), with: .color(boardBg))
         }
 
-        // Clearance cutouts around non-GND traces on B.Cu
+        // Clearance cutouts around non-GND traces on the actual pour layer (B.Cu on 2L only; 4L/6L In1.Cu is a dedicated GND plane)
         let clearancePx = CGFloat(store.pcbLayout.designRules.minClearanceMM * 2.2) * geom.pxPerMM
-        for tr in store.pcbLayout.traces where tr.layer == .backCopper && tr.netID != netInfo.groundNetID && tr.points.count >= 2 {
-            var p = Path()
-            for (i, pt) in tr.points.enumerated() {
-                let sp = geom.mmToScreen(pt)
-                if i == 0 { p.move(to: sp) } else { p.addLine(to: sp) }
+        if !store.pcbLayout.stackup.hasDedicatedGroundPlane {
+            for tr in store.pcbLayout.traces where tr.layer == .backCopper && tr.netID != netInfo.groundNetID && tr.points.count >= 2 {
+                var p = Path()
+                for (i, pt) in tr.points.enumerated() {
+                    let sp = geom.mmToScreen(pt)
+                    if i == 0 { p.move(to: sp) } else { p.addLine(to: sp) }
+                }
+                let wPx = max(1.8, CGFloat(tr.widthMM) * geom.pxPerMM) + clearancePx
+                context.stroke(p, with: .color(boardBg.opacity(0.88)), style: StrokeStyle(lineWidth: wPx, lineCap: .round, lineJoin: .round))
             }
-            let wPx = max(1.8, CGFloat(tr.widthMM) * geom.pxPerMM) + clearancePx
-            context.stroke(p, with: .color(boardBg.opacity(0.88)), style: StrokeStyle(lineWidth: wPx, lineCap: .round, lineJoin: .round))
         }
 
         // Clearance anti-pads & 4-spoke thermal relief bridges around pads (batched into 2 CG paths!)
@@ -1690,8 +1693,8 @@ struct PCBLayoutCanvasView: View {
             }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: effective)
             for pad in fp.pads {
-                let touchesBack = !pad.isSMD || effective.side == .back
-                guard touchesBack else { continue }
+                let touchesPour = !pad.isSMD || (!store.pcbLayout.stackup.hasDedicatedGroundPlane && effective.side == .back)
+                guard touchesPour else { continue }
                 let sp = geom.mmToScreen(PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: effective))
                 let antiR = max(4.2, CGFloat(max(pad.padWidthMM, pad.padHeightMM) * 0.5 + store.pcbLayout.designRules.minClearanceMM + 0.25) * geom.pxPerMM)
                 antiPadsPath.addEllipse(in: CGRect(x: sp.x - antiR, y: sp.y - antiR, width: antiR * 2, height: antiR * 2))

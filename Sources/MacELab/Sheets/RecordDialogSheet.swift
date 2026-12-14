@@ -54,31 +54,52 @@ struct RecordDialogSheet: View {
         .padding(18)
         .frame(width: 460)
         .onAppear {
+            let validModes = store.snapshot?.verificationInputModes ?? []
             if let vs = store.snapshot?.verificationSettings {
                 if let d = vs.durationS { durationText = EngineeringFormat.time(d) }
                 if let s = vs.stepS, s > 0 { stepText = EngineeringFormat.time(s) }
-                if let m = vs.inputMode { inputMode = m }
+                if let m = vs.inputMode, validModes.contains(m) { inputMode = m }
+                if let v0 = vs.initialCapacitorVoltage, v0.isFinite, abs(v0) > 1e-12 {
+                    capInitialText = String(format: "%.4g", locale: Locale(identifier: "en_US_POSIX"), v0)
+                }
             }
-            if inputMode.isEmpty {
-                inputMode = store.snapshot?.verificationInputModes?.first ?? ""
+            if !validModes.contains(inputMode) {
+                inputMode = validModes.first ?? ""
             }
         }
     }
 
     private func startCapture() {
-        var params: [String: JSONValue] = [
-            "duration_s": .string(durationText.trimmingCharacters(in: .whitespaces)),
-            "sample_step_s": .string(stepText.trimmingCharacters(in: .whitespaces))
-        ]
+        var params: [String: JSONValue] = [:]
+        let durTrim = durationText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !durTrim.isEmpty {
+            params["duration_s"] = .string(durTrim)
+        }
+        let stepTrim = stepText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stepTrim.isEmpty {
+            params["sample_step_s"] = .string(stepTrim)
+        }
         if let selected = store.snapshot?.scope?.selected, !selected.isEmpty {
             params["probe_ids"] = .array(selected.map { .string($0) })
         }
-        if !inputMode.isEmpty {
+        let validModes = store.snapshot?.verificationInputModes ?? []
+        if !validModes.isEmpty, validModes.contains(inputMode) {
             params["input_mode"] = .string(inputMode)
         }
-        let capTrim = capInitialText.trimmingCharacters(in: .whitespaces)
-        if !capTrim.isEmpty, let num = Double(capTrim.replacingOccurrences(of: "V", with: "").trimmingCharacters(in: .whitespaces)) {
-            params["initial_voltage_v"] = .number(num)
+        let capTrim = capInitialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !capTrim.isEmpty {
+            let lower = capTrim.lowercased()
+            let isMilli = lower.hasSuffix("mv")
+            let numericPart = lower
+                .replacingOccurrences(of: "mv", with: "")
+                .replacingOccurrences(of: "v", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let rawNum = Double(numericPart), rawNum.isFinite {
+                params["initial_voltage_v"] = .number(isMilli ? rawNum * 1e-3 : rawNum)
+            } else {
+                store.notify("Invalid capacitor initial voltage “\(capTrim)”. Use a finite number such as 0 or 500 mV.", isError: true)
+                return
+            }
         }
         Task {
             let res = await store.runCommand("simulation.verify", params: params, toastMessage: "Recording started")

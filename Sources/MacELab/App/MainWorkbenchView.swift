@@ -129,6 +129,7 @@ struct MainWorkbenchView: View {
                             PCBNavigatorSidebarView(store: store, palette: palette)
                         }
                     }
+                    .id(tabManager?.activeTabID)
                     .frame(width: sidebarWidth)
                     Rectangle().fill(palette.borderSubtle).frame(width: 1)
                 }
@@ -179,6 +180,7 @@ struct MainWorkbenchView: View {
                         )
 
                         InstrumentsDockView(store: store, palette: palette)
+                            .id(tabManager?.activeTabID)
                             .frame(height: store.instrumentHeight)
                     } else {
                         // Compact collapsed instrument bar
@@ -210,6 +212,7 @@ struct MainWorkbenchView: View {
                             InspectorView(store: store, palette: palette)
                         }
                     }
+                    .id(tabManager?.activeTabID)
                     .frame(width: inspectorWidth)
                 }
             }
@@ -1059,13 +1062,15 @@ private struct KeyboardShortcutCatcher: NSViewRepresentable {
                     let mods = event.modifierFlags.intersection([.command, .option, .control])
                     if !mods.isEmpty { return event }
 
+                    let isSchematicEditable = store.canvasMode == .schematic && !store.isViewingLocalIndustrialPCB
                     switch event.keyCode {
                     case 53: // Escape
                         store.activeTool = .select
                         store.wireStartPin = nil
+                        store.armedRealPart = nil
                         return nil
                     case 51, 117: // Delete / Forward Delete
-                        if !store.selectedIDs.isEmpty || (store.snapshot?.selected?.isEmpty == false) {
+                        if isSchematicEditable && (!store.selectedIDs.isEmpty || (store.snapshot?.selected?.isEmpty == false)) {
                             store.deleteSelected()
                             return nil
                         }
@@ -1073,18 +1078,22 @@ private struct KeyboardShortcutCatcher: NSViewRepresentable {
                         store.togglePlayPause()
                         return nil
                     case 123: // Left arrow
+                        guard isSchematicEditable else { return event }
                         let step = event.modifierFlags.contains(.shift) ? 100.0 : 10.0
                         store.nudgeSelected(dx: -step, dy: 0)
                         return nil
                     case 124: // Right arrow
+                        guard isSchematicEditable else { return event }
                         let step = event.modifierFlags.contains(.shift) ? 100.0 : 10.0
                         store.nudgeSelected(dx: step, dy: 0)
                         return nil
                     case 125: // Down arrow
+                        guard isSchematicEditable else { return event }
                         let step = event.modifierFlags.contains(.shift) ? 100.0 : 10.0
                         store.nudgeSelected(dx: 0, dy: step)
                         return nil
                     case 126: // Up arrow
+                        guard isSchematicEditable else { return event }
                         let step = event.modifierFlags.contains(.shift) ? 100.0 : 10.0
                         store.nudgeSelected(dx: 0, dy: -step)
                         return nil
@@ -1095,14 +1104,20 @@ private struct KeyboardShortcutCatcher: NSViewRepresentable {
                     guard let chars = event.charactersIgnoringModifiers?.lowercased() else { return event }
                     switch chars {
                     case "v":
+                        guard isSchematicEditable else { return event }
                         store.activeTool = .select
                         store.wireStartPin = nil
+                        store.armedRealPart = nil
                         return nil
                     case "w":
+                        guard isSchematicEditable else { return event }
                         store.activeTool = .wire
+                        store.armedRealPart = nil
                         return nil
                     case "h":
+                        guard isSchematicEditable else { return event }
                         store.activeTool = .pan
+                        store.armedRealPart = nil
                         return nil
                     case "f":
                         store.fitRequestCounter += 1
@@ -1110,10 +1125,12 @@ private struct KeyboardShortcutCatcher: NSViewRepresentable {
                     case "r":
                         if store.canvasMode == .pcb, let cid = store.selectedComponent?.id {
                             store.rotatePCBPart(componentID: cid)
-                        } else {
+                            return nil
+                        } else if isSchematicEditable {
                             store.rotateSelected()
+                            return nil
                         }
-                        return nil
+                        return event
                     case "?":
                         store.activeModal = .helpAndShortcuts
                         return nil
