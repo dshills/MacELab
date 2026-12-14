@@ -52,6 +52,7 @@ enum ActiveSheetModal: Identifiable, Equatable {
     case partsBin(assigningToComponentID: String? = nil)
     case shopDrawing
     case designWizard
+    case designWizardRetune
 
     var id: String {
         switch self {
@@ -73,8 +74,16 @@ enum ActiveSheetModal: Identifiable, Equatable {
         case .partsBin(let cid): return "partsbin-\(cid ?? "all")"
         case .shopDrawing: return "shopdrawing"
         case .designWizard: return "designwizard"
+        case .designWizardRetune: return "designwizard-retune"
         }
     }
+}
+
+struct WizardSessionContext: Equatable {
+    let goal: CircuitWizardGoal
+    let params: CircuitWizardParameters
+    let blueprintTitle: String
+    let nextStepTip: String
 }
 
 struct ToastNotification: Identifiable, Equatable {
@@ -189,6 +198,10 @@ final class WorkbenchStore: ObservableObject {
     @Published var showLiveTelemetryBadges: Bool {
         didSet { UserDefaults.standard.set(showLiveTelemetryBadges, forKey: "MacELab.showLiveTelemetryBadges") }
     }
+    @Published var lastWizardSession: WizardSessionContext? = nil
+    @Published var showWizardBanner: Bool = false
+    private var isBuildingFromWizard: Bool = false
+
     @Published var canvasMode: WorkspaceCanvasMode = .schematic
     @Published var splitSecondaryMode: WorkspaceCanvasMode? = nil
     @Published var splitPaneRatio: CGFloat = 0.50
@@ -542,6 +555,9 @@ final class WorkbenchStore: ObservableObject {
             funcGenPreMuteAmplitudes.removeAll()
             scopeTrigger.enabled = false
             scopeMath.enabled = false
+            if !isBuildingFromWizard {
+                showWizardBanner = false
+            }
         }
 
         // Sync selection when backend changes selected ID
@@ -1345,8 +1361,15 @@ final class WorkbenchStore: ObservableObject {
     /// Synthesizes a complete working schematic directly from a `CircuitDesignBlueprint`, configures sources/timing,
     /// connects all wires, optionally attaches matched real parts from My Parts Bin, pins Scope probes, and starts live simulation.
     @discardableResult
-    func buildCircuitFromBlueprint(_ blueprint: CircuitDesignBlueprint, assignRealParts: Bool = true) async -> Bool {
+    func buildCircuitFromBlueprint(
+        _ blueprint: CircuitDesignBlueprint,
+        params: CircuitWizardParameters? = nil,
+        assignRealParts: Bool = true,
+        destination: WizardLaunchDestination = .schematicScope
+    ) async -> Bool {
         guard isConnected else { return false }
+        isBuildingFromWizard = true
+        defer { isBuildingFromWizard = false }
         if isViewingLocalIndustrialPCB {
             isViewingLocalIndustrialPCB = false
             forceAcceptNextBackendEnvelope = true
@@ -1402,6 +1425,12 @@ final class WorkbenchStore: ObservableObject {
             }
             if let closed = part.switchClosed {
                 _ = await runCommand("switch.set", params: ["id": .string(cid), "closed": .bool(closed)], silentError: true)
+            }
+            if let wiper = part.wiperPosition {
+                _ = await runCommand("potentiometer.wiper.set", params: [
+                    "id": .string(cid),
+                    "position": .number(min(1.0, max(0.0, wiper)))
+                ], silentError: true)
             }
         }
 
@@ -1514,10 +1543,31 @@ final class WorkbenchStore: ObservableObject {
             _ = await runCommand("simulation.resume", params: [:], silentError: true)
         }
 
-        showInstruments = true
-        instrumentTab = .scope
-        fitRequestCounter += 1
-        notify("Built \(blueprint.title) — \(blueprint.nextStepTip)")
+        lastWizardSession = WizardSessionContext(
+            goal: blueprint.goal,
+            params: params ?? CircuitWizardParameters(),
+            blueprintTitle: blueprint.title,
+            nextStepTip: blueprint.nextStepTip
+        )
+        showWizardBanner = true
+
+        switch destination {
+        case .schematicScope:
+            setPrimaryCanvasMode(.schematic)
+            showInstruments = true
+            instrumentTab = .scope
+            fitRequestCounter += 1
+            notify("Built \(blueprint.title) — \(blueprint.nextStepTip)")
+        case .breadboardBuild:
+            setPrimaryCanvasMode(.breadboard)
+            autoBuildBreadboard()
+            breadboardGuideMode = true
+            notify("Built \(blueprint.title) on Breadboard — follow the guided wiring steps!")
+        case .pcbAutoLayout:
+            setPrimaryCanvasMode(.pcb)
+            autoOptimizePCB(strategy: .balanced)
+            notify("Built & auto-routed PCB for \(blueprint.title)")
+        }
         return true
     }
 

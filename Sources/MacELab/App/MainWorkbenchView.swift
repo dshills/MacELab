@@ -136,6 +136,10 @@ struct MainWorkbenchView: View {
 
                 // Center: Active Workspace Canvas (Single or Side-by-Side Split View) + Resizable Instrument Bench
                 VStack(spacing: 0) {
+                    if store.showWizardBanner, let session = store.lastWizardSession {
+                        postBuildWizardBanner(session)
+                    }
+
                     workspaceCanvasRegion
                         .id(tabManager?.activeTabID)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1036,6 +1040,105 @@ struct MainWorkbenchView: View {
             PCBShopDrawingSheet(store: store)
         case .designWizard:
             CircuitDesignWizardSheet(store: store, tabManager: tabManager)
+        case .designWizardRetune:
+            CircuitDesignWizardSheet(
+                store: store,
+                tabManager: tabManager,
+                initialGoal: store.lastWizardSession?.goal,
+                initialParams: store.lastWizardSession?.params,
+                isRetune: true
+            )
+        }
+    }
+
+    // MARK: - Post-Build Design Wizard Banner
+
+    private func postBuildWizardBanner(_ session: WizardSessionContext) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: session.goal.icon)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(palette.accent)
+                .frame(width: 24, height: 24)
+                .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(session.blueprintTitle)
+                    .font(.system(size: 11.5, weight: .bold))
+                    .lineLimit(1)
+                Text(session.nextStepTip)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .help(session.nextStepTip)
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Button {
+                    store.activeModal = .designWizardRetune
+                } label: {
+                    Label("Re-Tune", systemImage: "slider.horizontal.3")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+                .controlSize(.small)
+                .help("Re-open the Design Wizard pre-loaded with this circuit's exact goal and sliders")
+
+                if store.canvasMode != .breadboard {
+                    Button {
+                        store.setPrimaryCanvasMode(.breadboard)
+                        store.autoBuildBreadboard()
+                        store.breadboardGuideMode = true
+                    } label: {
+                        Label("Breadboard", systemImage: "square.grid.3x3")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if store.canvasMode != .pcb {
+                    Button {
+                        store.setPrimaryCanvasMode(.pcb)
+                        store.autoOptimizePCB(strategy: .balanced)
+                    } label: {
+                        Label("Auto-Layout PCB", systemImage: "cpu")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Button {
+                    store.activeModal = .smartBOM
+                } label: {
+                    Label("BOM", systemImage: "list.bullet.rectangle")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        store.showWizardBanner = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss wizard banner")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(palette.sidebarBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(palette.accent.opacity(0.35)).frame(height: 1)
         }
     }
 }

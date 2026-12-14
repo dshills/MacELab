@@ -3732,8 +3732,10 @@ final class MacELabTests: XCTestCase {
     }
 
     @MainActor
-    func testDesignFromGoalWizardsSynthesizeAndSimulateAll8Goals() async throws {
-        // 1. Offline synthesis math, bin preference & safety diagnostics
+    func testDesignFromGoalWizardsSynthesizeAndSimulateAll12Goals() async throws {
+        // 1. Offline synthesis math, bin preference, missingBinParts & safety diagnostics
+        XCTAssertEqual(CircuitWizardGoal.allCases.count, 12, "Must provide all 12 real-world circuit wizards")
+
         var badLEDParams = CircuitWizardParameters()
         badLEDParams.ledSupplyV = 2.0
         badLEDParams.ledForwardV = 3.1
@@ -3756,6 +3758,7 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(r1Part.numericValue ?? 0, 220.0, accuracy: 0.1)
         XCTAssertEqual(r1Part.matchedRealPart?.id, r220.id, "LED wizard must match stocked 220 Ω resistor from My Parts Bin")
         XCTAssertEqual(r1Part.matchedInBinQty, 50)
+        XCTAssertFalse(ledBP.missingBinParts.contains(where: { $0.id == r220.id }), "Stocked part must not appear in missingBinParts")
 
         var clipOpParams = CircuitWizardParameters()
         clipOpParams.opTargetGain = 20.0
@@ -3764,7 +3767,44 @@ final class MacELabTests: XCTestCase {
         let clipBP = CircuitDesignWizardEngine.synthesize(goal: .opampGain, params: clipOpParams)
         XCTAssertTrue(clipBP.diagnostics.contains(where: { $0.severity == .warning }), "Op-amp exceeding rail headroom must emit clipping warning")
 
-        // 2. Live ELab Engine end-to-end build & simulation check across ALL 8 goals!
+        // 2. Natural-Language Goal Parser verification across diverse real-world prompts
+        let pBlink = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("blink red LED at 2 Hz from 9V"))
+        XCTAssertEqual(pBlink.goal, .timer555Blinker)
+        XCTAssertEqual(pBlink.params.timerSupplyV, 9.0, accuracy: 0.1)
+        XCTAssertEqual(pBlink.params.timerFrequencyHz, 2.0, accuracy: 0.01)
+
+        let pReg = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("step 12V down to 3.3V at 200mA"))
+        XCTAssertEqual(pReg.goal, .linearRegulator)
+        XCTAssertEqual(pReg.params.regInputV, 12.0, accuracy: 0.1)
+        XCTAssertEqual(pReg.params.regOutputV, 3.3, accuracy: 0.1)
+        XCTAssertEqual(pReg.params.regLoadMA, 200.0, accuracy: 1.0)
+
+        let pHPF = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("1 kHz high-pass filter"))
+        XCTAssertEqual(pHPF.goal, .rcFilter)
+        XCTAssertTrue(pHPF.params.rcIsHighPass)
+        XCTAssertEqual(pHPF.params.rcCutoffHz, 1000.0, accuracy: 1.0)
+
+        let pOp = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("amplify 10x inverting"))
+        XCTAssertEqual(pOp.goal, .opampGain)
+        XCTAssertTrue(pOp.params.opInverting)
+        XCTAssertEqual(pOp.params.opTargetGain, 10.0, accuracy: 0.1)
+
+        let pDark = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("automatic dusk night light"))
+        XCTAssertEqual(pDark.goal, .darkSensorLight)
+
+        let pTemp = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("overheat alarm at 55°C"))
+        XCTAssertEqual(pTemp.goal, .comparatorAlert)
+        XCTAssertEqual(pTemp.params.alertTripTempC, 55.0, accuracy: 0.5)
+
+        let pZener = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("5.1V zener clamp from 9V"))
+        XCTAssertEqual(pZener.goal, .zenerClamp)
+        XCTAssertEqual(pZener.params.zenerInputV, 9.0, accuracy: 0.1)
+        XCTAssertEqual(pZener.params.zenerVoltageV, 5.1, accuracy: 0.1)
+
+        let pFade = try XCTUnwrap(CircuitDesignWizardEngine.parseNaturalLanguageGoal("soft fade breathing LED"))
+        XCTAssertEqual(pFade.goal, .rcSoftFade)
+
+        // 3. Live ELab Engine end-to-end build & simulation check across ALL 12 goals!
         let enginePath = "/Users/dshills/Development/projects/MacELab/build/elab-engine"
         guard FileManager.default.isExecutableFile(atPath: enginePath) else {
             throw XCTSkip("elab-engine binary not built yet")
@@ -3785,7 +3825,11 @@ final class MacELabTests: XCTestCase {
         for goal in CircuitWizardGoal.allCases {
             let bp = CircuitDesignWizardEngine.synthesize(goal: goal, params: defaultParams)
             XCTAssertFalse(bp.hasBlockingError, "Default params for \(goal.rawValue) must have no blocking errors")
-            let ok = await store.buildCircuitFromBlueprint(bp, assignRealParts: true)
+            XCTAssertFalse(bp.predictedPlot.traces.isEmpty, "\(goal.rawValue) must produce live predicted response curves")
+            XCTAssertTrue(bp.predictedPlot.traces.allSatisfy { $0.points.count >= 2 }, "\(goal.rawValue) plot traces must have >= 2 points")
+
+            let dest: WizardLaunchDestination = (goal == .ledDriver) ? .breadboardBuild : (goal == .zenerClamp ? .pcbAutoLayout : .schematicScope)
+            let ok = await store.buildCircuitFromBlueprint(bp, params: defaultParams, assignRealParts: true, destination: dest)
             XCTAssertTrue(ok, "buildCircuitFromBlueprint must succeed cleanly for \(goal.rawValue)")
 
             let snap = try XCTUnwrap(store.snapshot)
@@ -3797,6 +3841,23 @@ final class MacELabTests: XCTestCase {
             XCTAssertTrue(diags.isEmpty, "\(goal.rawValue) must compile cleanly with 0 diagnostics, got: \(diags.map(\.message))")
             XCTAssertFalse((snap.scope?.selected ?? []).isEmpty, "\(goal.rawValue) must auto-pin Scope probes")
             XCTAssertFalse(store.assignedRealParts.isEmpty, "\(goal.rawValue) must attach matched real parts")
+            XCTAssertEqual(store.lastWizardSession?.goal, goal, "\(goal.rawValue) must record lastWizardSession for Re-Tune")
+            XCTAssertTrue(store.showWizardBanner, "\(goal.rawValue) must display the post-build Re-Tune banner")
+
+            if dest == .breadboardBuild {
+                XCTAssertEqual(store.canvasMode, .breadboard)
+                XCTAssertFalse(store.breadboardLayout.placements.isEmpty, "Breadboard launch must auto-place parts")
+            } else if dest == .pcbAutoLayout {
+                XCTAssertEqual(store.canvasMode, .pcb)
+                XCTAssertFalse(store.pcbLayout.placements.isEmpty, "PCB launch must auto-place parts")
+            }
+
+            // Verify potentiometer wiper position applied for sensor wizards
+            if goal == .darkSensorLight || goal == .comparatorAlert {
+                let pot = try XCTUnwrap(snap.components.first(where: { $0.kind == "potentiometer" }))
+                let expectedWiper = try XCTUnwrap(bp.parts.first(where: { $0.kind == "potentiometer" })?.wiperPosition)
+                XCTAssertEqual(pot.wiperPosition ?? -1, expectedWiper, accuracy: 0.02, "\(goal.rawValue) must pre-dial potentiometer wiper")
+            }
         }
     }
 }

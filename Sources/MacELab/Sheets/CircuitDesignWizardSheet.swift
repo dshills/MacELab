@@ -3,16 +3,44 @@ import SwiftUI
 struct CircuitDesignWizardSheet: View {
     @ObservedObject var store: WorkbenchStore
     var tabManager: WorkbenchTabManager? = nil
+    let isRetune: Bool
+
     @ObservedObject private var binStore = PartsBinStore.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var systemScheme
 
-    @State private var selectedGoal: CircuitWizardGoal = .ledDriver
-    @State private var params = CircuitWizardParameters()
+    @State private var selectedGoal: CircuitWizardGoal
+    @State private var params: CircuitWizardParameters
     @State private var searchText: String = ""
-    @State private var openInNewTab: Bool = true
+    @State private var nlpPrompt: String = ""
+    @State private var nlpAppliedNote: String? = nil
+    @State private var openInNewTab: Bool
     @State private var assignRealParts: Bool = true
+    @State private var launchDestination: WizardLaunchDestination = .schematicScope
+    @State private var previewMode: PreviewTab = .response
     @State private var isBuilding: Bool = false
+    @State private var stockedFlashMessage: String? = nil
+
+    enum PreviewTab: String, CaseIterable, Identifiable {
+        case response = "Expected"
+        case topology = "Topology"
+        var id: String { rawValue }
+    }
+
+    init(
+        store: WorkbenchStore,
+        tabManager: WorkbenchTabManager? = nil,
+        initialGoal: CircuitWizardGoal? = nil,
+        initialParams: CircuitWizardParameters? = nil,
+        isRetune: Bool = false
+    ) {
+        self.store = store
+        self.tabManager = tabManager
+        self.isRetune = isRetune
+        _selectedGoal = State(initialValue: initialGoal ?? .ledDriver)
+        _params = State(initialValue: initialParams ?? CircuitWizardParameters())
+        _openInNewTab = State(initialValue: !isRetune)
+    }
 
     private var palette: StudioPalette {
         StudioPalette.resolve(store.appearance, systemScheme: systemScheme)
@@ -31,6 +59,12 @@ struct CircuitDesignWizardSheet: View {
         )
     }
 
+    private var liveNLPPreview: WizardNLPParseResult? {
+        let trimmed = nlpPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3 else { return nil }
+        return CircuitDesignWizardEngine.parseNaturalLanguageGoal(trimmed, base: params)
+    }
+
     private var filteredGoals: [CircuitWizardGoal] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return CircuitWizardGoal.allCases }
@@ -41,6 +75,15 @@ struct CircuitDesignWizardSheet: View {
                 || $0.group.rawValue.lowercased().contains(q)
         }
     }
+
+    private static let samplePrompts: [String] = [
+        "Blink red LED at 2 Hz from 9V",
+        "Step 12V down to 3.3V at 200mA",
+        "1 kHz low-pass filter",
+        "Overheat alarm at 55°C",
+        "Amplify 10x inverting",
+        "Automatic dusk night light"
+    ]
 
     var body: some View {
         let bp = blueprint
@@ -58,9 +101,17 @@ struct CircuitDesignWizardSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Design From Goal")
-                        .font(.system(size: 16, weight: .bold))
-                    Text("Pick what you want to build — MacELab calculates standard E24 values from your Parts Bin, wires the schematic, and runs live simulation.")
+                    HStack(spacing: 8) {
+                        Text(isRetune ? "Re-Tune Wizard Circuit" : "Design From Goal")
+                            .font(.system(size: 16, weight: .bold))
+                        Text("\(CircuitWizardGoal.allCases.count) Wizards")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(palette.accentSoft, in: Capsule())
+                    }
+                    Text("Describe what you want in plain English or pick a goal — MacELab computes E24 values from your Parts Bin, previews the waveform, and builds it live.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -79,15 +130,23 @@ struct CircuitDesignWizardSheet: View {
                 .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 13)
+            .padding(.vertical, 12)
             .background(palette.sidebarBackground)
+
+            Divider()
+
+            // Natural-Language Quick Prompt Bar
+            nlpPromptBar
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+                .background(palette.windowBackground)
 
             Divider()
 
             // Main Split Body
             HStack(spacing: 0) {
                 goalRail
-                    .frame(width: 268)
+                    .frame(width: 262)
                     .background(palette.sidebarBackground.opacity(0.65))
 
                 Divider()
@@ -100,25 +159,44 @@ struct CircuitDesignWizardSheet: View {
             Divider()
 
             // Footer Bar
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Picker("Package", selection: $params.preferSMD) {
-                    Text("SMD Parts").tag(true)
-                    Text("Breadboard THT").tag(false)
+                    Text("SMD").tag(true)
+                    Text("THT").tag(false)
                 }
                 .pickerStyle(.segmented)
                 .controlSize(.small)
-                .frame(width: 210)
-                .help("Choose whether to match surface-mount SMD or breadboard through-hole parts")
+                .frame(width: 124)
+                .help("Match surface-mount SMD or breadboard through-hole parts")
 
-                Toggle("Prefer My Parts Bin", isOn: $params.preferPartsInBin)
+                Toggle("Prefer Bin", isOn: $params.preferPartsInBin)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11.5))
                     .help("Favor component values already stocked in your Parts Bin (\(binStore.totalBinPartTypes) part types)")
 
                 if tabManager != nil {
-                    Toggle("Open in New Tab", isOn: $openInNewTab)
+                    Toggle("New Tab", isOn: $openInNewTab)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 11.5))
+                        .help("Open synthesized circuit in a fresh workbench tab")
+                }
+
+                Divider()
+                    .frame(height: 16)
+
+                HStack(spacing: 5) {
+                    Text("Open in")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Picker("Open in", selection: $launchDestination) {
+                        ForEach(WizardLaunchDestination.allCases) { dest in
+                            Text(dest.rawValue).tag(dest)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .frame(width: 146)
                 }
 
                 Spacer()
@@ -148,7 +226,7 @@ struct CircuitDesignWizardSheet: View {
                             Image(systemName: "bolt.fill")
                                 .font(.system(size: 11.5, weight: .bold))
                         }
-                        Text(isBuilding ? "Building…" : "Build & Simulate Circuit")
+                        Text(isBuilding ? "Building…" : (isRetune ? "Update Circuit" : "Build & Simulate"))
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .padding(.horizontal, 6)
@@ -162,7 +240,117 @@ struct CircuitDesignWizardSheet: View {
             .padding(.vertical, 11)
             .background(palette.sidebarBackground)
         }
-        .frame(width: 920, height: 660)
+        .frame(width: 980, height: 700)
+    }
+
+    // MARK: - Natural-Language Prompt Bar
+
+    private var nlpPromptBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(palette.accent)
+
+                TextField(
+                    "Describe your circuit in plain English — e.g. \"blink red LED at 2 Hz from 9V\" or \"12V to 3.3V at 200mA\"",
+                    text: $nlpPrompt
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .onSubmit {
+                    applyNLPPrompt()
+                }
+
+                if let parsed = liveNLPPreview {
+                    HStack(spacing: 5) {
+                        Image(systemName: parsed.goal.icon)
+                            .font(.system(size: 10.5))
+                        Text(parsed.summary)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(palette.accentSoft, in: Capsule())
+
+                    Button("Apply") {
+                        applyNLPPrompt()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(palette.accent)
+                    .controlSize(.small)
+                } else if let note = nlpAppliedNote {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10.5))
+                        Text(note)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.positive)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(palette.positive.opacity(0.14), in: Capsule())
+                }
+
+                if !nlpPrompt.isEmpty {
+                    Button {
+                        nlpPrompt = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(liveNLPPreview != nil ? palette.accent.opacity(0.65) : palette.borderSubtle, lineWidth: 1)
+            )
+
+            // Instant 1-click sample prompt pills
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Text("Try:")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(Self.samplePrompts, id: \.self) { sample in
+                        Button {
+                            nlpPrompt = sample
+                            applyNLPPrompt()
+                        } label: {
+                            Text(sample)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(palette.surfaceSubtle, in: Capsule())
+                                .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 0.8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private func applyNLPPrompt() {
+        let trimmed = nlpPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let parsed = CircuitDesignWizardEngine.parseNaturalLanguageGoal(trimmed, base: params) else { return }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            selectedGoal = parsed.goal
+            params = parsed.params
+            nlpAppliedNote = "Applied: \(parsed.summary)"
+            nlpPrompt = ""
+            searchText = ""
+        }
     }
 
     // MARK: - Left Goal Rail
@@ -173,7 +361,7 @@ struct CircuitDesignWizardSheet: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                TextField("Filter goals (motor, LED, 555, filter…)", text: $searchText)
+                TextField("Filter 12 goals (zener, fade, alarm…)", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                 if !searchText.isEmpty {
@@ -193,17 +381,17 @@ struct CircuitDesignWizardSheet: View {
             .padding(.top, 10)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 11) {
                     ForEach(CircuitWizardGoal.Group.allCases) { group in
                         let items = filteredGoals.filter { $0.group == group }
                         if !items.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 3.5) {
                                 Text(group.rawValue.uppercased())
                                     .font(.system(size: 9.5, weight: .bold))
                                     .tracking(0.6)
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 10)
-                                    .padding(.bottom, 2)
+                                    .padding(.bottom, 1)
 
                                 ForEach(items) { goal in
                                     let isSelected = goal == selectedGoal
@@ -214,21 +402,21 @@ struct CircuitDesignWizardSheet: View {
                                     } label: {
                                         HStack(spacing: 9) {
                                             Image(systemName: goal.icon)
-                                                .font(.system(size: 13, weight: .semibold))
+                                                .font(.system(size: 12.5, weight: .semibold))
                                                 .foregroundStyle(isSelected ? palette.accent : .secondary)
-                                                .frame(width: 26, height: 26)
+                                                .frame(width: 25, height: 25)
                                                 .background(
                                                     (isSelected ? palette.accent : Color.primary).opacity(isSelected ? 0.16 : 0.06),
-                                                    in: RoundedRectangle(cornerRadius: 7)
+                                                    in: RoundedRectangle(cornerRadius: 6.5)
                                                 )
 
                                             VStack(alignment: .leading, spacing: 1.5) {
                                                 Text(goal.title)
-                                                    .font(.system(size: 12, weight: isSelected ? .bold : .semibold))
+                                                    .font(.system(size: 11.5, weight: isSelected ? .bold : .semibold))
                                                     .foregroundStyle(.primary)
                                                     .lineLimit(1)
                                                 Text(goal.subtitle)
-                                                    .font(.system(size: 10))
+                                                    .font(.system(size: 9.8))
                                                     .foregroundStyle(.secondary)
                                                     .lineLimit(2)
                                                     .fixedSize(horizontal: false, vertical: true)
@@ -236,7 +424,7 @@ struct CircuitDesignWizardSheet: View {
                                             Spacer(minLength: 0)
                                         }
                                         .padding(.horizontal, 8)
-                                        .padding(.vertical, 7)
+                                        .padding(.vertical, 6)
                                         .background(
                                             isSelected ? palette.accentSoft : Color.clear,
                                             in: RoundedRectangle(cornerRadius: 8)
@@ -263,9 +451,9 @@ struct CircuitDesignWizardSheet: View {
 
     private func designerPane(_ bp: CircuitDesignBlueprint) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 13) {
                 // Goal overview + plain-English explanation
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
                         Image(systemName: selectedGoal.icon)
                             .font(.system(size: 15, weight: .bold))
@@ -320,7 +508,7 @@ struct CircuitDesignWizardSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(toneColor.opacity(0.35), lineWidth: 1))
                 }
 
-                // Goal-specific controls + live schematic preview side-by-side
+                // Goal-specific controls + live response/topology preview side-by-side
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("YOUR SPECIFICATIONS")
@@ -334,30 +522,63 @@ struct CircuitDesignWizardSheet: View {
                     .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.borderSubtle, lineWidth: 1))
 
-                    // Live Schematic Preview Card
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("LIVE TOPOLOGY PREVIEW")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .tracking(0.6)
+                    // Live Response & Topology Preview Card
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 6) {
+                            Text(previewMode == .response ? bp.predictedPlot.title.uppercased() : "TOPOLOGY PREVIEW")
+                                .font(.system(size: 9, weight: .bold))
+                                .tracking(0.5)
                                 .foregroundStyle(.secondary)
-                            Spacer()
-                            Text("Auto-probed")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(palette.accent)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Picker("", selection: $previewMode) {
+                                ForEach(PreviewTab.allCases) { tab in
+                                    Text(tab.rawValue).tag(tab)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .controlSize(.mini)
+                            .frame(width: 126)
                         }
-                        WizardMiniSchematicPreview(blueprint: bp, palette: palette)
-                            .frame(height: 158)
-                            .background(palette.canvasBackground, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
 
-                        Text("Probes: \(bp.recommendedProbes.joined(separator: ", "))")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if previewMode == .response {
+                            WizardPredictedPlotView(plot: bp.predictedPlot, palette: palette)
+                                .frame(height: 168)
+                                .background(palette.canvasBackground, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+
+                            HStack(spacing: 8) {
+                                ForEach(Array(bp.predictedPlot.traces.enumerated()), id: \.offset) { _, tr in
+                                    HStack(spacing: 4) {
+                                        Capsule()
+                                            .fill(traceColor(tr.style))
+                                            .frame(width: 10, height: 2.5)
+                                        Text(tr.label)
+                                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                Text(bp.predictedPlot.xAxisLabel)
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            WizardMiniSchematicPreview(blueprint: bp, palette: palette)
+                                .frame(height: 168)
+                                .background(palette.canvasBackground, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+
+                            Text("Auto-probes: \(bp.recommendedProbes.joined(separator: ", "))")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     .padding(12)
-                    .frame(width: 248)
+                    .frame(width: 292)
                     .background(palette.surfaceElevated, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.borderSubtle, lineWidth: 1))
                 }
@@ -391,15 +612,44 @@ struct CircuitDesignWizardSheet: View {
                     }
                 }
 
-                // Why Each Part Was Chosen + My Parts Bin Matching
+                // Why Each Part Was Chosen + My Parts Bin Matching + 1-Click Stocking
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("WHY EACH PART WAS CHOSEN")
                             .font(.system(size: 9.5, weight: .bold))
                             .tracking(0.6)
                             .foregroundStyle(.secondary)
+
+                        if let msg = stockedFlashMessage {
+                            Text(msg)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.positive)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(palette.positive.opacity(0.14), in: Capsule())
+                        }
+
                         Spacer()
-                        Toggle("Attach matched real MPNs & footprints", isOn: $assignRealParts)
+
+                        let missing = bp.missingBinParts
+                        if !missing.isEmpty && assignRealParts {
+                            Button {
+                                stockMissingParts(missing)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 10.5))
+                                    Text("Stock \(missing.count) Missing to Bin")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(palette.positive)
+                            .controlSize(.mini)
+                            .help("Add \(missing.count) missing part type(s) to My Parts Bin (×10 each)")
+                        }
+
+                        Toggle("Attach real MPNs", isOn: $assignRealParts)
                             .toggleStyle(.checkbox)
                             .font(.system(size: 10.5))
                     }
@@ -462,7 +712,25 @@ struct CircuitDesignWizardSheet: View {
         }
     }
 
-    // MARK: - Goal-Specific Interactive Controls
+    private func traceColor(_ style: WizardPredictedTrace.Style) -> Color {
+        switch style {
+        case .primary: return palette.accent
+        case .secondary: return palette.positive
+        case .reference: return palette.warning
+        }
+    }
+
+    private func stockMissingParts(_ missing: [RealPartSpec]) {
+        for part in missing {
+            binStore.setBinEntry(partID: part.id, quantity: 10, location: "Wizard Kit")
+        }
+        stockedFlashMessage = "Stocked \(missing.count) part\(missing.count == 1 ? "" : "s") ×10"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            stockedFlashMessage = nil
+        }
+    }
+
+    // MARK: - Goal-Specific Interactive Controls (12 Goals)
 
     @ViewBuilder
     private var goalControls: some View {
@@ -500,6 +768,15 @@ struct CircuitDesignWizardSheet: View {
             .pickerStyle(.segmented)
             .controlSize(.small)
 
+        case .zenerClamp:
+            presetRow("Input", [("7.5 V", 7.5), ("9 V", 9.0), ("12 V", 12.0)]) { params.zenerInputV = $0 }
+            sliderRow("Input Supply Voltage", value: $params.zenerInputV, range: 4.5...12.0, step: 0.1, format: "%.1f V")
+            presetRow("Zener Vz", [("3.3 V", 3.3), ("5.1 V", 5.1), ("6.8 V", 6.8), ("9.1 V", 9.1)]) { params.zenerVoltageV = $0 }
+            sliderRow("Load Current", value: $params.zenerLoadMA, range: 2...30, step: 1, format: "%.0f mA")
+            Toggle("Inject ±1 V supply ripple (watch Zener clamp flat)", isOn: $params.zenerAddRipple)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+
         case .voltageDivider:
             presetRow("Input", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.divInputV = $0 }
             sliderRow("Input Voltage", value: $params.divInputV, range: 2.0...12.0, step: 0.1, format: "%.1f V")
@@ -519,6 +796,13 @@ struct CircuitDesignWizardSheet: View {
             Toggle("Drive a blinking output LED (D1 + RLED)", isOn: $params.timerIncludeLED)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))
+
+        case .rcSoftFade:
+            presetRow("Supply", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.fadeSupplyV = $0 }
+            sliderRow("Supply Voltage", value: $params.fadeSupplyV, range: 4.0...12.0, step: 0.5, format: "%.1f V")
+            presetRow("Glow Speed", [("Snappy 80 ms", 80.0), ("Smooth 220 ms", 220.0), ("Breathing 450 ms", 450.0)]) { params.fadeTauMS = $0 }
+            sliderRow("Fade Time Constant (τ)", value: $params.fadeTauMS, range: 40...600, step: 10, format: "%.0f ms")
+            sliderRow("Pulse Rate", value: $params.fadePulseHz, range: 0.5...3.0, step: 0.1, format: "%.1f Hz")
 
         case .mosfetDriver:
             presetRow("Load Supply", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.mosSupplyV = $0 }
@@ -553,6 +837,20 @@ struct CircuitDesignWizardSheet: View {
             Toggle("Include switched LED indicator (D1)", isOn: $params.bjtDriveLED)
                 .toggleStyle(.checkbox)
                 .font(.system(size: 11))
+
+        case .darkSensorLight:
+            presetRow("Supply", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.darkSupplyV = $0 }
+            sliderRow("Supply Voltage", value: $params.darkSupplyV, range: 4.5...12.0, step: 0.5, format: "%.1f V")
+            presetRow("Trigger Level", [("Pitch Dark 10 lx", 10.0), ("Dusk 30 lx", 30.0), ("Dim Room 80 lx", 80.0)]) { params.darkThresholdLux = $0 }
+            sliderRow("Darkness Threshold", value: $params.darkThresholdLux, range: 5...150, step: 5, format: "%.0f lux")
+            sliderRow("Anti-Flicker Hysteresis", value: $params.darkHysteresisMV, range: 50...500, step: 25, format: "%.0f mV")
+
+        case .comparatorAlert:
+            presetRow("Supply", [("5 V", 5.0), ("9 V", 9.0), ("12 V", 12.0)]) { params.alertSupplyV = $0 }
+            sliderRow("Supply Voltage", value: $params.alertSupplyV, range: 4.5...12.0, step: 0.5, format: "%.1f V")
+            presetRow("Alarm Temp", [("35 °C Warm", 35.0), ("45 °C Hot", 45.0), ("60 °C Overheat", 60.0)]) { params.alertTripTempC = $0 }
+            sliderRow("Trip Temperature", value: $params.alertTripTempC, range: 30...75, step: 1, format: "%.0f °C")
+            sliderRow("Anti-Chatter Hysteresis", value: $params.alertHysteresisMV, range: 50...500, step: 25, format: "%.0f mV")
 
         case .rcFilter:
             Picker("Filter Type", selection: $params.rcIsHighPass) {
@@ -642,17 +940,158 @@ struct CircuitDesignWizardSheet: View {
 
     private func buildBlueprint(_ bp: CircuitDesignBlueprint) {
         isBuilding = true
+        let capturedParams = params
+        let dest = launchDestination
         if openInNewTab, let tm = tabManager {
-            tm.openWizardBlueprintInTab(bp, assignRealParts: assignRealParts)
+            tm.openWizardBlueprintInTab(
+                bp,
+                params: capturedParams,
+                assignRealParts: assignRealParts,
+                destination: dest
+            )
             isBuilding = false
             dismiss()
             return
         }
         Task {
-            _ = await store.buildCircuitFromBlueprint(bp, assignRealParts: assignRealParts)
+            _ = await store.buildCircuitFromBlueprint(
+                bp,
+                params: capturedParams,
+                assignRealParts: assignRealParts,
+                destination: dest
+            )
             await MainActor.run {
                 isBuilding = false
                 dismiss()
+            }
+        }
+    }
+}
+
+// MARK: - Live Predicted Response Plot View (60 fps Waveform / Bode / Transfer Curve)
+
+private struct WizardPredictedPlotView: View {
+    let plot: WizardPredictedPlot
+    let palette: StudioPalette
+
+    var body: some View {
+        Canvas { context, size in
+            let leftPad: CGFloat = 38
+            let rightPad: CGFloat = 10
+            let topPad: CGFloat = 14
+            let bottomPad: CGFloat = 14
+            let chartW = max(20, size.width - leftPad - rightPad)
+            let chartH = max(20, size.height - topPad - bottomPad)
+
+            let ySpan = max(1e-6, plot.yMax - plot.yMin)
+
+            func mapPoint(_ xNorm: Double, _ yVal: Double) -> CGPoint {
+                let cx = leftPad + CGFloat(min(1.0, max(0.0, xNorm))) * chartW
+                let ny = (yVal - plot.yMin) / ySpan
+                let cy = topPad + CGFloat(1.0 - min(1.05, max(-0.05, ny))) * chartH
+                return CGPoint(x: cx, y: cy)
+            }
+
+            // Gridlines (4 horizontal, 4 vertical)
+            let gridColor = palette.borderSubtle.opacity(0.65)
+            for i in 0...3 {
+                let frac = CGFloat(i) / 3.0
+                let y = topPad + frac * chartH
+                var hLine = Path()
+                hLine.move(to: CGPoint(x: leftPad, y: y))
+                hLine.addLine(to: CGPoint(x: leftPad + chartW, y: y))
+                context.stroke(hLine, with: .color(gridColor), style: StrokeStyle(lineWidth: 0.7, dash: i == 0 || i == 3 ? [] : [3, 3]))
+
+                let yVal = plot.yMax - Double(frac) * ySpan
+                let labelStr: String = {
+                    if abs(yVal) >= 100 { return String(format: "%.0f", yVal) }
+                    if abs(yVal) >= 10 { return String(format: "%.1f", yVal) }
+                    return String(format: "%.1f", yVal)
+                }()
+                context.draw(
+                    Text("\(labelStr)\(plot.yAxisUnit)")
+                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(.secondary),
+                    at: CGPoint(x: leftPad - 4, y: y),
+                    anchor: .trailing
+                )
+            }
+
+            for j in 1...3 {
+                let x = leftPad + CGFloat(j) / 4.0 * chartW
+                var vLine = Path()
+                vLine.move(to: CGPoint(x: x, y: topPad))
+                vLine.addLine(to: CGPoint(x: x, y: topPad + chartH))
+                context.stroke(vLine, with: .color(gridColor.opacity(0.5)), style: StrokeStyle(lineWidth: 0.6, dash: [2, 3]))
+            }
+
+            // Zero axis if yMin < 0 < yMax
+            if plot.yMin < 0 && plot.yMax > 0 {
+                let zY = mapPoint(0, 0).y
+                var zLine = Path()
+                zLine.move(to: CGPoint(x: leftPad, y: zY))
+                zLine.addLine(to: CGPoint(x: leftPad + chartW, y: zY))
+                context.stroke(zLine, with: .color(Color.secondary.opacity(0.45)), lineWidth: 0.9)
+            }
+
+            // Render reference -> secondary -> primary order
+            let ordered = plot.traces.sorted { lhs, rhs in
+                func rank(_ s: WizardPredictedTrace.Style) -> Int {
+                    switch s {
+                    case .reference: return 0
+                    case .secondary: return 1
+                    case .primary: return 2
+                    }
+                }
+                return rank(lhs.style) < rank(rhs.style)
+            }
+
+            for trace in ordered {
+                guard trace.points.count >= 2 else { continue }
+                var path = Path()
+                for (idx, pt) in trace.points.enumerated() {
+                    let cg = mapPoint(pt.x, pt.y)
+                    if idx == 0 { path.move(to: cg) } else { path.addLine(to: cg) }
+                }
+                switch trace.style {
+                case .reference:
+                    context.stroke(path, with: .color(palette.warning.opacity(0.85)), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+                case .secondary:
+                    context.stroke(path, with: .color(palette.positive.opacity(0.75)), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                case .primary:
+                    // Subtle soft gradient fill under primary trace
+                    var area = path
+                    let baseY = plot.yMin < 0 && plot.yMax > 0 ? mapPoint(0, 0).y : (topPad + chartH)
+                    if let last = trace.points.last, let first = trace.points.first {
+                        area.addLine(to: CGPoint(x: mapPoint(last.x, last.y).x, y: baseY))
+                        area.addLine(to: CGPoint(x: mapPoint(first.x, first.y).x, y: baseY))
+                        area.closeSubpath()
+                        context.fill(area, with: .color(palette.accent.opacity(0.11)))
+                    }
+                    context.stroke(path, with: .color(palette.accent), style: StrokeStyle(lineWidth: 2.1, lineCap: .round, lineJoin: .round))
+                }
+            }
+
+            // Highlight operating / trip / corner point
+            if let hp = plot.highlightPoint {
+                let p = mapPoint(hp.x, hp.y)
+                let ring = CGRect(x: p.x - 5.5, y: p.y - 5.5, width: 11, height: 11)
+                context.fill(Path(ellipseIn: ring), with: .color(palette.accent.opacity(0.24)))
+                let dot = CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6)
+                context.fill(Path(ellipseIn: dot), with: .color(palette.accent))
+                context.stroke(Path(ellipseIn: dot), with: .color(palette.canvasBackground), lineWidth: 1.2)
+
+                let labelOnRight = p.x < leftPad + chartW * 0.56
+                let labelAnchor: UnitPoint = labelOnRight ? .leading : .trailing
+                let labelX = labelOnRight ? min(leftPad + chartW - 4, p.x + 8) : max(leftPad + 4, p.x - 8)
+                let labelY = max(topPad + 8, min(topPad + chartH - 8, p.y - 8))
+                context.draw(
+                    Text(hp.label)
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(palette.accent),
+                    at: CGPoint(x: labelX, y: labelY),
+                    anchor: labelAnchor
+                )
             }
         }
     }
@@ -691,7 +1130,6 @@ private struct WizardMiniSchematicPreview: View {
 
             let partByID = Dictionary(parts.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
-            // Draw clean Manhattan wires between connected component centers
             for w in blueprint.wires {
                 let aID = String(w.from.split(separator: ".").first ?? "")
                 let bID = String(w.to.split(separator: ".").first ?? "")
@@ -706,7 +1144,6 @@ private struct WizardMiniSchematicPreview: View {
                 context.stroke(path, with: .color(palette.accent.opacity(0.45)), style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round))
             }
 
-            // Draw nodes
             for p in parts {
                 let c = pt(p.position)
                 if p.kind == "junction" {
@@ -730,7 +1167,7 @@ private struct WizardMiniSchematicPreview: View {
                 }
 
                 let isSource = p.kind.contains("source")
-                let isActive = ["opamp", "timer555", "nmos", "pmos", "npn", "pnp", "ldo-regulator", "linear-regulator", "dc-motor"].contains(p.kind)
+                let isActive = ["opamp", "comparator", "timer555", "nmos", "pmos", "npn", "pnp", "ldo-regulator", "linear-regulator", "dc-motor"].contains(p.kind)
                 let boxW: CGFloat = isActive ? 34 : 28
                 let boxH: CGFloat = isActive ? 20 : 16
                 let rect = CGRect(x: c.x - boxW * 0.5, y: c.y - boxH * 0.5, width: boxW, height: boxH)

@@ -5,18 +5,23 @@ import Foundation
 enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
     case ledDriver
     case linearRegulator
+    case zenerClamp
     case voltageDivider
     case timer555Blinker
+    case rcSoftFade
     case mosfetDriver
     case bjtSwitch
+    case darkSensorLight
+    case comparatorAlert
     case rcFilter
     case opampGain
 
     var id: String { rawValue }
 
     enum Group: String, CaseIterable, Identifiable, Sendable {
-        case powerAndLEDs = "Power & Indicators"
-        case timingAndSwitching = "Timing & Load Switching"
+        case powerAndLEDs = "Power & Regulation"
+        case timingAndSwitching = "Timing & Switching"
+        case sensorsAndAlerts = "Sensors & Alerts"
         case analogAndFilters = "Analog & Filtering"
 
         var id: String { rawValue }
@@ -24,10 +29,12 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
 
     var group: Group {
         switch self {
-        case .ledDriver, .linearRegulator, .voltageDivider:
+        case .ledDriver, .linearRegulator, .zenerClamp, .voltageDivider:
             return .powerAndLEDs
-        case .timer555Blinker, .mosfetDriver, .bjtSwitch:
+        case .timer555Blinker, .rcSoftFade, .mosfetDriver, .bjtSwitch:
             return .timingAndSwitching
+        case .darkSensorLight, .comparatorAlert:
+            return .sensorsAndAlerts
         case .rcFilter, .opampGain:
             return .analogAndFilters
         }
@@ -37,10 +44,14 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ledDriver:       return "LED Indicator & Limiter"
         case .linearRegulator: return "Regulated Power Supply"
+        case .zenerClamp:      return "Zener Voltage Clamp"
         case .voltageDivider:  return "Voltage Divider & Bias"
         case .timer555Blinker: return "555 Blinker / Clock"
+        case .rcSoftFade:      return "LED Soft-Fade / Glow"
         case .mosfetDriver:    return "MOSFET Motor & Load Switch"
         case .bjtSwitch:       return "NPN Transistor Switch"
+        case .darkSensorLight: return "Automatic Night-Light"
+        case .comparatorAlert: return "Temperature / Limit Alarm"
         case .rcFilter:        return "RC Low/High-Pass Filter"
         case .opampGain:       return "Op-Amp Signal Preamp"
         }
@@ -50,10 +61,14 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ledDriver:       return "Power an LED safely at exact brightness & wattage"
         case .linearRegulator: return "Step down 5–12 V to a clean 3.3 V, 5 V, or 9 V rail"
+        case .zenerClamp:      return "Clamp ripple or build a low-current Zener reference"
         case .voltageDivider:  return "Scale a sensor or reference voltage using E24 pairs"
         case .timer555Blinker: return "Blink an LED or generate a clock from 0.5 Hz to 1 kHz"
+        case .rcSoftFade:      return "Smoothly fade an LED on and glow out with a capacitor"
         case .mosfetDriver:    return "Drive a 12 V DC motor or heavy load from 3.3/5 V logic"
         case .bjtSwitch:       return "Switch a load cleanly with a saturated NPN transistor"
+        case .darkSensorLight: return "Turn an LED on automatically when ambient light drops"
+        case .comparatorAlert: return "Trigger an LED alarm when temperature crosses a setpoint"
         case .rcFilter:        return "Smooth PWM, cut hum/noise, or block DC offset"
         case .opampGain:       return "Amplify a small audio/sensor signal by 2× to 50×"
         }
@@ -65,14 +80,22 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
             return "LEDs behave like a nearly fixed voltage drop — without a series resistor they draw huge current and burn out. This wizard picks a standard E24 resistor that sets your exact brightness and checks heat dissipation."
         case .linearRegulator:
             return "A linear or LDO regulator holds its output voltage steady even as your battery droops or load changes. This wizard checks dropout headroom, calculates regulator heat, and adds input/output stability capacitors."
+        case .zenerClamp:
+            return "A reverse-biased Zener diode conducts above its breakdown knee Vz to clamp voltage spikes or reject supply ripple. This wizard sizes the ballast resistor so the Zener stays regulated without overheating."
         case .voltageDivider:
             return "Two resistors in series divide a higher voltage down to a precise target for an ADC input or comparator threshold. This wizard searches E24 resistor pairs (preferring parts in your bin) for the lowest voltage error."
         case .timer555Blinker:
             return "The classic 555 timer charges and discharges a capacitor between 1/3 and 2/3 of the supply voltage to create a steady pulse train. This wizard chooses standard RA, RB, and C1 values to hit your target blink rate and duty cycle."
+        case .rcSoftFade:
+            return "Placing a bulk capacitor in parallel with an LED stores energy while powered and releases it gently when the pulse drops — turning harsh blinking into a smooth breathing glow."
         case .mosfetDriver:
             return "Microcontroller pins can only supply a few milliamps, so an N-channel logic-level MOSFET acts as a low-resistance electronic switch on the ground side of a motor or load — with a flyback diode to absorb inductive kickback."
         case .bjtSwitch:
             return "Driving an NPN transistor into deep saturation (forced β = 10) turns it into a crisp switch with only ~0.2 V across collector-emitter. This wizard sizes the base resistor so your 3.3 V or 5 V control pin switches cleanly."
+        case .darkSensorLight:
+            return "A light-dependent resistor (LDR) increases resistance in darkness. Comparing the LDR divider against an adjustable potentiometer with comparator hysteresis turns an LED on cleanly at dusk without flickering."
+        case .comparatorAlert:
+            return "An NTC thermistor's resistance falls as it warms up. A comparator with built-in hysteresis watches the thermistor bridge and snaps an alarm LED on cleanly above your exact trip temperature."
         case .rcFilter:
             return "A resistor and capacitor form a first-order filter with a −3 dB corner at fc = 1/(2πRC). Low-pass filters smooth PWM and remove high-frequency hiss; high-pass filters pass AC audio while blocking DC bias."
         case .opampGain:
@@ -84,14 +107,26 @@ enum CircuitWizardGoal: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ledDriver:       return "lightbulb.led.fill"
         case .linearRegulator: return "bolt.shield.fill"
+        case .zenerClamp:      return "shield.lefthalf.filled"
         case .voltageDivider:  return "divide.circle.fill"
         case .timer555Blinker: return "clock.arrow.2.circlepath"
+        case .rcSoftFade:      return "sun.horizon.fill"
         case .mosfetDriver:    return "fanblades.fill"
         case .bjtSwitch:       return "switch.2"
+        case .darkSensorLight: return "moon.stars.fill"
+        case .comparatorAlert: return "thermometer.high"
         case .rcFilter:        return "waveform.path.ecg"
         case .opampGain:       return "triangle.fill"
         }
     }
+}
+
+enum WizardLaunchDestination: String, CaseIterable, Identifiable, Sendable {
+    case schematicScope = "Schematic + Scope"
+    case breadboardBuild = "Breadboard Build"
+    case pcbAutoLayout = "Auto-Layout PCB"
+
+    var id: String { rawValue }
 }
 
 // MARK: - User Goal Configuration
@@ -114,38 +149,60 @@ struct CircuitWizardParameters: Equatable, Sendable {
     var regLoadMA: Double = 150.0
     var regUseLDO: Bool = true
 
-    // 3. Voltage Divider
+    // 3. Zener Voltage Clamp
+    var zenerInputV: Double = 9.0
+    var zenerVoltageV: Double = 5.1
+    var zenerLoadMA: Double = 10.0
+    var zenerAddRipple: Bool = true
+
+    // 4. Voltage Divider
     var divInputV: Double = 9.0
     var divTargetOutV: Double = 3.3
     var divTargetCurrentMA: Double = 1.0
     var divAddFilterCap: Bool = true
 
-    // 4. 555 Blinker / Clock
+    // 5. 555 Blinker / Clock
     var timerSupplyV: Double = 5.0
     var timerFrequencyHz: Double = 2.0
     var timerDutyPercent: Double = 60.0
     var timerIncludeLED: Bool = true
 
-    // 5. MOSFET Motor / Load Switch
+    // 6. LED Soft-Fade
+    var fadeSupplyV: Double = 5.0
+    var fadeTauMS: Double = 220.0
+    var fadePulseHz: Double = 1.0
+    var fadeColorName: String = "Blue/W"
+
+    // 7. MOSFET Motor / Load Switch
     var mosSupplyV: Double = 12.0
     var mosControlV: Double = 5.0
     var mosDriveMotor: Bool = true
     var mosLoadOhms: Double = 100.0
     var mosSwitchFreqHz: Double = 5.0
 
-    // 6. NPN BJT Switch
+    // 8. NPN BJT Switch
     var bjtSupplyV: Double = 9.0
     var bjtControlV: Double = 3.3
     var bjtLoadMA: Double = 20.0
     var bjtDriveLED: Bool = true
 
-    // 7. RC Filter
+    // 9. Automatic Night-Light (LDR)
+    var darkSupplyV: Double = 5.0
+    var darkThresholdLux: Double = 30.0
+    var darkHysteresisMV: Double = 200.0
+
+    // 10. Temperature / Limit Comparator Alarm
+    var alertSupplyV: Double = 5.0
+    var alertTripTempC: Double = 45.0
+    var alertHysteresisMV: Double = 200.0
+
+    // 11. RC Filter
     var rcIsHighPass: Bool = false
     var rcCutoffHz: Double = 100.0
     var rcImpedanceTierOhms: Double = 4_700.0
     var rcUseStepInput: Bool = false
 
-    // 8. Op-Amp Preamp
+    // 12. Op-Amp Preamp
     var opInverting: Bool = false
     var opTargetGain: Double = 5.0
     var opInputAmplitudeV: Double = 0.5
@@ -153,20 +210,50 @@ struct CircuitWizardParameters: Equatable, Sendable {
     var opFrequencyHz: Double = 20.0
 }
 
+// MARK: - Live Predicted Response Plot (Pure Offline Curve Data)
+
+struct WizardPredictedTrace: Equatable, Sendable {
+    enum Style: Equatable, Sendable { case primary, secondary, reference }
+    let label: String
+    let style: Style
+    let points: [(x: Double, y: Double)] // Normalized x in [0, 1], y in physical units
+
+    static func == (lhs: WizardPredictedTrace, rhs: WizardPredictedTrace) -> Bool {
+        lhs.label == rhs.label && lhs.style == rhs.style && lhs.points.count == rhs.points.count
+    }
+}
+
+struct WizardPredictedPlot: Equatable, Sendable {
+    let title: String
+    let xAxisLabel: String
+    let yAxisUnit: String
+    let yMin: Double
+    let yMax: Double
+    let traces: [WizardPredictedTrace]
+    let highlightPoint: (x: Double, y: Double, label: String)?
+
+    static func == (lhs: WizardPredictedPlot, rhs: WizardPredictedPlot) -> Bool {
+        lhs.title == rhs.title && lhs.xAxisLabel == rhs.xAxisLabel && lhs.yAxisUnit == rhs.yAxisUnit
+            && lhs.yMin == rhs.yMin && lhs.yMax == rhs.yMax && lhs.traces == rhs.traces
+            && lhs.highlightPoint?.label == rhs.highlightPoint?.label
+    }
+}
+
 // MARK: - Synthesized Circuit Blueprint
 
 struct WizardPartSpec: Identifiable, Equatable, Sendable {
-    let id: String                 // Exact ELab component ID (e.g. "V1", "R1", "U1")
-    let kind: String               // Exact ELab component kind (e.g. "resistor", "nmos", "timer555")
-    let roleTitle: String          // Plain-language role (e.g. "Current-Limiting Resistor")
-    let valueString: String?       // ELab-valid value string (POSIX SI, e.g. "220", "10u", "5")
-    let numericValue: Double?      // Numeric SI value for display & bin matching
-    let valueUnit: String?         // "Ω", "F", "V", etc.
-    let displayValue: String       // Human-friendly formatted value (e.g. "220 Ω")
-    let explanation: String        // Plain-language "why this part was chosen"
-    let position: ELabPoint        // Schematic grid coordinates (multiples of 10)
-    let rotationDeg: Int           // 0, 90, 180, 270
-    let switchClosed: Bool?        // Optional initial switch state
+    let id: String
+    let kind: String
+    let roleTitle: String
+    let valueString: String?
+    let numericValue: Double?
+    let valueUnit: String?
+    let displayValue: String
+    let explanation: String
+    let position: ELabPoint
+    let rotationDeg: Int
+    let switchClosed: Bool?
+    let wiperPosition: Double?
     let sineConfig: (ampV: Double, offsetV: Double, freqHz: Double)?
     let pulseConfig: (highV: Double, lowV: Double, freqHz: Double, dutyPct: Double)?
     let matchedRealPart: RealPartSpec?
@@ -180,8 +267,8 @@ struct WizardPartSpec: Identifiable, Equatable, Sendable {
 }
 
 struct WizardWireSpec: Equatable, Sendable {
-    let from: String // e.g. "V1.positive"
-    let to: String   // e.g. "R1.1"
+    let from: String
+    let to: String
 }
 
 struct WizardMetricPill: Identifiable, Equatable, Sendable {
@@ -215,6 +302,7 @@ struct CircuitDesignBlueprint: Equatable, Sendable {
     let transientHint: WizardTransientHint?
     let metrics: [WizardMetricPill]
     let diagnostics: [WizardDiagnosticBanner]
+    let predictedPlot: WizardPredictedPlot
     let nextStepTip: String
 
     var hasBlockingError: Bool {
@@ -226,6 +314,24 @@ struct CircuitDesignBlueprint: Equatable, Sendable {
         let inBin = physical.filter { $0.matchedInBinQty > 0 }.count
         return (inBin, physical.count)
     }
+
+    /// Unique matched real parts currently missing from My Parts Bin (for 1-click stocking).
+    var missingBinParts: [RealPartSpec] {
+        var seen = Set<String>()
+        var out: [RealPartSpec] = []
+        for p in parts where p.matchedInBinQty == 0 {
+            if let rp = p.matchedRealPart, seen.insert(rp.id).inserted {
+                out.append(rp)
+            }
+        }
+        return out
+    }
+}
+
+struct WizardNLPParseResult: Equatable, Sendable {
+    let goal: CircuitWizardGoal
+    let params: CircuitWizardParameters
+    let summary: String
 }
 
 // MARK: - Synthesis Engine
@@ -238,7 +344,6 @@ enum CircuitDesignWizardEngine {
         4.7, 5.1, 5.6, 6.2, 6.8, 7.5, 8.2, 9.1
     ]
 
-    /// Standard E24 resistors strictly within ELab's [10 Ω, 100 kΩ] domain.
     static let standardResistorsOhm: [Double] = {
         var out: [Double] = []
         for dec in [10.0, 100.0, 1_000.0, 10_000.0] {
@@ -251,7 +356,6 @@ enum CircuitDesignWizardEngine {
         return out
     }()
 
-    /// Standard capacitor values commonly stocked in SMD books & breadboard kits (100 pF – 100 µF).
     static let standardCapacitorsF: [Double] = [
         100e-12, 220e-12, 470e-12,
         1e-9, 2.2e-9, 4.7e-9,
@@ -260,6 +364,187 @@ enum CircuitDesignWizardEngine {
         1e-6, 2.2e-6, 4.7e-6,
         10e-6, 22e-6, 47e-6, 100e-6
     ]
+
+    // MARK: - Natural-Language Goal Parser (Offline, Instant)
+
+    /// Parses plain-English prompts like "blink red LED at 2 Hz from 9V", "step 12V down to 3.3V at 200mA",
+    /// "1 kHz low-pass filter", "amplify 10x inverting", or "dark night light" into a ready goal + parameters.
+    static func parseNaturalLanguageGoal(_ rawPrompt: String, base: CircuitWizardParameters = CircuitWizardParameters()) -> WizardNLPParseResult? {
+        let lower = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower.count >= 3 else { return nil }
+
+        // Extract numeric tokens with units
+        let voltages = extractNumbers(pattern: #"(?:±|\+/-)?\s*(\d+(?:\.\d+)?)\s*v(?:olts?)?\b"#, in: lower)
+        let currentsMA: [Double] = extractNumbersWithUnit(pattern: #"\b(\d+(?:\.\d+)?)\s*(ma|a)\b"#, in: lower).map { val, unit in
+            unit == "a" ? val * 1000.0 : val
+        }
+        let freqsHz: [Double] = extractNumbersWithUnit(pattern: #"\b(\d+(?:\.\d+)?)\s*(khz|hz)\b"#, in: lower).map { val, unit in
+            unit == "khz" ? val * 1000.0 : val
+        }
+        let gainsX = extractNumbers(pattern: #"\b(\d+(?:\.\d+)?)\s*[x×]\b"#, in: lower)
+        let tempsC = extractNumbers(pattern: #"\b(\d+(?:\.\d+)?)\s*°?\s*c\b"#, in: lower)
+
+        // Score each goal by domain keywords
+        let detectedGoal: CircuitWizardGoal? = {
+            if lower.contains("night") || lower.contains("dark") || lower.contains("ldr") || lower.contains("dusk") || lower.contains("photoresistor") {
+                return .darkSensorLight
+            }
+            if lower.contains("temp") || lower.contains("thermostat") || lower.contains("thermistor") || lower.contains("overheat") || lower.contains("alarm") || lower.contains("comparator") {
+                return .comparatorAlert
+            }
+            if lower.contains("zener") || lower.contains("clamp") || lower.contains("overvoltage") || lower.contains("ripple") {
+                return .zenerClamp
+            }
+            if lower.contains("fade") || lower.contains("breath") || lower.contains("soft") || lower.contains("glow") {
+                return .rcSoftFade
+            }
+            if lower.contains("555") || lower.contains("blink") || lower.contains("flash") || lower.contains("strobe") || lower.contains("clock") || lower.contains("oscillator") {
+                return .timer555Blinker
+            }
+            if lower.contains("motor") || lower.contains("mosfet") || lower.contains("nmos") || lower.contains("flyback") || lower.contains("heavy load") {
+                return .mosfetDriver
+            }
+            if lower.contains("npn") || lower.contains("bjt") || lower.contains("transistor") {
+                return .bjtSwitch
+            }
+            if lower.contains("filter") || lower.contains("low-pass") || lower.contains("low pass") || lower.contains("high-pass") || lower.contains("high pass") || lower.contains("smooth pwm") || lower.contains("hum") || lower.contains("cutoff") {
+                return .rcFilter
+            }
+            if lower.contains("opamp") || lower.contains("op-amp") || lower.contains("op amp") || lower.contains("preamp") || lower.contains("amplif") || lower.contains("gain") || lower.contains("mic") || !gainsX.isEmpty {
+                return .opampGain
+            }
+            if lower.contains("regulator") || lower.contains("ldo") || lower.contains("7805") || lower.contains("1117") || lower.contains("step down") || lower.contains("power supply") || lower.contains("rail") {
+                return .linearRegulator
+            }
+            if lower.contains("divider") || lower.contains("divide") || lower.contains("scale") || lower.contains("adc") || lower.contains("bias") {
+                return .voltageDivider
+            }
+            if lower.contains("led") || lower.contains("light") || lower.contains("indicator") {
+                return .ledDriver
+            }
+            // Fallback inference from "12V to 3.3V" pattern
+            if voltages.count >= 2 && (lower.contains(" to ") || lower.contains("->") || lower.contains("→")) {
+                return currentsMA.isEmpty ? .voltageDivider : .linearRegulator
+            }
+            return nil
+        }()
+
+        guard let goal = detectedGoal else { return nil }
+        var p = base
+        var notes: [String] = [goal.title]
+
+        func pickColor() -> (String, Double)? {
+            if lower.contains("blue") || lower.contains("white") { return ("Blue/W", 3.1) }
+            if lower.contains("green") { return ("Green", 2.1) }
+            if lower.contains("amber") || lower.contains("yellow") { return ("Amber", 2.0) }
+            if lower.contains("red") { return ("Red", 1.9) }
+            return nil
+        }
+
+        switch goal {
+        case .ledDriver:
+            if let v = voltages.first { p.ledSupplyV = clamp(v, 2.5, 12.0); notes.append("\(String(format: "%.1f V", p.ledSupplyV))") }
+            if let c = pickColor() { p.ledColorName = c.0; p.ledForwardV = c.1; notes.append(c.0) }
+            if let i = currentsMA.first { p.ledCurrentMA = clamp(i, 2, 25); notes.append("\(Int(p.ledCurrentMA)) mA") }
+
+        case .linearRegulator:
+            if voltages.count >= 2 {
+                let hi = max(voltages[0], voltages[1])
+                let lo = min(voltages[0], voltages[1])
+                p.regInputV = clamp(hi, 3.5, 12.0)
+                p.regOutputV = clamp(lo, 1.5, 10.5)
+                notes.append("\(String(format: "%.1f→%.1f V", p.regInputV, p.regOutputV))")
+            } else if let v = voltages.first {
+                p.regOutputV = clamp(v, 1.5, 9.0)
+                p.regInputV = clamp(max(p.regInputV, p.regOutputV + 2.5), 4.5, 12.0)
+                notes.append("\(String(format: "%.1f V out", p.regOutputV))")
+            }
+            if let i = currentsMA.first { p.regLoadMA = clamp(i, 10, 500); notes.append("\(Int(p.regLoadMA)) mA") }
+            if lower.contains("7805") || lower.contains("78xx") { p.regUseLDO = false }
+            if lower.contains("ldo") || lower.contains("1117") { p.regUseLDO = true }
+
+        case .zenerClamp:
+            if voltages.count >= 2 {
+                p.zenerInputV = clamp(max(voltages[0], voltages[1]), 4.5, 12.0)
+                p.zenerVoltageV = clamp(min(voltages[0], voltages[1]), 2.7, 9.5)
+                notes.append("\(String(format: "%.1f V clamp", p.zenerVoltageV))")
+            } else if let v = voltages.first {
+                p.zenerVoltageV = clamp(v, 2.7, 9.5)
+                p.zenerInputV = clamp(max(9.0, p.zenerVoltageV + 3.0), 5.0, 12.0)
+                notes.append("\(String(format: "%.1f V clamp", p.zenerVoltageV))")
+            }
+            if let i = currentsMA.first { p.zenerLoadMA = clamp(i, 2, 30); notes.append("\(Int(p.zenerLoadMA)) mA") }
+
+        case .voltageDivider:
+            if voltages.count >= 2 {
+                p.divInputV = clamp(max(voltages[0], voltages[1]), 2.0, 12.0)
+                p.divTargetOutV = clamp(min(voltages[0], voltages[1]), 0.5, p.divInputV - 0.3)
+                notes.append("\(String(format: "%.1f→%.1f V", p.divInputV, p.divTargetOutV))")
+            }
+
+        case .timer555Blinker:
+            if let f = freqsHz.first { p.timerFrequencyHz = clamp(f, 0.5, 1000.0); notes.append(EngineeringFormat.frequency(p.timerFrequencyHz)) }
+            if let v = voltages.first { p.timerSupplyV = clamp(v, 5.0, 12.0); notes.append("\(String(format: "%.1f V", p.timerSupplyV))") }
+            if lower.contains("clock") && !lower.contains("led") { p.timerIncludeLED = false }
+
+        case .rcSoftFade:
+            if let v = voltages.first { p.fadeSupplyV = clamp(v, 4.0, 12.0); notes.append("\(String(format: "%.1f V", p.fadeSupplyV))") }
+            if let f = freqsHz.first { p.fadePulseHz = clamp(f, 0.3, 4.0); notes.append(EngineeringFormat.frequency(p.fadePulseHz)) }
+            if let c = pickColor() { p.fadeColorName = c.0; notes.append(c.0) }
+
+        case .mosfetDriver:
+            if voltages.count >= 2 {
+                p.mosSupplyV = clamp(max(voltages[0], voltages[1]), 3.3, 12.0)
+                p.mosControlV = min(voltages[0], voltages[1]) <= 3.6 ? 3.3 : 5.0
+                notes.append("\(String(format: "%.0f V load / %.1f V logic", p.mosSupplyV, p.mosControlV))")
+            } else if let v = voltages.first {
+                if v <= 3.6 { p.mosControlV = 3.3 } else { p.mosSupplyV = clamp(v, 3.3, 12.0) }
+                notes.append("\(String(format: "%.1f V", v))")
+            }
+            if lower.contains("resistor") || lower.contains("heater") || lower.contains("lamp") { p.mosDriveMotor = false }
+            if lower.contains("motor") { p.mosDriveMotor = true }
+
+        case .bjtSwitch:
+            if voltages.count >= 2 {
+                p.bjtSupplyV = clamp(max(voltages[0], voltages[1]), 3.3, 12.0)
+                p.bjtControlV = min(voltages[0], voltages[1]) <= 3.6 ? 3.3 : 5.0
+            } else if let v = voltages.first {
+                p.bjtSupplyV = clamp(v, 3.3, 12.0)
+            }
+            if let i = currentsMA.first { p.bjtLoadMA = clamp(i, 5, 150); notes.append("\(Int(p.bjtLoadMA)) mA") }
+
+        case .darkSensorLight:
+            if let v = voltages.first { p.darkSupplyV = clamp(v, 4.5, 12.0); notes.append("\(String(format: "%.1f V", p.darkSupplyV))") }
+
+        case .comparatorAlert:
+            if let t = tempsC.first { p.alertTripTempC = clamp(t, 25, 80); notes.append("\(Int(p.alertTripTempC)) °C") }
+            if let v = voltages.first { p.alertSupplyV = clamp(v, 4.5, 12.0); notes.append("\(String(format: "%.1f V", p.alertSupplyV))") }
+
+        case .rcFilter:
+            if lower.contains("high-pass") || lower.contains("high pass") || lower.contains("block dc") {
+                p.rcIsHighPass = true
+                notes.append("High-Pass")
+            } else if lower.contains("low-pass") || lower.contains("low pass") || lower.contains("pwm") || lower.contains("smooth") {
+                p.rcIsHighPass = false
+                notes.append("Low-Pass")
+            }
+            if let f = freqsHz.first { p.rcCutoffHz = clamp(f, 5.0, 20_000.0); notes.append("fc = \(EngineeringFormat.frequency(p.rcCutoffHz))") }
+            if lower.contains("step") || lower.contains("square") { p.rcUseStepInput = true }
+
+        case .opampGain:
+            if lower.contains("invert") && !lower.contains("non-invert") && !lower.contains("non invert") {
+                p.opInverting = true
+                notes.append("Inverting")
+            } else if lower.contains("non-invert") || lower.contains("non invert") {
+                p.opInverting = false
+                notes.append("Non-Inverting")
+            }
+            if let g = gainsX.first { p.opTargetGain = clamp(g, 2.0, 50.0); notes.append("\(String(format: "%.1f×", p.opTargetGain))") }
+            if let v = voltages.first { p.opSupplyRailV = clamp(v, 5.0, 12.0); notes.append("±\(Int(p.opSupplyRailV)) V") }
+        }
+
+        return WizardNLPParseResult(goal: goal, params: p, summary: notes.joined(separator: " · "))
+    }
 
     static func synthesize(
         goal: CircuitWizardGoal,
@@ -272,14 +557,22 @@ enum CircuitDesignWizardEngine {
             return synthesizeLEDDriver(params: params, allParts: allParts, binQuantities: binQuantities)
         case .linearRegulator:
             return synthesizeLinearRegulator(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .zenerClamp:
+            return synthesizeZenerClamp(params: params, allParts: allParts, binQuantities: binQuantities)
         case .voltageDivider:
             return synthesizeVoltageDivider(params: params, allParts: allParts, binQuantities: binQuantities)
         case .timer555Blinker:
             return synthesizeTimer555(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .rcSoftFade:
+            return synthesizeRCSoftFade(params: params, allParts: allParts, binQuantities: binQuantities)
         case .mosfetDriver:
             return synthesizeMOSFETDriver(params: params, allParts: allParts, binQuantities: binQuantities)
         case .bjtSwitch:
             return synthesizeBJTSwitch(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .darkSensorLight:
+            return synthesizeDarkSensorLight(params: params, allParts: allParts, binQuantities: binQuantities)
+        case .comparatorAlert:
+            return synthesizeComparatorAlert(params: params, allParts: allParts, binQuantities: binQuantities)
         case .rcFilter:
             return synthesizeRCFilter(params: params, allParts: allParts, binQuantities: binQuantities)
         case .opampGain:
@@ -309,13 +602,9 @@ enum CircuitDesignWizardEngine {
 
         let exactR = max(10.0, (max(0.1, vs - vf)) / targetI)
         let chosenR = pickStandardResistor(
-            near: exactR,
-            minOhms: 10,
-            maxOhms: 100_000,
-            preferBin: params.preferPartsInBin,
-            preferSMD: params.preferSMD,
-            allParts: allParts,
-            binQuantities: binQuantities
+            near: exactR, minOhms: 10, maxOhms: 100_000,
+            preferBin: params.preferPartsInBin, preferSMD: params.preferSMD,
+            allParts: allParts, binQuantities: binQuantities
         )
         let actualI = vs > vf ? (vs - vf) / chosenR : 0.0
         let rPowerW = actualI * actualI * chosenR
@@ -329,79 +618,47 @@ enum CircuitDesignWizardEngine {
             ))
         }
 
-        let rMatch = matchRealPart(
-            kind: "resistor",
-            targetValue: chosenR,
-            minPowerW: rPowerW * 1.5,
-            minVoltageV: vs * 1.2,
-            preferSMD: params.preferSMD,
-            preferBin: params.preferPartsInBin,
-            allParts: allParts,
-            binQuantities: binQuantities
-        )
-        let ledMatch = matchRealPart(
-            kind: "led",
-            targetValue: nil,
-            minPowerW: ledPowerW * 1.2,
-            minVoltageV: vs,
-            preferSMD: params.preferSMD,
-            preferBin: params.preferPartsInBin,
-            allParts: allParts,
-            binQuantities: binQuantities,
-            nameHint: params.ledColorName
-        )
+        let rMatch = matchRealPart(kind: "resistor", targetValue: chosenR, minPowerW: rPowerW * 1.5, minVoltageV: vs * 1.2, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let ledMatch = matchRealPart(kind: "led", targetValue: nil, minPowerW: ledPowerW * 1.2, minVoltageV: vs, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities, nameHint: params.ledColorName)
 
         var parts: [WizardPartSpec] = [
-            makePart(
-                id: "V1", kind: "dc-source", roleTitle: "DC Power Supply",
-                value: vs, unit: "V",
-                explanation: "Provides \(EngineeringFormat.value(vs, unit: "V")) to drive the LED indicator circuit.",
-                at: ELabPoint(x: -240, y: 0)
-            )
+            makePart(id: "V1", kind: "dc-source", roleTitle: "DC Power Supply", value: vs, unit: "V", explanation: "Provides \(EngineeringFormat.value(vs, unit: "V")) to drive the LED indicator circuit.", at: ELabPoint(x: -240, y: 0))
         ]
         var wires: [WizardWireSpec] = []
 
         if params.ledIncludeSwitch {
-            parts.append(makePart(
-                id: "S1", kind: "switch", roleTitle: "On/Off Toggle Switch",
-                value: nil, unit: nil,
-                explanation: "Lets you click to toggle the LED circuit on and off live in Schematic, Breadboard, or 3D view.",
-                at: ELabPoint(x: -100, y: -100),
-                switchClosed: true
-            ))
+            parts.append(makePart(id: "S1", kind: "switch", roleTitle: "On/Off Toggle Switch", value: nil, unit: nil, explanation: "Lets you click to toggle the LED circuit on and off live in Schematic, Breadboard, or 3D view.", at: ELabPoint(x: -100, y: -100), switchClosed: true))
             wires.append(WizardWireSpec(from: "V1.positive", to: "S1.1"))
             wires.append(WizardWireSpec(from: "S1.2", to: "R1.1"))
         } else {
             wires.append(WizardWireSpec(from: "V1.positive", to: "R1.1"))
         }
 
-        parts.append(makePart(
-            id: "R1", kind: "resistor", roleTitle: "Current-Limiting Resistor",
-            value: chosenR, unit: "Ω",
-            explanation: "Drops \(String(format: "%.1f V", max(0, vs - vf))) to hold LED current at \(String(format: "%.1f mA", actualI * 1000)) (dissipating \(EngineeringFormat.value(rPowerW, unit: "W"))).",
-            at: ELabPoint(x: 60, y: -100),
-            realPart: rMatch,
-            binQuantities: binQuantities
-        ))
-        parts.append(makePart(
-            id: "D1", kind: "led", roleTitle: "\(params.ledColorName) LED Indicator",
-            value: nil, unit: nil,
-            explanation: "Emits light at \(String(format: "%.1f mA", actualI * 1000)) with a nominal forward drop of ~\(String(format: "%.1f V", vf)).",
-            at: ELabPoint(x: 200, y: 0),
-            rotationDeg: 90,
-            realPart: ledMatch,
-            binQuantities: binQuantities
-        ))
-        parts.append(makePart(
-            id: "GND1", kind: "ground", roleTitle: "0 V Reference Ground",
-            value: nil, unit: nil,
-            explanation: "Completes the return path back to V1 negative and establishes 0 V for all measurements.",
-            at: ELabPoint(x: 0, y: 150)
-        ))
+        parts.append(makePart(id: "R1", kind: "resistor", roleTitle: "Current-Limiting Resistor", value: chosenR, unit: "Ω", explanation: "Drops \(String(format: "%.1f V", max(0, vs - vf))) to hold LED current at \(String(format: "%.1f mA", actualI * 1000)) (dissipating \(EngineeringFormat.value(rPowerW, unit: "W"))).", at: ELabPoint(x: 60, y: -100), realPart: rMatch, binQuantities: binQuantities))
+        parts.append(makePart(id: "D1", kind: "led", roleTitle: "\(params.ledColorName) LED Indicator", value: nil, unit: nil, explanation: "Emits light at \(String(format: "%.1f mA", actualI * 1000)) with a nominal forward drop of ~\(String(format: "%.1f V", vf)).", at: ELabPoint(x: 200, y: 0), rotationDeg: 90, realPart: ledMatch, binQuantities: binQuantities))
+        parts.append(makePart(id: "GND1", kind: "ground", roleTitle: "0 V Reference Ground", value: nil, unit: nil, explanation: "Completes the return path back to V1 negative and establishes 0 V for all measurements.", at: ELabPoint(x: 0, y: 150)))
 
         wires.append(WizardWireSpec(from: "R1.2", to: "D1.anode"))
         wires.append(WizardWireSpec(from: "D1.cathode", to: "GND1.reference"))
         wires.append(WizardWireSpec(from: "V1.negative", to: "GND1.reference"))
+
+        // Predicted I-vs-V curve across 0...12 V
+        let maxV = 12.0
+        let curvePts = (0...40).map { i -> (Double, Double) in
+            let v = Double(i) / 40.0 * maxV
+            let mA = v > vf ? ((v - vf) / chosenR) * 1000.0 : 0.0
+            return (Double(i) / 40.0, mA)
+        }
+        let maxMA = max(25.0, (curvePts.map(\.1).max() ?? 25.0) * 1.1)
+        let plot = WizardPredictedPlot(
+            title: "LED Current vs Supply Voltage",
+            xAxisLabel: "0 V → 12 V Supply",
+            yAxisUnit: "mA",
+            yMin: 0,
+            yMax: maxMA,
+            traces: [WizardPredictedTrace(label: "I(LED)", style: .primary, points: curvePts)],
+            highlightPoint: (vs / maxV, actualI * 1000.0, String(format: "%.1f mA @ %.1f V", actualI * 1000, vs))
+        )
 
         let metrics: [WizardMetricPill] = [
             WizardMetricPill(label: "Resistor R1", value: EngineeringFormat.value(chosenR, unit: "Ω", digits: 3), tone: .accent),
@@ -414,12 +671,9 @@ enum CircuitDesignWizardEngine {
             goal: .ledDriver,
             title: "\(EngineeringFormat.value(vs, unit: "V", digits: 2)) \(params.ledColorName) LED Indicator (\(String(format: "%.0f mA", actualI * 1000)))",
             summary: "Drops \(EngineeringFormat.value(vs, unit: "V", digits: 2)) through \(EngineeringFormat.value(chosenR, unit: "Ω", digits: 3)) to drive a \(params.ledColorName) LED at \(String(format: "%.1f mA", actualI * 1000)).",
-            parts: parts,
-            wires: wires,
+            parts: parts, wires: wires,
             recommendedProbes: ["v:D1", "i:D1", "v:R1"],
-            transientHint: nil,
-            metrics: metrics,
-            diagnostics: diags,
+            transientHint: nil, metrics: metrics, diagnostics: diags, predictedPlot: plot,
             nextStepTip: "Click S1 or double-click R1 on the schematic to watch the LED brightness and live Scope current respond in real time."
         )
     }
@@ -461,86 +715,21 @@ enum CircuitDesignWizardEngine {
         }
 
         let exactLoadR = clamp(vout / max(1e-4, loadA), 10.0, 100_000.0)
-        let chosenLoadR = pickStandardResistor(
-            near: exactLoadR,
-            minOhms: 10,
-            maxOhms: 100_000,
-            preferBin: params.preferPartsInBin,
-            preferSMD: params.preferSMD,
-            allParts: allParts,
-            binQuantities: binQuantities
-        )
+        let chosenLoadR = pickStandardResistor(near: exactLoadR, minOhms: 10, maxOhms: 100_000, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
         let actualLoadA = vout / chosenLoadR
         let loadPowerW = vout * actualLoadA
         let regKind = useLDO ? "ldo-regulator" : "linear-regulator"
 
-        let regMatch = matchRealPart(
-            kind: regKind,
-            targetValue: vout,
-            minPowerW: regPowerW * 1.25,
-            minVoltageV: vin * 1.2,
-            preferSMD: params.preferSMD,
-            preferBin: params.preferPartsInBin,
-            allParts: allParts,
-            binQuantities: binQuantities
-        )
-        let capMatch = matchRealPart(
-            kind: "capacitor",
-            targetValue: 10e-6,
-            minPowerW: 0,
-            minVoltageV: max(vin, vout) * 1.4,
-            preferSMD: params.preferSMD,
-            preferBin: params.preferPartsInBin,
-            allParts: allParts,
-            binQuantities: binQuantities
-        )
-        let loadRMatch = matchRealPart(
-            kind: "resistor",
-            targetValue: chosenLoadR,
-            minPowerW: loadPowerW * 1.3,
-            minVoltageV: vout * 1.3,
-            preferSMD: params.preferSMD,
-            preferBin: params.preferPartsInBin,
-            allParts: allParts,
-            binQuantities: binQuantities
-        )
+        let regMatch = matchRealPart(kind: regKind, targetValue: vout, minPowerW: regPowerW * 1.25, minVoltageV: vin * 1.2, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let capMatch = matchRealPart(kind: "capacitor", targetValue: 10e-6, minPowerW: 0, minVoltageV: max(vin, vout) * 1.4, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let loadRMatch = matchRealPart(kind: "resistor", targetValue: chosenLoadR, minPowerW: loadPowerW * 1.3, minVoltageV: vout * 1.3, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
 
         let parts: [WizardPartSpec] = [
-            makePart(
-                id: "V1", kind: "dc-source", roleTitle: "Unregulated Input Supply",
-                value: vin, unit: "V",
-                explanation: "Represents your \(EngineeringFormat.value(vin, unit: "V", digits: 2)) battery or wall adapter feeding the regulator.",
-                at: ELabPoint(x: -360, y: 0)
-            ),
-            makePart(
-                id: "CIN", kind: "capacitor", roleTitle: "Input Bulk Capacitor",
-                value: 10e-6, unit: "F",
-                explanation: "Stabilizes the input rail and supplies brief current pulses right at the regulator's IN pin.",
-                at: ELabPoint(x: -180, y: 120),
-                realPart: capMatch, binQuantities: binQuantities
-            ),
-            makePart(
-                id: "U1", kind: regKind, roleTitle: useLDO ? "LDO Voltage Regulator" : "Linear Voltage Regulator",
-                value: vout, unit: "V",
-                explanation: "Holds output steady at \(EngineeringFormat.value(vout, unit: "V", digits: 2)) while dropping \(String(format: "%.1f V", max(0, headroomV))) (\(EngineeringFormat.value(regPowerW, unit: "W")) heat).",
-                at: ELabPoint(x: 0, y: 0),
-                realPart: regMatch, binQuantities: binQuantities
-            ),
-            makePart(
-                id: "COUT", kind: "capacitor", roleTitle: "Output Stability Capacitor",
-                value: 10e-6, unit: "F",
-                explanation: "Prevents regulator oscillation and smooths load transients on the regulated \(EngineeringFormat.value(vout, unit: "V", digits: 2)) output rail.",
-                at: ELabPoint(x: 180, y: 120),
-                realPart: capMatch, binQuantities: binQuantities
-            ),
-            makePart(
-                id: "RLOAD", kind: "resistor", roleTitle: "Simulated System Load",
-                value: chosenLoadR, unit: "Ω",
-                explanation: "Draws \(String(format: "%.0f mA", actualLoadA * 1000)) from the \(EngineeringFormat.value(vout, unit: "V", digits: 2)) rail to test regulation under load.",
-                at: ELabPoint(x: 340, y: 60),
-                rotationDeg: 90,
-                realPart: loadRMatch, binQuantities: binQuantities
-            ),
+            makePart(id: "V1", kind: "dc-source", roleTitle: "Unregulated Input Supply", value: vin, unit: "V", explanation: "Represents your \(EngineeringFormat.value(vin, unit: "V", digits: 2)) battery or wall adapter feeding the regulator.", at: ELabPoint(x: -360, y: 0)),
+            makePart(id: "CIN", kind: "capacitor", roleTitle: "Input Bulk Capacitor", value: 10e-6, unit: "F", explanation: "Stabilizes the input rail and supplies brief current pulses right at the regulator's IN pin.", at: ELabPoint(x: -180, y: 120), realPart: capMatch, binQuantities: binQuantities),
+            makePart(id: "U1", kind: regKind, roleTitle: useLDO ? "LDO Voltage Regulator" : "Linear Voltage Regulator", value: vout, unit: "V", explanation: "Holds output steady at \(EngineeringFormat.value(vout, unit: "V", digits: 2)) while dropping \(String(format: "%.1f V", max(0, headroomV))) (\(EngineeringFormat.value(regPowerW, unit: "W")) heat).", at: ELabPoint(x: 0, y: 0), realPart: regMatch, binQuantities: binQuantities),
+            makePart(id: "COUT", kind: "capacitor", roleTitle: "Output Stability Capacitor", value: 10e-6, unit: "F", explanation: "Prevents regulator oscillation and smooths load transients on the regulated \(EngineeringFormat.value(vout, unit: "V", digits: 2)) output rail.", at: ELabPoint(x: 180, y: 120), realPart: capMatch, binQuantities: binQuantities),
+            makePart(id: "RLOAD", kind: "resistor", roleTitle: "Simulated System Load", value: chosenLoadR, unit: "Ω", explanation: "Draws \(String(format: "%.0f mA", actualLoadA * 1000)) from the \(EngineeringFormat.value(vout, unit: "V", digits: 2)) rail to test regulation under load.", at: ELabPoint(x: 340, y: 60), rotationDeg: 90, realPart: loadRMatch, binQuantities: binQuantities),
             makePart(id: "GND1", kind: "ground", roleTitle: "Ground Reference", value: nil, unit: nil, explanation: "Shared 0 V ground reference for supply, regulator, capacitors, and load.", at: ELabPoint(x: -360, y: 240)),
             makePart(id: "GND2", kind: "ground", roleTitle: "Ground Reference", value: nil, unit: nil, explanation: "Local ground return for U1 and bypass capacitors.", at: ELabPoint(x: 0, y: 240)),
             makePart(id: "GND3", kind: "ground", roleTitle: "Ground Reference", value: nil, unit: nil, explanation: "Load ground return.", at: ELabPoint(x: 340, y: 240))
@@ -558,6 +747,26 @@ enum CircuitDesignWizardEngine {
             WizardWireSpec(from: "RLOAD.2", to: "GND3.reference")
         ]
 
+        let voutCurve = (0...40).map { i -> (Double, Double) in
+            let x = Double(i) / 40.0
+            let v = x * 12.0
+            let vo = min(vout, max(0.0, v - dropoutV))
+            return (x, vo)
+        }
+        let vinLine = (0...40).map { i -> (Double, Double) in (Double(i) / 40.0, Double(i) / 40.0 * 12.0) }
+        let actualVo = min(vout, max(0.0, vin - dropoutV))
+        let plot = WizardPredictedPlot(
+            title: "Regulation & Dropout Curve (Vout vs Vin)",
+            xAxisLabel: "0 V → 12 V Input",
+            yAxisUnit: "V",
+            yMin: 0, yMax: 12.5,
+            traces: [
+                WizardPredictedTrace(label: "Vin", style: .reference, points: vinLine),
+                WizardPredictedTrace(label: "Vout", style: .primary, points: voutCurve)
+            ],
+            highlightPoint: (vin / 12.0, actualVo, String(format: "%.1f V out @ %.1f V in", actualVo, vin))
+        )
+
         let effPct = vin > 0 ? min(100.0, (vout / vin) * 100.0) : 0.0
         let metrics: [WizardMetricPill] = [
             WizardMetricPill(label: "Output Rail", value: EngineeringFormat.value(vout, unit: "V", digits: 2), tone: .accent),
@@ -570,17 +779,132 @@ enum CircuitDesignWizardEngine {
             goal: .linearRegulator,
             title: "\(EngineeringFormat.value(vin, unit: "V", digits: 2)) → \(EngineeringFormat.value(vout, unit: "V", digits: 2)) \(useLDO ? "LDO" : "Linear") Supply (\(String(format: "%.0f mA", actualLoadA * 1000)))",
             summary: "Regulates \(EngineeringFormat.value(vin, unit: "V", digits: 2)) down to a clean \(EngineeringFormat.value(vout, unit: "V", digits: 2)) rail with 10 µF decoupling and a \(EngineeringFormat.value(chosenLoadR, unit: "Ω", digits: 3)) test load.",
-            parts: parts,
-            wires: wires,
+            parts: parts, wires: wires,
             recommendedProbes: ["v:RLOAD", "i:RLOAD", "v:V1"],
-            transientHint: nil,
-            metrics: metrics,
-            diagnostics: diags,
+            transientHint: nil, metrics: metrics, diagnostics: diags, predictedPlot: plot,
             nextStepTip: "Try a DC Sweep on V1 from 0 V to 12 V in the Sweep tab to see the exact dropout knee where U1 enters regulation!"
         )
     }
 
-    // MARK: - 3. Precision Voltage Divider
+    // MARK: - 3. Zener Voltage Clamp / Reference
+
+    private static func synthesizeZenerClamp(
+        params: CircuitWizardParameters,
+        allParts: [RealPartSpec],
+        binQuantities: [String: Int]
+    ) -> CircuitDesignBlueprint {
+        let vin = clamp(params.zenerInputV, 4.0, 12.0)
+        let vz = clamp(params.zenerVoltageV, 2.7, 10.0)
+        let loadA = clamp(params.zenerLoadMA, 1.0, 35.0) / 1000.0
+        let rippleAmp = params.zenerAddRipple ? min(1.5, max(0.3, (vin - vz) * 0.35), 12.0 - vin) : 0.0
+        let vinMin = vin - rippleAmp
+        let vinMax = vin + rippleAmp
+
+        var diags: [WizardDiagnosticBanner] = []
+        if vin <= vz + 0.6 {
+            diags.append(WizardDiagnosticBanner(
+                severity: .error,
+                title: "Input voltage must exceed Zener knee Vz (\(String(format: "%.1f V", vz)))",
+                detail: "A Zener clamp needs at least 1 V above Vz so the ballast resistor can bias the diode into reverse breakdown."
+            ))
+        }
+
+        // Target ~6 mA Zener bias current at minimum input voltage
+        let izTarget = 0.006
+        let rsIdeal = clamp(max(0.5, vinMin - vz) / max(0.002, loadA + izTarget), 47.0, 10_000.0)
+        let rs = pickStandardResistor(near: rsIdeal, minOhms: 47, maxOhms: 10_000, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
+        let rl = pickStandardResistor(near: clamp(vz / loadA, 100.0, 100_000.0), minOhms: 100, maxOhms: 100_000, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
+        let actualLoadA = vz / rl
+        let izNom = max(0.0, (vin - vz) / rs - actualLoadA)
+        let pzMax = vz * max(0.0, (vinMax - vz) / rs) // worst-case no-load Zener dissipation
+        let prsW = max(0.0, (vinMax - vz) * (vinMax - vz) / rs)
+
+        if pzMax > 0.40 {
+            diags.append(WizardDiagnosticBanner(
+                severity: .warning,
+                title: "No-load Zener dissipation is \(EngineeringFormat.value(pzMax, unit: "W")) (near 500 mW limit)",
+                detail: "If the load disconnects, all current flows through the Zener. Increase RS, lower Vin, or use a 1 W Zener diode."
+            ))
+        }
+
+        let rsMatch = matchRealPart(kind: "resistor", targetValue: rs, minPowerW: prsW * 1.4, minVoltageV: vinMax, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let rlMatch = matchRealPart(kind: "resistor", targetValue: rl, minPowerW: vz * actualLoadA * 1.4, minVoltageV: vz * 1.3, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let zenerMatch = matchRealPart(kind: "zener", targetValue: vz, minPowerW: pzMax * 1.2, minVoltageV: vz, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+
+        let sourcePart: WizardPartSpec = (params.zenerAddRipple && rippleAmp >= 0.25)
+            ? makePart(
+                id: "V1", kind: "sine-source", roleTitle: "Rippling Unregulated Supply",
+                value: rippleAmp, unit: "V",
+                explanation: "Swings \(String(format: "%.1f–%.1f V", vinMin, vinMax)) at 10 Hz so you can watch the Zener clamp the ripple flat on the Scope!",
+                at: ELabPoint(x: -300, y: 20),
+                sineConfig: (ampV: rippleAmp, offsetV: vin, freqHz: 10.0)
+            )
+            : makePart(
+                id: "V1", kind: "dc-source", roleTitle: "DC Input Supply",
+                value: vin, unit: "V",
+                explanation: "Unregulated \(EngineeringFormat.value(vin, unit: "V", digits: 2)) supply feeding the Zener ballast resistor.",
+                at: ELabPoint(x: -300, y: 20)
+            )
+
+        let parts: [WizardPartSpec] = [
+            sourcePart,
+            makePart(id: "RS", kind: "resistor", roleTitle: "Series Ballast Resistor", value: rs, unit: "Ω", explanation: "Drops excess voltage (\(String(format: "%.1f V", max(0, vin - vz)))) and limits Zener current to \(String(format: "%.1f mA", izNom * 1000)).", at: ELabPoint(x: -120, y: -90), realPart: rsMatch, binQuantities: binQuantities),
+            makePart(id: "DZ1", kind: "zener", roleTitle: "\(String(format: "%.1f V", vz)) Zener Clamp Diode", value: vz, unit: "V", explanation: "Reverse-biased shunt clamp holding the output rail steady near \(String(format: "%.1f V", vz)) (max \(EngineeringFormat.value(pzMax, unit: "W"))).", at: ELabPoint(x: 70, y: 20), rotationDeg: 180, realPart: zenerMatch, binQuantities: binQuantities),
+            makePart(id: "RL", kind: "resistor", roleTitle: "Protected Load", value: rl, unit: "Ω", explanation: "Draws \(String(format: "%.1f mA", actualLoadA * 1000)) from the clamped \(String(format: "%.1f V", vz)) rail.", at: ELabPoint(x: 270, y: 20), rotationDeg: 90, realPart: rlMatch, binQuantities: binQuantities),
+            makePart(id: "GND1", kind: "ground", roleTitle: "Common Ground", value: nil, unit: nil, explanation: "Shared return for supply, Zener anode, and load.", at: ELabPoint(x: 70, y: 180))
+        ]
+
+        let wires: [WizardWireSpec] = [
+            WizardWireSpec(from: "V1.positive", to: "RS.1"),
+            WizardWireSpec(from: "RS.2", to: "DZ1.cathode"),
+            WizardWireSpec(from: "DZ1.cathode", to: "RL.1"),
+            WizardWireSpec(from: "DZ1.anode", to: "GND1.reference"),
+            WizardWireSpec(from: "RL.2", to: "GND1.reference"),
+            WizardWireSpec(from: "V1.negative", to: "GND1.reference")
+        ]
+
+        let inPts = (0...48).map { i -> (Double, Double) in
+            let x = Double(i) / 48.0
+            let v = vin + rippleAmp * sin(2 * .pi * 2 * x)
+            return (x, v)
+        }
+        let outPts = inPts.map { x, v -> (Double, Double) in
+            let unclamped = v * (rl / (rs + rl))
+            let clamped = unclamped > vz ? (vz + (unclamped - vz) * 0.04) : unclamped
+            return (x, clamped)
+        }
+        let plot = WizardPredictedPlot(
+            title: params.zenerAddRipple ? "Ripple Rejection (Vin vs Clamped Vout)" : "Clamped Output Rail",
+            xAxisLabel: "2 Cycles (200 ms)",
+            yAxisUnit: "V",
+            yMin: 0, yMax: max(12.0, vinMax + 1.0),
+            traces: [
+                WizardPredictedTrace(label: "Vin", style: .secondary, points: inPts),
+                WizardPredictedTrace(label: "Vout", style: .primary, points: outPts)
+            ],
+            highlightPoint: (0.5, vz, String(format: "Clamped %.1f V", vz))
+        )
+
+        let metrics: [WizardMetricPill] = [
+            WizardMetricPill(label: "Clamp Vz", value: String(format: "%.1f V", vz), tone: .accent),
+            WizardMetricPill(label: "Ballast RS", value: EngineeringFormat.value(rs, unit: "Ω", digits: 3), tone: .neutral),
+            WizardMetricPill(label: "Zener Bias", value: String(format: "%.1f mA", izNom * 1000), tone: izNom >= 0.002 ? .good : .warning),
+            WizardMetricPill(label: "Max Zener P", value: EngineeringFormat.value(pzMax, unit: "W"), tone: pzMax <= 0.40 ? .good : .warning)
+        ]
+
+        return CircuitDesignBlueprint(
+            goal: .zenerClamp,
+            title: "\(String(format: "%.1f V", vz)) Zener Voltage Clamp (\(String(format: "%.0f mA", actualLoadA * 1000)))",
+            summary: "Clamps \(String(format: "%.1f V", vin))\(params.zenerAddRipple ? " rippling supply" : "") to \(String(format: "%.1f V", vz)) through RS=\(EngineeringFormat.value(rs, unit: "Ω", digits: 3)) into RL=\(EngineeringFormat.value(rl, unit: "Ω", digits: 3)).",
+            parts: parts, wires: wires,
+            recommendedProbes: ["v:V1", "v:RL", "i:DZ1"],
+            transientHint: params.zenerAddRipple ? WizardTransientHint(stepS: 0.002, speedSecPerWallSec: 0.25) : nil,
+            metrics: metrics, diagnostics: diags, predictedPlot: plot,
+            nextStepTip: "Compare the rippling V1 trace against the flat clamped RL trace on the Scope — and check i:DZ1 to see the Zener absorbing the ripple peaks!"
+        )
+    }
+
+    // MARK: - 4. Precision Voltage Divider
 
     private static func synthesizeVoltageDivider(
         params: CircuitWizardParameters,
@@ -601,7 +925,6 @@ enum CircuitDesignWizardEngine {
             ))
         }
 
-        // Exhaustively search E24 resistor pairs (preferring stocked bin resistors when tie-breaking!)
         let binResistorVals = stockedResistorValues(allParts: allParts, binQuantities: binQuantities)
         var bestR1 = 10_000.0
         var bestR2 = 10_000.0
@@ -628,7 +951,8 @@ enum CircuitDesignWizardEngine {
             }
         }
 
-        let actualOut = vin * (bestR2 / (bestR1 + bestR2))
+        let ratio = bestR2 / (bestR1 + bestR2)
+        let actualOut = vin * ratio
         let errPct = ((actualOut - targetOut) / max(0.01, targetOut)) * 100.0
         let standingI = vin / (bestR1 + bestR2)
         let zOut = (bestR1 * bestR2) / (bestR1 + bestR2)
@@ -643,7 +967,7 @@ enum CircuitDesignWizardEngine {
             makePart(id: "V1", kind: "dc-source", roleTitle: "Input Voltage Source", value: vin, unit: "V", explanation: "Source voltage (\(EngineeringFormat.value(vin, unit: "V", digits: 2))) being scaled down.", at: ELabPoint(x: -220, y: 0)),
             makePart(id: "R1", kind: "resistor", roleTitle: "Top Divider Resistor", value: bestR1, unit: "Ω", explanation: "Drops \(String(format: "%.2f V", vin - actualOut)) at \(EngineeringFormat.value(standingI, unit: "A")).", at: ELabPoint(x: 20, y: -90), rotationDeg: 90, realPart: r1Match, binQuantities: binQuantities),
             makePart(id: "JOUT", kind: "junction", roleTitle: "Vout Tap Node", value: nil, unit: nil, explanation: "Midpoint tap carrying \(EngineeringFormat.value(actualOut, unit: "V", digits: 3)) (Thevenin Z = \(EngineeringFormat.value(zOut, unit: "Ω"))).", at: ELabPoint(x: 20, y: 10)),
-            makePart(id: "R2", kind: "resistor", roleTitle: "Bottom Divider Resistor", value: bestR2, unit: "Ω", explanation: "Sets the output ratio R2/(R1+R2) = \(String(format: "%.3f", bestR2 / (bestR1 + bestR2))) → \(String(format: "%.2f V", actualOut)).", at: ELabPoint(x: 20, y: 110), rotationDeg: 90, realPart: r2Match, binQuantities: binQuantities),
+            makePart(id: "R2", kind: "resistor", roleTitle: "Bottom Divider Resistor", value: bestR2, unit: "Ω", explanation: "Sets the output ratio R2/(R1+R2) = \(String(format: "%.3f", ratio)) → \(String(format: "%.2f V", actualOut)).", at: ELabPoint(x: 20, y: 110), rotationDeg: 90, realPart: r2Match, binQuantities: binQuantities),
             makePart(id: "GND1", kind: "ground", roleTitle: "0 V Ground", value: nil, unit: nil, explanation: "Common 0 V return.", at: ELabPoint(x: -100, y: 220))
         ]
         var wires: [WizardWireSpec] = [
@@ -656,16 +980,22 @@ enum CircuitDesignWizardEngine {
 
         if params.divAddFilterCap {
             let fcHz = 1.0 / (2.0 * .pi * zOut * 100e-9)
-            parts.append(makePart(
-                id: "C1", kind: "capacitor", roleTitle: "Noise-Bypass Filter Cap",
-                value: 100e-9, unit: "F",
-                explanation: "Smooths high-frequency noise above \(EngineeringFormat.frequency(fcHz)) and stiffens the node for ADC sampling.",
-                at: ELabPoint(x: 180, y: 110),
-                realPart: capMatch, binQuantities: binQuantities
-            ))
+            parts.append(makePart(id: "C1", kind: "capacitor", roleTitle: "Noise-Bypass Filter Cap", value: 100e-9, unit: "F", explanation: "Smooths high-frequency noise above \(EngineeringFormat.frequency(fcHz)) and stiffens the node for ADC sampling.", at: ELabPoint(x: 180, y: 110), realPart: capMatch, binQuantities: binQuantities))
             wires.append(WizardWireSpec(from: "JOUT.node", to: "C1.1"))
             wires.append(WizardWireSpec(from: "C1.2", to: "GND1.reference"))
         }
+
+        let plot = WizardPredictedPlot(
+            title: "Linear Scaling Transfer (Vout = \(String(format: "%.2f", ratio)) × Vin)",
+            xAxisLabel: "0 V → 12 V Input",
+            yAxisUnit: "V",
+            yMin: 0, yMax: 12.5,
+            traces: [
+                WizardPredictedTrace(label: "Vin", style: .reference, points: [(0, 0), (1, 12)]),
+                WizardPredictedTrace(label: "Vout", style: .primary, points: [(0, 0), (1, 12 * ratio)])
+            ],
+            highlightPoint: (vin / 12.0, actualOut, String(format: "%.2f V @ %.1f V", actualOut, vin))
+        )
 
         let metrics: [WizardMetricPill] = [
             WizardMetricPill(label: "Actual Vout", value: String(format: "%.2f V", actualOut), tone: .accent),
@@ -678,17 +1008,14 @@ enum CircuitDesignWizardEngine {
             goal: .voltageDivider,
             title: "\(EngineeringFormat.value(vin, unit: "V", digits: 2)) → \(String(format: "%.2f V", actualOut)) Voltage Divider",
             summary: "Uses \(EngineeringFormat.value(bestR1, unit: "Ω", digits: 3)) + \(EngineeringFormat.value(bestR2, unit: "Ω", digits: 3)) to deliver \(String(format: "%.2f V", actualOut)) (\(String(format: "%+.1f%%", errPct)) error) at \(EngineeringFormat.value(standingI, unit: "A")).",
-            parts: parts,
-            wires: wires,
+            parts: parts, wires: wires,
             recommendedProbes: ["v:R2", "v:V1", "i:R1"],
-            transientHint: nil,
-            metrics: metrics,
-            diagnostics: diags,
+            transientHint: nil, metrics: metrics, diagnostics: diags, predictedPlot: plot,
             nextStepTip: "Open the Tolerances tab to run a Monte Carlo check on how ±1% or ±5% resistor tolerance shifts Vout."
         )
     }
 
-    // MARK: - 4. 555 Timer Blinker / Clock Generator
+    // MARK: - 5. 555 Timer Blinker / Clock Generator
 
     private static func synthesizeTimer555(
         params: CircuitWizardParameters,
@@ -706,18 +1033,16 @@ enum CircuitDesignWizardEngine {
         var bestC = 10e-6
         var bestScore = Double.infinity
 
-        // Search standard capacitors & E24 resistor pairs (1 kΩ – 100 kΩ) for exact frequency + duty
         let rCandidates = standardResistorsOhm.filter { $0 >= 1_000 && $0 <= 100_000 }
-        let ratioTarget = max(0.05, (2.0 * targetDuty - 1.0) / max(0.05, 1.0 - targetDuty)) // RA / RB
+        let ratioTarget = max(0.05, (2.0 * targetDuty - 1.0) / max(0.05, 1.0 - targetDuty))
 
         for c in standardCapacitorsF where c >= 1e-9 && c <= 100e-6 {
-            let sumTarget = 1.0 / (ln2 * targetF * c) // RA + 2*RB
+            let sumTarget = 1.0 / (ln2 * targetF * c)
             guard sumTarget >= 3_000 && sumTarget <= 300_000 else { continue }
             let rbIdeal = sumTarget / (ratioTarget + 2.0)
             let raIdeal = rbIdeal * ratioTarget
             guard rbIdeal >= 800 && rbIdeal <= 120_000 && raIdeal >= 800 && raIdeal <= 120_000 else { continue }
 
-            // Test nearest 3 E24 candidates around ideal RA and RB
             let nearRA = rCandidates.sorted { abs($0 - raIdeal) < abs($1 - raIdeal) }.prefix(4)
             let nearRB = rCandidates.sorted { abs($0 - rbIdeal) < abs($1 - rbIdeal) }.prefix(4)
             for ra in nearRA {
@@ -743,7 +1068,8 @@ enum CircuitDesignWizardEngine {
         }
 
         let actualF = 1.0 / (ln2 * (bestRA + 2.0 * bestRB) * bestC)
-        let actualDutyPct = ((bestRA + bestRB) / (bestRA + 2.0 * bestRB)) * 100.0
+        let actualDuty = (bestRA + bestRB) / (bestRA + 2.0 * bestRB)
+        let actualDutyPct = actualDuty * 100.0
         let periodS = 1.0 / actualF
         let rLEDExact = max(100.0, (max(1.0, vs - 2.0)) / 0.010)
         let rLED = pickStandardResistor(near: rLEDExact, minOhms: 100, maxOhms: 10_000, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
@@ -756,7 +1082,6 @@ enum CircuitDesignWizardEngine {
         let rLEDMatch = matchRealPart(kind: "resistor", targetValue: rLED, minPowerW: 0.1, minVoltageV: vs, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
         let ledMatch = matchRealPart(kind: "led", targetValue: nil, minPowerW: 0.05, minVoltageV: vs, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities, nameHint: "Red")
 
-        // Exact proven coordinate layout from ELab's Timer555FlasherExampleGraph
         var parts: [WizardPartSpec] = [
             makePart(id: "V1", kind: "dc-source", roleTitle: "Timer Supply", value: vs, unit: "V", explanation: "Powers the 555 timer IC and output indicator at \(EngineeringFormat.value(vs, unit: "V", digits: 2)).", at: ELabPoint(x: -540, y: 0)),
             makePart(id: "GNDV", kind: "ground", roleTitle: "Supply Ground", value: nil, unit: nil, explanation: "Supply ground reference.", at: ELabPoint(x: -540, y: 150)),
@@ -809,10 +1134,38 @@ enum CircuitDesignWizardEngine {
             probes = ["v:RLOAD", "v:C1"]
         }
 
-        // Choose crisp transient step (~1/60 of a period) so Scope immediately displays clean waveforms
+        // Predicted 2-cycle 555 square wave + C1 sawtooth between 1/3 Vcc and 2/3 Vcc
+        var sqPts: [(Double, Double)] = []
+        var sawPts: [(Double, Double)] = []
+        for i in 0...80 {
+            let x = Double(i) / 80.0
+            let cyc = (x * 2.0).truncatingRemainder(dividingBy: 1.0)
+            let isHigh = cyc < actualDuty
+            sqPts.append((x, isHigh ? vs * 0.92 : 0.1))
+            if isHigh {
+                let u = cyc / max(0.05, actualDuty)
+                let vc = vs - (2.0 * vs / 3.0) * pow(0.5, u)
+                sawPts.append((x, vc))
+            } else {
+                let u = (cyc - actualDuty) / max(0.05, 1.0 - actualDuty)
+                let vc = (2.0 * vs / 3.0) * pow(0.5, u)
+                sawPts.append((x, vc))
+            }
+        }
+        let plot = WizardPredictedPlot(
+            title: "Predicted 555 Square Wave & C1 Ramp",
+            xAxisLabel: "2 Cycles (\(EngineeringFormat.time(periodS * 2)))",
+            yAxisUnit: "V",
+            yMin: 0, yMax: vs * 1.08,
+            traces: [
+                WizardPredictedTrace(label: "U1.out", style: .primary, points: sqPts),
+                WizardPredictedTrace(label: "V(C1)", style: .secondary, points: sawPts)
+            ],
+            highlightPoint: nil
+        )
+
         let stepS = clamp(periodS / 60.0, 2e-5, 0.01)
         let speedS = clamp(periodS * 3.0, 0.005, 1.0)
-
         let fErrPct = ((actualF - targetF) / targetF) * 100.0
         let metrics: [WizardMetricPill] = [
             WizardMetricPill(label: "Actual Freq", value: EngineeringFormat.frequency(actualF, digits: 3), tone: .accent),
@@ -825,17 +1178,105 @@ enum CircuitDesignWizardEngine {
             goal: .timer555Blinker,
             title: "555 \(params.timerIncludeLED ? "LED Blinker" : "Clock") (\(EngineeringFormat.frequency(actualF, digits: 3)))",
             summary: "Astable 555 oscillator using RA=\(EngineeringFormat.value(bestRA, unit: "Ω", digits: 3)), RB=\(EngineeringFormat.value(bestRB, unit: "Ω", digits: 3)), C1=\(EngineeringFormat.value(bestC, unit: "F", digits: 3)) for \(EngineeringFormat.frequency(actualF, digits: 3)) at \(String(format: "%.0f%%", actualDutyPct)) duty.",
-            parts: parts,
-            wires: wires,
+            parts: parts, wires: wires,
             recommendedProbes: probes,
             transientHint: WizardTransientHint(stepS: stepS, speedSecPerWallSec: speedS),
-            metrics: metrics,
-            diagnostics: [],
+            metrics: metrics, diagnostics: [], predictedPlot: plot,
             nextStepTip: "Watch the classic sawtooth ramp on C1 and crisp square wave on U1.out in the Scope — or open Logic Analyzer to verify exact frequency and duty cycle!"
         )
     }
 
-    // MARK: - 5. MOSFET Low-Side Load / Motor Switch
+    // MARK: - 6. LED Soft-Fade / Breathing Glow
+
+    private static func synthesizeRCSoftFade(
+        params: CircuitWizardParameters,
+        allParts: [RealPartSpec],
+        binQuantities: [String: Int]
+    ) -> CircuitDesignBlueprint {
+        let vs = clamp(params.fadeSupplyV, 4.0, 12.0)
+        let targetTauS = clamp(params.fadeTauMS, 40.0, 800.0) / 1000.0
+        let pulseHz = clamp(params.fadePulseHz, 0.3, 4.0)
+        let rExact = clamp((vs - 2.0) / 0.012, 100.0, 2_200.0)
+        let r1 = pickStandardResistor(near: rExact, minOhms: 100, maxOhms: 2_200, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
+
+        let capOptions: [Double] = [47e-6, 100e-6, 220e-6, 470e-6, 1000e-6]
+        let cIdeal = targetTauS / r1
+        let c1 = capOptions.min(by: { abs(log10($0 / max(1e-6, cIdeal))) < abs(log10($1 / max(1e-6, cIdeal))) }) ?? 220e-6
+        let actualTauS = r1 * c1
+
+        let rMatch = matchRealPart(kind: "resistor", targetValue: r1, minPowerW: (vs * vs / r1) * 0.5, minVoltageV: vs, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let cMatch = matchRealPart(kind: "capacitor", targetValue: c1, minPowerW: 0, minVoltageV: vs * 1.5, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let ledMatch = matchRealPart(kind: "led", targetValue: nil, minPowerW: 0.05, minVoltageV: vs, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities, nameHint: params.fadeColorName)
+
+        let parts: [WizardPartSpec] = [
+            makePart(
+                id: "V1", kind: "pulse-source", roleTitle: "Breathing Drive Pulse",
+                value: vs, unit: "V",
+                explanation: "Pulses \(EngineeringFormat.value(vs, unit: "V", digits: 2)) at \(EngineeringFormat.frequency(pulseHz)) to repeatedly charge and soft-fade the LED.",
+                at: ELabPoint(x: -240, y: 20),
+                pulseConfig: (highV: vs, lowV: 0.0, freqHz: pulseHz, dutyPct: 50.0)
+            ),
+            makePart(id: "R1", kind: "resistor", roleTitle: "Charge & Current Limiter", value: r1, unit: "Ω", explanation: "Limits peak LED current and combines with C1 for fade time constant τ = \(EngineeringFormat.time(actualTauS)).", at: ELabPoint(x: -60, y: -90), realPart: rMatch, binQuantities: binQuantities),
+            makePart(id: "D1", kind: "led", roleTitle: "Soft-Fading \(params.fadeColorName) LED", value: nil, unit: nil, explanation: "Glows smoothly up and trails off gently as C1 discharges through the diode junction.", at: ELabPoint(x: 110, y: 20), rotationDeg: 90, realPart: ledMatch, binQuantities: binQuantities),
+            makePart(id: "C1", kind: "capacitor", roleTitle: "Energy Reservoir Capacitor", value: c1, unit: "F", explanation: "Stores charge during the ON pulse and sustains LED current gently during the OFF half-cycle.", at: ELabPoint(x: 280, y: 20), realPart: cMatch, binQuantities: binQuantities),
+            makePart(id: "GND1", kind: "ground", roleTitle: "0 V Ground", value: nil, unit: nil, explanation: "Shared return for pulse source, LED, and capacitor.", at: ELabPoint(x: 110, y: 180))
+        ]
+
+        let wires: [WizardWireSpec] = [
+            WizardWireSpec(from: "V1.positive", to: "R1.1"),
+            WizardWireSpec(from: "R1.2", to: "D1.anode"),
+            WizardWireSpec(from: "D1.anode", to: "C1.1"),
+            WizardWireSpec(from: "D1.cathode", to: "GND1.reference"),
+            WizardWireSpec(from: "C1.2", to: "GND1.reference"),
+            WizardWireSpec(from: "V1.negative", to: "GND1.reference")
+        ]
+
+        let periodS = 1.0 / pulseHz
+        let halfP = periodS * 0.5
+        var drivePts: [(Double, Double)] = []
+        var capPts: [(Double, Double)] = []
+        for i in 0...72 {
+            let x = Double(i) / 72.0
+            let t = x * periodS
+            let isOn = t < halfP
+            drivePts.append((x, isOn ? vs : 0.0))
+            let vCap: Double = isOn
+                ? min(2.3, vs * (1.0 - exp(-t / max(0.01, actualTauS))))
+                : 2.3 * exp(-(t - halfP) / max(0.01, actualTauS * 1.4))
+            capPts.append((x, vCap))
+        }
+        let plot = WizardPredictedPlot(
+            title: "Soft-Fade Envelope (Drive vs LED Anode)",
+            xAxisLabel: "1 Cycle (\(EngineeringFormat.time(periodS)))",
+            yAxisUnit: "V",
+            yMin: 0, yMax: vs * 1.1,
+            traces: [
+                WizardPredictedTrace(label: "Drive", style: .reference, points: drivePts),
+                WizardPredictedTrace(label: "V(LED)", style: .primary, points: capPts)
+            ],
+            highlightPoint: nil
+        )
+
+        let metrics: [WizardMetricPill] = [
+            WizardMetricPill(label: "Fade Cap C1", value: EngineeringFormat.value(c1, unit: "F", digits: 3), tone: .accent),
+            WizardMetricPill(label: "Resistor R1", value: EngineeringFormat.value(r1, unit: "Ω", digits: 3), tone: .neutral),
+            WizardMetricPill(label: "Time Const τ", value: EngineeringFormat.time(actualTauS), tone: .good),
+            WizardMetricPill(label: "Pulse Rate", value: EngineeringFormat.frequency(pulseHz), tone: .neutral)
+        ]
+
+        return CircuitDesignBlueprint(
+            goal: .rcSoftFade,
+            title: "Soft-Fade LED Glow (\(EngineeringFormat.value(c1, unit: "F", digits: 3)) · τ=\(EngineeringFormat.time(actualTauS)))",
+            summary: "Pairs R1=\(EngineeringFormat.value(r1, unit: "Ω", digits: 3)) with C1=\(EngineeringFormat.value(c1, unit: "F", digits: 3)) to smoothly breathe a \(params.fadeColorName) LED at \(EngineeringFormat.frequency(pulseHz)).",
+            parts: parts, wires: wires,
+            recommendedProbes: ["v:V1", "v:C1", "i:D1"],
+            transientHint: WizardTransientHint(stepS: clamp(periodS / 80.0, 0.001, 0.01), speedSecPerWallSec: 1.0),
+            metrics: metrics, diagnostics: [], predictedPlot: plot,
+            nextStepTip: "Watch D1 glow smoothly on the canvas while i:D1 traces an exponential fade tail on the Scope!"
+        )
+    }
+
+    // MARK: - 7. MOSFET Low-Side Load / Motor Switch
 
     private static func synthesizeMOSFETDriver(
         params: CircuitWizardParameters,
@@ -865,13 +1306,7 @@ enum CircuitDesignWizardEngine {
 
         var parts: [WizardPartSpec] = [
             makePart(id: "VLOAD", kind: "dc-source", roleTitle: "High-Power Load Supply", value: vLoad, unit: "V", explanation: "Supplies \(EngineeringFormat.value(vLoad, unit: "V", digits: 2)) directly to the load without passing heavy current through your control pin.", at: ELabPoint(x: 340, y: -160)),
-            makePart(
-                id: "VCTRL", kind: "pulse-source", roleTitle: "\(String(format: "%.1f V", vCtrl)) Logic Control Signal",
-                value: vCtrl, unit: "V",
-                explanation: "Simulates an Arduino / MCU GPIO toggling at \(EngineeringFormat.frequency(freqHz)).",
-                at: ELabPoint(x: -300, y: 60),
-                pulseConfig: (highV: vCtrl, lowV: 0.0, freqHz: freqHz, dutyPct: 50.0)
-            ),
+            makePart(id: "VCTRL", kind: "pulse-source", roleTitle: "\(String(format: "%.1f V", vCtrl)) Logic Control Signal", value: vCtrl, unit: "V", explanation: "Simulates an Arduino / MCU GPIO toggling at \(EngineeringFormat.frequency(freqHz)).", at: ELabPoint(x: -300, y: 60), pulseConfig: (highV: vCtrl, lowV: 0.0, freqHz: freqHz, dutyPct: 50.0)),
             makePart(id: "RG", kind: "resistor", roleTitle: "Gate Limiting Resistor", value: 100, unit: "Ω", explanation: "Limits peak gate-charging current from your MCU pin and damps high-frequency ringing.", at: ELabPoint(x: -140, y: 60), realPart: rgMatch, binQuantities: binQuantities),
             makePart(id: "RPD", kind: "resistor", roleTitle: "Gate Pull-Down Safety Resistor", value: 100_000, unit: "Ω", explanation: "Keeps the MOSFET safely OFF if the microcontroller pin is disconnected or booting.", at: ELabPoint(x: -10, y: 180), rotationDeg: 90, realPart: rpdMatch, binQuantities: binQuantities),
             makePart(id: "M1", kind: "nmos", roleTitle: "Low-Side Logic-Level N-MOSFET", value: nil, unit: nil, explanation: "Switches the load's ground connection cleanly with milliohm on-resistance when gate rises to \(String(format: "%.1f V", vCtrl)).", at: ELabPoint(x: 130, y: 60), realPart: mosMatch, binQuantities: binQuantities),
@@ -905,6 +1340,28 @@ enum CircuitDesignWizardEngine {
         }
 
         let periodS = 1.0 / freqHz
+        let gatePts = (0...60).map { i -> (Double, Double) in
+            let x = Double(i) / 60.0
+            let on = (x * 2.0).truncatingRemainder(dividingBy: 1.0) < 0.5
+            return (x, on ? vCtrl : 0.0)
+        }
+        let drainPts = (0...60).map { i -> (Double, Double) in
+            let x = Double(i) / 60.0
+            let on = (x * 2.0).truncatingRemainder(dividingBy: 1.0) < 0.5
+            return (x, on ? 0.05 : vLoad)
+        }
+        let plot = WizardPredictedPlot(
+            title: "Low-Side Switching (Gate vs Drain)",
+            xAxisLabel: "2 Cycles (\(EngineeringFormat.time(periodS * 2)))",
+            yAxisUnit: "V",
+            yMin: 0, yMax: max(vLoad, vCtrl) * 1.1,
+            traces: [
+                WizardPredictedTrace(label: "V(Gate)", style: .secondary, points: gatePts),
+                WizardPredictedTrace(label: "V(Drain)", style: .primary, points: drainPts)
+            ],
+            highlightPoint: nil
+        )
+
         let stepS = clamp(periodS / 50.0, 5e-5, 0.005)
         let metrics: [WizardMetricPill] = [
             WizardMetricPill(label: "Load Rail", value: EngineeringFormat.value(vLoad, unit: "V", digits: 2), tone: .accent),
@@ -917,19 +1374,17 @@ enum CircuitDesignWizardEngine {
             goal: .mosfetDriver,
             title: "\(EngineeringFormat.value(vLoad, unit: "V", digits: 2)) MOSFET \(params.mosDriveMotor ? "DC Motor" : "Load") Driver (\(String(format: "%.1f V", vCtrl)) Logic)",
             summary: "Logic-level N-MOSFET low-side driver switching \(params.mosDriveMotor ? "a DC motor with flyback diode protection" : "a \(EngineeringFormat.value(loadR, unit: "Ω")) load") from \(String(format: "%.1f V", vCtrl)) logic.",
-            parts: parts,
-            wires: wires,
+            parts: parts, wires: wires,
             recommendedProbes: probes,
             transientHint: WizardTransientHint(stepS: stepS, speedSecPerWallSec: clamp(periodS * 2.5, 0.01, 1.0)),
-            metrics: metrics,
-            diagnostics: diags,
+            metrics: metrics, diagnostics: diags, predictedPlot: plot,
             nextStepTip: params.mosDriveMotor
                 ? "Switch to the 3D view to see the motor shaft spin in sync with the pulse generator, or open the Function Generator to adjust PWM duty cycle!"
                 : "Open the Function Generator tab to vary VCTRL duty cycle and watch average load power change live."
         )
     }
 
-    // MARK: - 6. NPN Transistor Switch (Forced-Beta Saturation)
+    // MARK: - 8. NPN Transistor Switch (Forced-Beta Saturation)
 
     private static func synthesizeBJTSwitch(
         params: CircuitWizardParameters,
@@ -945,7 +1400,6 @@ enum CircuitDesignWizardEngine {
         let loadDrop = params.bjtDriveLED ? max(0.5, vcc - 2.0 - vceSat) : max(0.5, vcc - vceSat)
         let rl = pickStandardResistor(near: clamp(loadDrop / targetI, 10.0, 100_000.0), minOhms: 10, maxOhms: 100_000, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
         let actualIc = loadDrop / rl
-        // Forced beta = 10 for rock-solid saturation
         let ibTarget = actualIc / 10.0
         let rbExact = clamp((max(0.5, vCtrl - vbe)) / max(1e-5, ibTarget), 100.0, 100_000.0)
         let rb = pickStandardResistor(near: rbExact, minOhms: 100, maxOhms: 100_000, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
@@ -995,6 +1449,28 @@ enum CircuitDesignWizardEngine {
             probes = ["v:VCTRL", "v:Q1.collector", "i:RL"]
         }
 
+        let ctrlPts = (0...60).map { i -> (Double, Double) in
+            let x = Double(i) / 60.0
+            let on = (x * 2.0).truncatingRemainder(dividingBy: 1.0) < 0.5
+            return (x, on ? vCtrl : 0.0)
+        }
+        let colPts = (0...60).map { i -> (Double, Double) in
+            let x = Double(i) / 60.0
+            let on = (x * 2.0).truncatingRemainder(dividingBy: 1.0) < 0.5
+            return (x, on ? vceSat : vcc)
+        }
+        let plot = WizardPredictedPlot(
+            title: "NPN Saturation Switching (Vctrl vs Vc)",
+            xAxisLabel: "2 Cycles (500 ms)",
+            yAxisUnit: "V",
+            yMin: 0, yMax: max(vcc, vCtrl) * 1.1,
+            traces: [
+                WizardPredictedTrace(label: "Vctrl", style: .secondary, points: ctrlPts),
+                WizardPredictedTrace(label: "V(Col)", style: .primary, points: colPts)
+            ],
+            highlightPoint: nil
+        )
+
         let metrics: [WizardMetricPill] = [
             WizardMetricPill(label: "Base RB", value: EngineeringFormat.value(rb, unit: "Ω", digits: 3), tone: .accent),
             WizardMetricPill(label: "Load Current", value: String(format: "%.1f mA", actualIc * 1000), tone: .good),
@@ -1006,17 +1482,226 @@ enum CircuitDesignWizardEngine {
             goal: .bjtSwitch,
             title: "NPN Transistor Switch (\(String(format: "%.0f mA", actualIc * 1000)) from \(String(format: "%.1f V", vCtrl)))",
             summary: "Forced-beta (β≈\(String(format: "%.0f", forcedBeta))) NPN switch using RB=\(EngineeringFormat.value(rb, unit: "Ω", digits: 3)) and RL=\(EngineeringFormat.value(rl, unit: "Ω", digits: 3)).",
-            parts: parts,
-            wires: wires,
+            parts: parts, wires: wires,
             recommendedProbes: probes,
             transientHint: WizardTransientHint(stepS: 0.002, speedSecPerWallSec: 0.5),
-            metrics: metrics,
-            diagnostics: diags,
+            metrics: metrics, diagnostics: diags, predictedPlot: plot,
             nextStepTip: "Notice how Q1.collector drops close to 0.2 V when VCTRL is HIGH — that means the transistor is fully saturated and running cool!"
         )
     }
 
-    // MARK: - 7. RC Low-Pass / High-Pass Filter
+    // MARK: - 9. Automatic Night-Light (LDR Dark Switch with Hysteresis)
+
+    private static func synthesizeDarkSensorLight(
+        params: CircuitWizardParameters,
+        allParts: [RealPartSpec],
+        binQuantities: [String: Int]
+    ) -> CircuitDesignBlueprint {
+        let vcc = clamp(params.darkSupplyV, 4.5, 12.0)
+        let tripLux = clamp(params.darkThresholdLux, 5.0, 200.0)
+        let hystV = clamp(params.darkHysteresisMV, 20.0, 600.0) / 1000.0
+
+        // ELab LDR model: R_ldr(lux) = R_ref * (10 / lux)^0.7 (R_ref = 10 kΩ @ 10 lux)
+        let rLDRAtTrip = 10_000.0 * pow(10.0 / max(1.0, tripLux), 0.7)
+        let rDiv = pickStandardResistor(near: clamp(rLDRAtTrip, 1_000.0, 47_000.0), minOhms: 1_000, maxOhms: 47_000, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
+        let tripFraction = clamp(rDiv / (rLDRAtTrip + rDiv), 0.15, 0.85)
+        let rLED = pickStandardResistor(near: clamp((vcc - 2.0) / 0.010, 150.0, 10_000.0), minOhms: 150, maxOhms: 10_000, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
+
+        let compMatch = matchRealPart(kind: "comparator", targetValue: nil, minPowerW: 0.1, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let rDivMatch = matchRealPart(kind: "resistor", targetValue: rDiv, minPowerW: 0.05, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let rLEDMatch = matchRealPart(kind: "resistor", targetValue: rLED, minPowerW: 0.1, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let ledMatch = matchRealPart(kind: "led", targetValue: nil, minPowerW: 0.05, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities, nameHint: "Amber")
+
+        // Proven SensorExampleGraph(false) topology with interactive LDR + trim pot + comparator hysteresis
+        let parts: [WizardPartSpec] = [
+            makePart(id: "VCC", kind: "dc-source", roleTitle: "Night-Light Supply", value: vcc, unit: "V", explanation: "Powers the light sensor bridge, comparator, and night-light LED at \(EngineeringFormat.value(vcc, unit: "V", digits: 2)).", at: ELabPoint(x: -740, y: -220)),
+            makePart(id: "GNDV", kind: "ground", roleTitle: "Supply Ground", value: nil, unit: nil, explanation: "Supply ground return.", at: ELabPoint(x: -740, y: -60)),
+            makePart(id: "POWER", kind: "net-label", roleTitle: "VCC Bus", value: nil, unit: nil, valueOverride: "VCC", explanation: "Distributes supply rail cleanly.", at: ELabPoint(x: -740, y: -360)),
+            makePart(id: "LDR1", kind: "ldr", roleTitle: "Ambient Light Sensor (LDR)", value: 10_000, unit: "Ω", explanation: "Resistance rises in darkness (~10 kΩ at 10 lux), pulling the sensor node low below the threshold.", at: ELabPoint(x: -500, y: -90), rotationDeg: 90),
+            makePart(id: "PSENSOR", kind: "net-label", roleTitle: "Sensor Supply", value: nil, unit: nil, valueOverride: "VCC", explanation: "Feeds top of LDR1.", at: ELabPoint(x: -500, y: -260)),
+            makePart(id: "JS", kind: "junction", roleTitle: "Light Sense Node", value: nil, unit: nil, explanation: "Voltage falls as room gets darker.", at: ELabPoint(x: -500, y: 20)),
+            makePart(id: "RDIV", kind: "resistor", roleTitle: "Sensor Bias Resistor", value: rDiv, unit: "Ω", explanation: "Paired with LDR1 to center the switching curve right around \(Int(tripLux)) lux.", at: ELabPoint(x: -500, y: 140), rotationDeg: 90, realPart: rDivMatch, binQuantities: binQuantities),
+            makePart(id: "GNDS", kind: "ground", roleTitle: "Sensor Ground", value: nil, unit: nil, explanation: "Ground return for RDIV.", at: ELabPoint(x: -500, y: 290)),
+            makePart(id: "P1", kind: "potentiometer", roleTitle: "Darkness Threshold Knob", value: 10_000, unit: "Ω", explanation: "Adjustable reference set to \(Int(tripFraction * 100))% (\(String(format: "%.2f V", vcc * tripFraction))) — twist it live to fine-tune dusk sensitivity!", at: ELabPoint(x: -340, y: 370), wiperPosition: tripFraction),
+            makePart(id: "PREF", kind: "net-label", roleTitle: "Pot Supply", value: nil, unit: nil, valueOverride: "VCC", explanation: "Feeds top of P1.", at: ELabPoint(x: -620, y: 340)),
+            makePart(id: "GNDP", kind: "ground", roleTitle: "Pot Ground", value: nil, unit: nil, explanation: "Grounds bottom of P1.", at: ELabPoint(x: -180, y: 460)),
+            makePart(id: "U1", kind: "comparator", roleTitle: "Hysteresis Comparator", value: hystV, unit: "V", explanation: "Snaps LED ON when darkness drops sensor voltage below P1, with \(Int(hystV * 1000)) mV hysteresis to prevent twilight flicker.", at: ELabPoint(x: -60, y: 0), realPart: compMatch, binQuantities: binQuantities),
+            makePart(id: "PC", kind: "net-label", roleTitle: "U1 Supply", value: nil, unit: nil, valueOverride: "VCC", explanation: "Powers U1.", at: ELabPoint(x: -60, y: -150)),
+            makePart(id: "GNDC", kind: "ground", roleTitle: "U1 Ground", value: nil, unit: nil, explanation: "U1 ground.", at: ELabPoint(x: -60, y: 150)),
+            makePart(id: "RL", kind: "resistor", roleTitle: "LED Current Limiter", value: rLED, unit: "Ω", explanation: "Limits night-light LED current to ~\(String(format: "%.0f mA", max(0, vcc - 2.0) / rLED * 1000)).", at: ELabPoint(x: 180, y: 0), realPart: rLEDMatch, binQuantities: binQuantities),
+            makePart(id: "D1", kind: "led", roleTitle: "Automatic Night-Light LED", value: nil, unit: nil, explanation: "Lights up automatically when ambient light falls below \(Int(tripLux)) lux.", at: ELabPoint(x: 380, y: 0), rotationDeg: 270, realPart: ledMatch, binQuantities: binQuantities),
+            makePart(id: "GNDD", kind: "ground", roleTitle: "LED Ground", value: nil, unit: nil, explanation: "LED cathode ground.", at: ELabPoint(x: 520, y: 120))
+        ]
+
+        let wires: [WizardWireSpec] = [
+            WizardWireSpec(from: "VCC.negative", to: "GNDV.reference"),
+            WizardWireSpec(from: "VCC.positive", to: "POWER.node"),
+            WizardWireSpec(from: "PSENSOR.node", to: "LDR1.1"),
+            WizardWireSpec(from: "LDR1.2", to: "JS.node"),
+            WizardWireSpec(from: "JS.node", to: "RDIV.1"),
+            WizardWireSpec(from: "RDIV.2", to: "GNDS.reference"),
+            WizardWireSpec(from: "PREF.node", to: "P1.1"),
+            WizardWireSpec(from: "P1.2", to: "GNDP.reference"),
+            WizardWireSpec(from: "P1.wiper", to: "U1.noninverting"),
+            WizardWireSpec(from: "JS.node", to: "U1.inverting"),
+            WizardWireSpec(from: "PC.node", to: "U1.vcc"),
+            WizardWireSpec(from: "U1.gnd", to: "GNDC.reference"),
+            WizardWireSpec(from: "U1.out", to: "RL.1"),
+            WizardWireSpec(from: "RL.2", to: "D1.anode"),
+            WizardWireSpec(from: "D1.cathode", to: "GNDD.reference")
+        ]
+
+        // Predicted Sensor Voltage & LED Output vs Ambient Light (log lux 1 → 500)
+        var sensPts: [(Double, Double)] = []
+        var outPts: [(Double, Double)] = []
+        let vTrip = vcc * tripFraction
+        for i in 0...50 {
+            let x = Double(i) / 50.0
+            let lux = pow(10.0, x * log10(500.0))
+            let rL = 10_000.0 * pow(10.0 / max(1.0, lux), 0.7)
+            let vSense = vcc * (rDiv / (rL + rDiv))
+            sensPts.append((x, vSense))
+            outPts.append((x, vSense < vTrip ? vcc * 0.92 : 0.1))
+        }
+        let tripX = log10(tripLux) / log10(500.0)
+        let plot = WizardPredictedPlot(
+            title: "Night-Light Response (Dark → Bright)",
+            xAxisLabel: "1 lux (Dark) → 500 lux (Bright)",
+            yAxisUnit: "V",
+            yMin: 0, yMax: vcc * 1.1,
+            traces: [
+                WizardPredictedTrace(label: "V(Sense)", style: .secondary, points: sensPts),
+                WizardPredictedTrace(label: "LED Drive", style: .primary, points: outPts)
+            ],
+            highlightPoint: (tripX, vTrip, "Trip ~\(Int(tripLux)) lux")
+        )
+
+        let metrics: [WizardMetricPill] = [
+            WizardMetricPill(label: "Trip Point", value: "~\(Int(tripLux)) lux", tone: .accent),
+            WizardMetricPill(label: "Hysteresis", value: "\(Int(hystV * 1000)) mV", tone: .good),
+            WizardMetricPill(label: "Bias RDIV", value: EngineeringFormat.value(rDiv, unit: "Ω", digits: 3), tone: .neutral),
+            WizardMetricPill(label: "Ref Voltage", value: String(format: "%.2f V", vTrip), tone: .neutral)
+        ]
+
+        return CircuitDesignBlueprint(
+            goal: .darkSensorLight,
+            title: "Automatic Night-Light (Trips < \(Int(tripLux)) lux)",
+            summary: "LDR + comparator with \(Int(hystV * 1000)) mV hysteresis and adjustable dusk knob P1 on \(EngineeringFormat.value(vcc, unit: "V", digits: 2)).",
+            parts: parts, wires: wires,
+            recommendedProbes: ["v:RDIV", "v:U1.out", "i:D1"],
+            transientHint: nil, metrics: metrics, diagnostics: [], predictedPlot: plot,
+            nextStepTip: "Click LDR1 in the schematic and drag its Light (lux) slider down toward dark to watch the comparator snap D1 ON cleanly!"
+        )
+    }
+
+    // MARK: - 10. Temperature / Limit Comparator Alarm (NTC Thermistor)
+
+    private static func synthesizeComparatorAlert(
+        params: CircuitWizardParameters,
+        allParts: [RealPartSpec],
+        binQuantities: [String: Int]
+    ) -> CircuitDesignBlueprint {
+        let vcc = clamp(params.alertSupplyV, 4.5, 12.0)
+        let tripC = clamp(params.alertTripTempC, 25.0, 80.0)
+        let hystV = clamp(params.alertHysteresisMV, 20.0, 600.0) / 1000.0
+
+        // Standard 10 kΩ NTC thermistor (B = 3950 K, T0 = 298.15 K)
+        func rNTC(_ tempC: Double) -> Double {
+            let tK = tempC + 273.15
+            return 10_000.0 * exp(3950.0 * (1.0 / tK - 1.0 / 298.15))
+        }
+        let rAtTrip = rNTC(tripC)
+        let rDiv = pickStandardResistor(near: 10_000.0, minOhms: 2_200, maxOhms: 22_000, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
+        // With RT1 on top (VCC) and RDIV to GND, V_sense rises as temperature rises!
+        let tripFraction = clamp(rDiv / (rAtTrip + rDiv), 0.15, 0.85)
+        let vTrip = vcc * tripFraction
+        let rLED = pickStandardResistor(near: clamp((vcc - 2.0) / 0.012, 150.0, 10_000.0), minOhms: 150, maxOhms: 10_000, preferBin: params.preferPartsInBin, preferSMD: params.preferSMD, allParts: allParts, binQuantities: binQuantities)
+
+        let compMatch = matchRealPart(kind: "comparator", targetValue: nil, minPowerW: 0.1, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let rDivMatch = matchRealPart(kind: "resistor", targetValue: rDiv, minPowerW: 0.05, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let rLEDMatch = matchRealPart(kind: "resistor", targetValue: rLED, minPowerW: 0.1, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let ledMatch = matchRealPart(kind: "led", targetValue: nil, minPowerW: 0.05, minVoltageV: vcc, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities, nameHint: "Red")
+
+        let parts: [WizardPartSpec] = [
+            makePart(id: "VCC", kind: "dc-source", roleTitle: "Alarm Supply", value: vcc, unit: "V", explanation: "Powers the temperature bridge, comparator, and alarm LED.", at: ELabPoint(x: -740, y: -220)),
+            makePart(id: "GNDV", kind: "ground", roleTitle: "Supply Ground", value: nil, unit: nil, explanation: "Supply ground.", at: ELabPoint(x: -740, y: -60)),
+            makePart(id: "POWER", kind: "net-label", roleTitle: "VCC Bus", value: nil, unit: nil, valueOverride: "VCC", explanation: "Supply rail tag.", at: ELabPoint(x: -740, y: -360)),
+            makePart(id: "RT1", kind: "thermistor", roleTitle: "10 kΩ NTC Temperature Sensor", value: 10_000, unit: "Ω", explanation: "Resistance drops from 10 kΩ at 25 °C down to \(EngineeringFormat.value(rAtTrip, unit: "Ω", digits: 3)) at \(Int(tripC)) °C.", at: ELabPoint(x: -500, y: -90), rotationDeg: 90),
+            makePart(id: "PSENSOR", kind: "net-label", roleTitle: "Sensor Supply", value: nil, unit: nil, valueOverride: "VCC", explanation: "Feeds RT1.", at: ELabPoint(x: -500, y: -260)),
+            makePart(id: "JS", kind: "junction", roleTitle: "Temp Sense Node", value: nil, unit: nil, explanation: "Voltage rises smoothly as temperature climbs.", at: ELabPoint(x: -500, y: 20)),
+            makePart(id: "RDIV", kind: "resistor", roleTitle: "Bridge Reference Resistor", value: rDiv, unit: "Ω", explanation: "Converts thermistor resistance change into a crisp voltage ramp into U1 (+).", at: ELabPoint(x: -500, y: 140), rotationDeg: 90, realPart: rDivMatch, binQuantities: binQuantities),
+            makePart(id: "GNDS", kind: "ground", roleTitle: "Sensor Ground", value: nil, unit: nil, explanation: "Bridge ground return.", at: ELabPoint(x: -500, y: 290)),
+            makePart(id: "P1", kind: "potentiometer", roleTitle: "Setpoint Temperature Trim", value: 10_000, unit: "Ω", explanation: "Dialed to \(Int(tripFraction * 100))% (\(String(format: "%.2f V", vTrip))) to trigger right at \(Int(tripC)) °C.", at: ELabPoint(x: -340, y: 370), wiperPosition: tripFraction),
+            makePart(id: "PREF", kind: "net-label", roleTitle: "Pot Supply", value: nil, unit: nil, valueOverride: "VCC", explanation: "Feeds top of P1.", at: ELabPoint(x: -620, y: 340)),
+            makePart(id: "GNDP", kind: "ground", roleTitle: "Pot Ground", value: nil, unit: nil, explanation: "Grounds P1.", at: ELabPoint(x: -180, y: 460)),
+            makePart(id: "U1", kind: "comparator", roleTitle: "Over-Temp Comparator", value: hystV, unit: "V", explanation: "Fires alarm LED when RT1 warms past \(Int(tripC)) °C, with \(Int(hystV * 1000)) mV hysteresis to prevent chatter.", at: ELabPoint(x: -60, y: 0), realPart: compMatch, binQuantities: binQuantities),
+            makePart(id: "PC", kind: "net-label", roleTitle: "U1 Supply", value: nil, unit: nil, valueOverride: "VCC", explanation: "Powers U1.", at: ELabPoint(x: -60, y: -150)),
+            makePart(id: "GNDC", kind: "ground", roleTitle: "U1 Ground", value: nil, unit: nil, explanation: "U1 ground.", at: ELabPoint(x: -60, y: 150)),
+            makePart(id: "RL", kind: "resistor", roleTitle: "Alarm LED Limiter", value: rLED, unit: "Ω", explanation: "Limits alarm LED current cleanly.", at: ELabPoint(x: 180, y: 0), realPart: rLEDMatch, binQuantities: binQuantities),
+            makePart(id: "D1", kind: "led", roleTitle: "Over-Temperature Alarm LED", value: nil, unit: nil, explanation: "Lights red whenever temperature exceeds \(Int(tripC)) °C.", at: ELabPoint(x: 380, y: 0), rotationDeg: 270, realPart: ledMatch, binQuantities: binQuantities),
+            makePart(id: "GNDD", kind: "ground", roleTitle: "LED Ground", value: nil, unit: nil, explanation: "LED cathode ground.", at: ELabPoint(x: 520, y: 120))
+        ]
+
+        let wires: [WizardWireSpec] = [
+            WizardWireSpec(from: "VCC.negative", to: "GNDV.reference"),
+            WizardWireSpec(from: "VCC.positive", to: "POWER.node"),
+            WizardWireSpec(from: "PSENSOR.node", to: "RT1.1"),
+            WizardWireSpec(from: "RT1.2", to: "JS.node"),
+            WizardWireSpec(from: "JS.node", to: "RDIV.1"),
+            WizardWireSpec(from: "RDIV.2", to: "GNDS.reference"),
+            WizardWireSpec(from: "PREF.node", to: "P1.1"),
+            WizardWireSpec(from: "P1.2", to: "GNDP.reference"),
+            // Non-inverting gets rising temp voltage so output snaps HIGH when hot!
+            WizardWireSpec(from: "JS.node", to: "U1.noninverting"),
+            WizardWireSpec(from: "P1.wiper", to: "U1.inverting"),
+            WizardWireSpec(from: "PC.node", to: "U1.vcc"),
+            WizardWireSpec(from: "U1.gnd", to: "GNDC.reference"),
+            WizardWireSpec(from: "U1.out", to: "RL.1"),
+            WizardWireSpec(from: "RL.2", to: "D1.anode"),
+            WizardWireSpec(from: "D1.cathode", to: "GNDD.reference")
+        ]
+
+        var sensPts: [(Double, Double)] = []
+        var outPts: [(Double, Double)] = []
+        for i in 0...50 {
+            let x = Double(i) / 50.0
+            let tempC = 15.0 + x * 75.0 // 15 °C → 90 °C
+            let vS = vcc * (rDiv / (rNTC(tempC) + rDiv))
+            sensPts.append((x, vS))
+            outPts.append((x, vS >= vTrip ? vcc * 0.92 : 0.1))
+        }
+        let tripX = (tripC - 15.0) / 75.0
+        let plot = WizardPredictedPlot(
+            title: "Thermal Trip Curve (15 °C → 90 °C)",
+            xAxisLabel: "15 °C → 90 °C Ambient",
+            yAxisUnit: "V",
+            yMin: 0, yMax: vcc * 1.1,
+            traces: [
+                WizardPredictedTrace(label: "V(Temp)", style: .secondary, points: sensPts),
+                WizardPredictedTrace(label: "Alarm", style: .primary, points: outPts)
+            ],
+            highlightPoint: (tripX, vTrip, "Trip @ \(Int(tripC)) °C")
+        )
+
+        let metrics: [WizardMetricPill] = [
+            WizardMetricPill(label: "Trip Temp", value: "\(Int(tripC)) °C", tone: .accent),
+            WizardMetricPill(label: "NTC @ Trip", value: EngineeringFormat.value(rAtTrip, unit: "Ω", digits: 3), tone: .neutral),
+            WizardMetricPill(label: "Hysteresis", value: "\(Int(hystV * 1000)) mV", tone: .good),
+            WizardMetricPill(label: "Ref Level", value: String(format: "%.2f V", vTrip), tone: .neutral)
+        ]
+
+        return CircuitDesignBlueprint(
+            goal: .comparatorAlert,
+            title: "Over-Temperature Alarm (Trips > \(Int(tripC)) °C)",
+            summary: "10 kΩ NTC thermistor bridge + hysteresis comparator triggering an alarm LED above \(Int(tripC)) °C.",
+            parts: parts, wires: wires,
+            recommendedProbes: ["v:RDIV", "v:U1.out", "i:D1"],
+            transientHint: nil, metrics: metrics, diagnostics: [], predictedPlot: plot,
+            nextStepTip: "Click RT1 in the schematic and drag its Temperature (°C) slider past \(Int(tripC)) °C — or run a Temperature Sweep in the Sweep tab!"
+        )
+    }
+
+    // MARK: - 11. RC Low-Pass / High-Pass Filter
 
     private static func synthesizeRCFilter(
         params: CircuitWizardParameters,
@@ -1069,20 +1754,8 @@ enum CircuitDesignWizardEngine {
         let cMatch = matchRealPart(kind: "capacitor", targetValue: bestC, minPowerW: 0, minVoltageV: 16, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
 
         let sourcePart: WizardPartSpec = params.rcUseStepInput
-            ? makePart(
-                id: "VIN", kind: "pulse-source", roleTitle: "Square-Wave Step Source",
-                value: 5.0, unit: "V",
-                explanation: "Applies a 0–5 V step at \(EngineeringFormat.frequency(clamp(actualFc / 3.0, 0.5, 500.0))) to show the classic exponential τ = \(EngineeringFormat.time(tauS)) curve.",
-                at: ELabPoint(x: -240, y: 0),
-                pulseConfig: (highV: 5.0, lowV: 0.0, freqHz: clamp(actualFc / 3.0, 0.5, 500.0), dutyPct: 50.0)
-            )
-            : makePart(
-                id: "VIN", kind: "sine-source", roleTitle: "AC Test Signal",
-                value: 2.0, unit: "V",
-                explanation: "Injects a 2 V peak sine at \(EngineeringFormat.frequency(liveTestFreq)) (at fc, output amplitude drops to 70.7% / −3 dB).",
-                at: ELabPoint(x: -240, y: 0),
-                sineConfig: (ampV: 2.0, offsetV: 0.0, freqHz: liveTestFreq)
-            )
+            ? makePart(id: "VIN", kind: "pulse-source", roleTitle: "Square-Wave Step Source", value: 5.0, unit: "V", explanation: "Applies a 0–5 V step at \(EngineeringFormat.frequency(clamp(actualFc / 3.0, 0.5, 500.0))) to show the classic exponential τ = \(EngineeringFormat.time(tauS)) curve.", at: ELabPoint(x: -240, y: 0), pulseConfig: (highV: 5.0, lowV: 0.0, freqHz: clamp(actualFc / 3.0, 0.5, 500.0), dutyPct: 50.0))
+            : makePart(id: "VIN", kind: "sine-source", roleTitle: "AC Test Signal", value: 2.0, unit: "V", explanation: "Injects a 2 V peak sine at \(EngineeringFormat.frequency(liveTestFreq)) (at fc, output amplitude drops to 70.7% / −3 dB).", at: ELabPoint(x: -240, y: 0), sineConfig: (ampV: 2.0, offsetV: 0.0, freqHz: liveTestFreq))
 
         var parts: [WizardPartSpec] = [sourcePart]
         let wires: [WizardWireSpec]
@@ -1112,9 +1785,50 @@ enum CircuitDesignWizardEngine {
             probes = ["v:VIN", "v:C1"]
         }
 
+        // Predicted Bode Magnitude Plot (or Exponential Step Curve when Step Input is enabled)
+        let plot: WizardPredictedPlot
+        if params.rcUseStepInput {
+            let stepPts = (0...50).map { i -> (Double, Double) in
+                let x = Double(i) / 50.0
+                let t = x * 5.0 * tauS
+                let v = isHP ? (5.0 * exp(-t / tauS)) : (5.0 * (1.0 - exp(-t / tauS)))
+                return (x, v)
+            }
+            plot = WizardPredictedPlot(
+                title: "Step Response (0 → 5τ = \(EngineeringFormat.time(tauS * 5)))",
+                xAxisLabel: "0 → 5τ",
+                yAxisUnit: "V",
+                yMin: 0, yMax: 5.5,
+                traces: [
+                    WizardPredictedTrace(label: "Step", style: .reference, points: [(0, 5), (1, 5)]),
+                    WizardPredictedTrace(label: "Vout", style: .primary, points: stepPts)
+                ],
+                highlightPoint: (0.2, isHP ? 5.0 * exp(-1) : 5.0 * (1 - exp(-1)), "1τ (\(EngineeringFormat.time(tauS)))")
+            )
+        } else {
+            // 4-decade log frequency sweep centered on actualFc (0.01*fc → 100*fc)
+            let bodePts = (0...60).map { i -> (Double, Double) in
+                let x = Double(i) / 60.0
+                let ratio = pow(10.0, (x - 0.5) * 4.0) // 0.01 → 100
+                let mag = isHP ? (ratio / hypot(1.0, ratio)) : (1.0 / hypot(1.0, ratio))
+                let db = max(-40.0, 20.0 * log10(max(1e-4, mag)))
+                return (x, db)
+            }
+            plot = WizardPredictedPlot(
+                title: "Predicted Bode Magnitude (dB vs Log Hz)",
+                xAxisLabel: "\(EngineeringFormat.frequency(actualFc / 100, digits: 2)) → \(EngineeringFormat.frequency(actualFc * 100, digits: 2))",
+                yAxisUnit: "dB",
+                yMin: -40, yMax: 3,
+                traces: [
+                    WizardPredictedTrace(label: "−3 dB", style: .reference, points: [(0, -3), (1, -3)]),
+                    WizardPredictedTrace(label: "Gain", style: .primary, points: bodePts)
+                ],
+                highlightPoint: (0.5, -3.01, "fc \(EngineeringFormat.frequency(actualFc, digits: 3))")
+            )
+        }
+
         let periodS = 1.0 / liveTestFreq
         let stepS = clamp(periodS / 50.0, 2e-5, 0.005)
-
         let metrics: [WizardMetricPill] = [
             WizardMetricPill(label: "Cutoff fc", value: EngineeringFormat.frequency(actualFc, digits: 3), tone: .accent),
             WizardMetricPill(label: "Error", value: String(format: "%+.1f%%", fcErrPct), tone: abs(fcErrPct) <= 5 ? .good : .warning),
@@ -1126,17 +1840,15 @@ enum CircuitDesignWizardEngine {
             goal: .rcFilter,
             title: "RC \(isHP ? "High-Pass" : "Low-Pass") Filter (\(EngineeringFormat.frequency(actualFc, digits: 3)))",
             summary: "\(isHP ? "High-pass" : "Low-pass") RC filter with R1=\(EngineeringFormat.value(bestR, unit: "Ω", digits: 3)) and C1=\(EngineeringFormat.value(bestC, unit: "F", digits: 3)) for a −3 dB corner at \(EngineeringFormat.frequency(actualFc, digits: 3)).",
-            parts: parts,
-            wires: wires,
+            parts: parts, wires: wires,
             recommendedProbes: probes,
             transientHint: WizardTransientHint(stepS: stepS, speedSecPerWallSec: clamp(periodS * 3.0, 0.005, 1.0)),
-            metrics: metrics,
-            diagnostics: diags,
+            metrics: metrics, diagnostics: diags, predictedPlot: plot,
             nextStepTip: "Open the Sweep tab → AC Bode Sweep (1 Hz – 100 kHz) to verify the exact −3 dB cutoff and −20 dB/decade slope!"
         )
     }
 
-    // MARK: - 8. Op-Amp Signal Amplifier (Non-Inverting or Inverting)
+    // MARK: - 12. Op-Amp Signal Amplifier (Non-Inverting or Inverting)
 
     private static func synthesizeOpAmpGain(
         params: CircuitWizardParameters,
@@ -1177,14 +1889,15 @@ enum CircuitDesignWizardEngine {
         let actualGain = isInv ? (bestRF / bestRI) : (1.0 + bestRF / bestRI)
         let gainDB = 20.0 * log10(actualGain)
         let voutPeak = vinAmp * actualGain
-        let headroomV = (railV - 1.5) - voutPeak
+        let clipLimit = railV - 1.5
+        let headroomV = clipLimit - voutPeak
 
         var diags: [WizardDiagnosticBanner] = []
         if headroomV < 0 {
             diags.append(WizardDiagnosticBanner(
                 severity: .warning,
                 title: "Output peak (\(String(format: "%.1f V", voutPeak))) will clip against ±\(String(format: "%.0f V", railV)) rails",
-                detail: "Lower input amplitude to ≤ \(String(format: "%.2f V", max(0.05, (railV - 1.5) / actualGain))), lower target gain, or increase supply rails to ±12 V."
+                detail: "Lower input amplitude to ≤ \(String(format: "%.2f V", max(0.05, clipLimit / actualGain))), lower target gain, or increase supply rails to ±12 V."
             ))
         }
 
@@ -1193,16 +1906,8 @@ enum CircuitDesignWizardEngine {
         let rfMatch = matchRealPart(kind: "resistor", targetValue: bestRF, minPowerW: 0.05, minVoltageV: railV, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
         let rlMatch = matchRealPart(kind: "resistor", targetValue: 10_000, minPowerW: 0.05, minVoltageV: railV, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
 
-        // Exact split-supply op-amp layout proven in ELab's OpAmpInvertingExampleGraph
         var parts: [WizardPartSpec] = [
-            makePart(
-                id: "VIN", kind: "sine-source", roleTitle: "Input Signal Source",
-                value: vinAmp, unit: "V",
-                explanation: "Drives a \(String(format: "%.2f V", vinAmp)) peak sine wave at \(EngineeringFormat.frequency(freqHz)).",
-                at: ELabPoint(x: -320, y: isInv ? 20 : -20),
-                rotationDeg: 90,
-                sineConfig: (ampV: vinAmp, offsetV: 0.0, freqHz: freqHz)
-            ),
+            makePart(id: "VIN", kind: "sine-source", roleTitle: "Input Signal Source", value: vinAmp, unit: "V", explanation: "Drives a \(String(format: "%.2f V", vinAmp)) peak sine wave at \(EngineeringFormat.frequency(freqHz)).", at: ELabPoint(x: -320, y: isInv ? 20 : -20), rotationDeg: 90, sineConfig: (ampV: vinAmp, offsetV: 0.0, freqHz: freqHz)),
             makePart(id: "GNDIN", kind: "ground", roleTitle: "Input Ground", value: nil, unit: nil, explanation: "Input source return.", at: ELabPoint(x: -320, y: isInv ? 130 : 90)),
             makePart(id: "U1", kind: "opamp", roleTitle: "Powered Operational Amplifier", value: nil, unit: nil, explanation: "Amplifies VIN by \(isInv ? "−" : "+")\(String(format: "%.2f×", actualGain)) (\(String(format: "%.1f dB", gainDB))) using negative feedback.", at: ELabPoint(x: 0, y: 0), realPart: opMatch, binQuantities: binQuantities),
             makePart(id: "RI", kind: "resistor", roleTitle: "Gain Input Resistor", value: bestRI, unit: "Ω", explanation: isInv ? "Sets input impedance (\(EngineeringFormat.value(bestRI, unit: "Ω"))) and gain denominator." : "Anchors the feedback divider to ground for gain = 1 + RF/RI.", at: ELabPoint(x: -190, y: 20), realPart: riMatch, binQuantities: binQuantities),
@@ -1254,6 +1959,29 @@ enum CircuitDesignWizardEngine {
             wires.append(WizardWireSpec(from: "RI.2", to: "JF.node"))
         }
 
+        // Predicted VIN vs VOUT sine wave WITH visible rail clipping!
+        let inPts = (0...64).map { i -> (Double, Double) in
+            let x = Double(i) / 64.0
+            return (x, vinAmp * sin(2 * .pi * 2 * x))
+        }
+        let outPts = inPts.map { x, vi -> (Double, Double) in
+            let raw = (isInv ? -actualGain : actualGain) * vi
+            return (x, max(-clipLimit, min(clipLimit, raw)))
+        }
+        let ySpan = max(railV, min(railV + 1.0, max(voutPeak, vinAmp) * 1.15))
+        let plot = WizardPredictedPlot(
+            title: headroomV < 0 ? "Amplifier Wave (CLIPPING at ±\(String(format: "%.1f V", clipLimit))!)" : "Amplifier Wave (VIN vs VOUT)",
+            xAxisLabel: "2 Cycles (\(EngineeringFormat.time(2.0 / freqHz)))",
+            yAxisUnit: "V",
+            yMin: -ySpan, yMax: ySpan,
+            traces: [
+                WizardPredictedTrace(label: "VIN", style: .secondary, points: inPts),
+                WizardPredictedTrace(label: "VOUT", style: .primary, points: outPts),
+                WizardPredictedTrace(label: "+Clip", style: .reference, points: [(0, clipLimit), (1, clipLimit)])
+            ],
+            highlightPoint: nil
+        )
+
         let periodS = 1.0 / freqHz
         let stepS = clamp(periodS / 50.0, 5e-5, 0.002)
         let metrics: [WizardMetricPill] = [
@@ -1267,17 +1995,15 @@ enum CircuitDesignWizardEngine {
             goal: .opampGain,
             title: "\(isInv ? "Inverting" : "Non-Inverting") Op-Amp Preamp (\(String(format: "%.1f×", actualGain)))",
             summary: "\(isInv ? "Inverting" : "Non-inverting") amplifier with RI=\(EngineeringFormat.value(bestRI, unit: "Ω", digits: 3)), RF=\(EngineeringFormat.value(bestRF, unit: "Ω", digits: 3)) delivering \(String(format: "%+.1f dB", gainDB)) on ±\(String(format: "%.0f V", railV)) rails.",
-            parts: parts,
-            wires: wires,
+            parts: parts, wires: wires,
             recommendedProbes: ["v:VIN", "v:RL"],
             transientHint: WizardTransientHint(stepS: stepS, speedSecPerWallSec: clamp(periodS * 3.0, 0.01, 0.5)),
-            metrics: metrics,
-            diagnostics: diags,
+            metrics: metrics, diagnostics: diags, predictedPlot: plot,
             nextStepTip: "Compare v:VIN and v:RL on the Scope — try swapping U1 to a real TL072 or LM358 from your Parts Bin to hear/see real bandwidth & slew rate!"
         )
     }
 
-    // MARK: - Helpers (E24 Snapping, POSIX Formatting & Bin-Aware Real Part Matching)
+    // MARK: - Helpers
 
     private static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
         min(hi, max(lo, v.isFinite ? v : lo))
@@ -1285,6 +2011,28 @@ enum CircuitDesignWizardEngine {
 
     private static func posixNumber(_ v: Double) -> String {
         String(format: "%.6g", locale: Locale(identifier: "en_US_POSIX"), v)
+    }
+
+    private static func extractNumbers(pattern: String, in text: String) -> [Double] {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let ns = text as NSString
+        return re.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+            guard m.numberOfRanges >= 2 else { return nil }
+            let r = m.range(at: 1)
+            guard r.location != NSNotFound else { return nil }
+            return Double(ns.substring(with: r))
+        }
+    }
+
+    private static func extractNumbersWithUnit(pattern: String, in text: String) -> [(Double, String)] {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let ns = text as NSString
+        return re.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+            guard m.numberOfRanges >= 3 else { return nil }
+            let r1 = m.range(at: 1), r2 = m.range(at: 2)
+            guard r1.location != NSNotFound, r2.location != NSNotFound, let val = Double(ns.substring(with: r1)) else { return nil }
+            return (val, ns.substring(with: r2).lowercased())
+        }
     }
 
     private static func stockedResistorValues(allParts: [RealPartSpec], binQuantities: [String: Int]) -> Set<Int> {
@@ -1312,7 +2060,6 @@ enum CircuitDesignWizardEngine {
 
         if preferBin {
             let binVals = stockedResistorValues(allParts: allParts, binQuantities: binQuantities)
-            // Prefer a stocked bin value if it is within ±9% of target
             if let binPick = pool
                 .filter({ binVals.contains(Int($0.rounded())) && abs($0 - clamped) / clamped <= 0.09 })
                 .min(by: { abs($0 - clamped) < abs($1 - clamped) }) {
@@ -1388,6 +2135,7 @@ enum CircuitDesignWizardEngine {
         at position: ELabPoint,
         rotationDeg: Int = 0,
         switchClosed: Bool? = nil,
+        wiperPosition: Double? = nil,
         sineConfig: (ampV: Double, offsetV: Double, freqHz: Double)? = nil,
         pulseConfig: (highV: Double, lowV: Double, freqHz: Double, dutyPct: Double)? = nil,
         realPart: RealPartSpec? = nil,
@@ -1413,6 +2161,7 @@ enum CircuitDesignWizardEngine {
             position: position,
             rotationDeg: rotationDeg,
             switchClosed: switchClosed,
+            wiperPosition: wiperPosition,
             sineConfig: sineConfig,
             pulseConfig: pulseConfig,
             matchedRealPart: realPart,

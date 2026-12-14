@@ -161,11 +161,21 @@ final class WorkbenchTabManager: ObservableObject {
 
     /// Builds a Design-From-Goal wizard blueprint in a fresh tab (or reuses an empty blank active tab).
     @discardableResult
-    func openWizardBlueprintInTab(_ blueprint: CircuitDesignBlueprint, assignRealParts: Bool = true) -> WorkbenchTab {
+    func openWizardBlueprintInTab(
+        _ blueprint: CircuitDesignBlueprint,
+        params: CircuitWizardParameters? = nil,
+        assignRealParts: Bool = true,
+        destination: WizardLaunchDestination = .schematicScope
+    ) -> WorkbenchTab {
         if activeStore.isConnected && activeStore.isEmptyBlankCircuit {
             let targetStore = activeStore
             Task { @MainActor in
-                _ = await targetStore.buildCircuitFromBlueprint(blueprint, assignRealParts: assignRealParts)
+                _ = await targetStore.buildCircuitFromBlueprint(
+                    blueprint,
+                    params: params,
+                    assignRealParts: assignRealParts,
+                    destination: destination
+                )
             }
             return activeTab
         }
@@ -174,7 +184,12 @@ final class WorkbenchTabManager: ObservableObject {
         tab.bootstrapTask = Task { @MainActor [weak tab] in
             await priorTask?.value
             guard !Task.isCancelled, let tab, tab.store.isConnected else { return }
-            _ = await tab.store.buildCircuitFromBlueprint(blueprint, assignRealParts: assignRealParts)
+            _ = await tab.store.buildCircuitFromBlueprint(
+                blueprint,
+                params: params,
+                assignRealParts: assignRealParts,
+                destination: destination
+            )
         }
         return tab
     }
