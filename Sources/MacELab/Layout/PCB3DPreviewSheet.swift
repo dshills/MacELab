@@ -142,8 +142,7 @@ struct PCB3DCanvasView: View {
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4.5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+                            .studioGlassCapsule(palette)
 
                             Spacer()
 
@@ -156,8 +155,7 @@ struct PCB3DCanvasView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .overlay(Capsule().stroke(palette.accent.opacity(0.45), lineWidth: 1))
+                                .studioGlassCapsule(palette)
                             }
                         }
                         .padding(12)
@@ -170,8 +168,7 @@ struct PCB3DCanvasView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+                                .studioGlassCapsule(palette, elevated: false)
                             Spacer()
                         }
                         .padding(12)
@@ -221,8 +218,8 @@ struct PCB3DCanvasView: View {
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(2.5)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+                .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
 
                 // 2. Unified View & Finish Popover (Camera presets, Flow animation, Solder mask & Turntable)
                 Button {
@@ -370,16 +367,20 @@ struct PCB3DCanvasView: View {
     private func renderModeChip(_ title: String, icon: String, active: Bool, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 10))
+                Image(systemName: icon).font(.system(size: 10, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 11, weight: active ? .semibold : .regular))
+                    .font(.system(size: 11, weight: active ? .semibold : .medium))
                     .lineLimit(1)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 8.5)
             .padding(.vertical, 4)
-            .background(active ? tint.opacity(0.22) : .clear, in: RoundedRectangle(cornerRadius: 6))
-            .foregroundStyle(active ? tint : .secondary)
+            .background(
+                active ? AnyShapeStyle(tint) : AnyShapeStyle(.clear),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .foregroundStyle(active ? (tint == palette.accent ? palette.onAccent : Color.white) : Color.primary.opacity(0.75))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

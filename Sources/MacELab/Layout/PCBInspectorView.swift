@@ -42,15 +42,34 @@ struct PCBInspectorView: View {
         let violations = drcViolations
 
         VStack(spacing: 0) {
-            // Segmented Tab Switcher
-            Picker("PCB Inspector Tab", selection: $selectedTab) {
+            // Segmented Tab Switcher (matching InspectorView solid-accent studio style)
+            HStack(spacing: 2) {
                 ForEach(Tab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
+                    let active = selectedTab == tab
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.12)) {
+                            selectedTab = tab
+                        }
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                active ? AnyShapeStyle(palette.accent) : AnyShapeStyle(Color.clear),
+                                in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            )
+                            .foregroundStyle(active ? palette.onAccent : Color.primary.opacity(0.75))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .padding(10)
+            .padding(3)
+            .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
 
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
 

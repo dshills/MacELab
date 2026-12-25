@@ -179,8 +179,7 @@ struct BreadboardCanvasView: View {
                                 .lineLimit(1)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+                                .studioGlassCapsule(palette, elevated: false)
 
                             Spacer()
 
@@ -240,7 +239,7 @@ struct BreadboardCanvasView: View {
     private var breadboardToolbar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                // Mode pills: Move | Jumper Wire
+                // Mode pills: Move | Jumper Wire (solid-accent active tool on recessed track)
                 HStack(spacing: 2) {
                     bbToolButton("Move", icon: "cursorarrow", active: !wireMode) {
                         wireMode = false
@@ -253,8 +252,8 @@ struct BreadboardCanvasView: View {
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(2.5)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+                .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
 
                 if wireMode {
                     HStack(spacing: 4) {
@@ -426,14 +425,18 @@ struct BreadboardCanvasView: View {
     private func bbToolButton(_ title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 10.5))
-                Text(title).font(.system(size: 11, weight: active ? .semibold : .regular)).lineLimit(1)
+                Image(systemName: icon).font(.system(size: 10.5, weight: .semibold))
+                Text(title).font(.system(size: 11.5, weight: active ? .semibold : .medium)).lineLimit(1)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 8.5)
             .padding(.vertical, 4)
-            .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
-            .foregroundStyle(active ? palette.accent : .primary)
+            .background(
+                active ? AnyShapeStyle(palette.accent) : AnyShapeStyle(.clear),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .foregroundStyle(active ? palette.onAccent : Color.primary.opacity(0.78))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -544,8 +547,7 @@ struct BreadboardCanvasView: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3.5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+        .studioGlassCapsule(palette)
     }
 
     // MARK: - Active Build Step Floating HUD Bar

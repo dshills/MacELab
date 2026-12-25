@@ -105,15 +105,32 @@ struct BreadboardGuideSidebarView: View {
                     .background(palette.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
                 }
 
-                // 3-Tab Segmented Switcher
-                Picker("Guide Section", selection: $activeTab) {
+                // 3-Tab Segmented Switcher (solid-accent Studio bar)
+                HStack(spacing: 2) {
                     ForEach(GuideTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+                        let active = activeTab == tab
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                activeTab = tab
+                            }
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    active ? AnyShapeStyle(palette.accent) : AnyShapeStyle(Color.clear),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .foregroundStyle(active ? palette.onAccent : Color.primary.opacity(0.75))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
+                .padding(2.5)
+                .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
             }
             .padding(10)
 

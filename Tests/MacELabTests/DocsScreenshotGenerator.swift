@@ -40,7 +40,7 @@ final class DocsScreenshotGenerator: XCTestCase {
         // PartsBinStore.shared already loads cleanly; we won't mutate it.
 
         let store = WorkbenchStore(persistCookie: false)
-        store.appearance = .apollo
+        store.appearance = .dark
         await store.bootstrap()
         defer { store.shutdown() }
         XCTAssertTrue(store.isConnected, "WorkbenchStore must connect to elab-engine")

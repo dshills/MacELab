@@ -91,15 +91,33 @@ struct PartsSidebarView: View {
                         .background(palette.surfaceSubtle, in: Capsule())
                 }
 
-                // Generic vs My Bin / Real SMD switcher
-                Picker("Source", selection: $paletteSource) {
+                // Generic vs My Bin / Real SMD switcher (solid-accent Studio segment bar)
+                HStack(spacing: 2) {
                     ForEach(PaletteSource.allCases) { src in
-                        Text(src.rawValue).tag(src)
+                        let active = paletteSource == src
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                paletteSource = src
+                            }
+                        } label: {
+                            Text(src.rawValue)
+                                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    active ? AnyShapeStyle(palette.accent) : AnyShapeStyle(Color.clear),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .foregroundStyle(active ? palette.onAccent : Color.primary.opacity(0.75))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
+                .padding(2.5)
+                .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
 
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
@@ -121,7 +139,8 @@ struct PartsSidebarView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5.5)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 0.8))
 
                 if paletteSource == .generic && searchText.isEmpty {
                     Picker("Category", selection: $selectedCategory) {
@@ -250,27 +269,26 @@ struct PartsSidebarView: View {
 
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
 
-            // Compact 1-Row Footer (reclaims ~65px for the parts list)
-            HStack(spacing: 8) {
+            // Compact 1-Row Footer (single-line pills, never wraps)
+            HStack(spacing: 6) {
                 Button {
                     store.activeModal = .examples
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: "sparkles.rectangle.stack")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.accent)
                         Text("Examples")
                             .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
                         Text("\(store.totalExampleCount)")
                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1)
-                            .background(palette.surfaceSubtle, in: Capsule())
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 7.5)
+                    .frame(height: 26)
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .help("Browse \(store.totalExampleCount) example circuits")
@@ -280,19 +298,21 @@ struct PartsSidebarView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "wand.and.stars")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.accent)
+                            .font(.system(size: 10.5, weight: .semibold))
                         Text("Wizard")
                             .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7))
+                    .foregroundStyle(palette.onAccent)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(palette.accent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .help("Design From Goal Wizard (⇧⌘W) — auto-calculate & wire real circuits")
 
-                Spacer()
+                Spacer(minLength: 2)
 
                 Menu {
                     Button {
@@ -307,13 +327,14 @@ struct PartsSidebarView: View {
                     }
                 } label: {
                     Image(systemName: "questionmark.circle")
-                        .font(.system(size: 13))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
                         .frame(width: 26, height: 26)
-                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .menuStyle(.borderlessButton)
-                .fixedSize()
+                .menuIndicator(.hidden)
+                .frame(width: 26, height: 26)
                 .help("Learning guides, shortcuts & troubleshooting")
             }
             .padding(.horizontal, 10)

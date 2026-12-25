@@ -70,14 +70,32 @@ struct PCBNavigatorSidebarView: View {
                         .background(palette.accentSoft, in: Capsule())
                 }
 
-                // Segmented Navigator Mode
-                Picker("Section", selection: $section) {
+                // Segmented Navigator Mode (solid-accent Studio bar)
+                HStack(spacing: 2) {
                     ForEach(SectionTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+                        let active = section == tab
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                section = tab
+                            }
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    active ? AnyShapeStyle(palette.accent) : AnyShapeStyle(Color.clear),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .foregroundStyle(active ? palette.onAccent : Color.primary.opacity(0.75))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
+                .padding(2.5)
+                .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
 
                 // Search bar
                 HStack(spacing: 6) {

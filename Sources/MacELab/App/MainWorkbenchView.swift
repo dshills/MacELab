@@ -43,9 +43,10 @@ struct MainWorkbenchView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(.regularMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(toast.isError ? palette.danger.opacity(0.5) : palette.borderStrong, lineWidth: 1))
-                        .shadow(color: .black.opacity(0.22), radius: 12, y: 4)
+                        .studioGlassCapsule(palette)
+                        .overlay(
+                            Capsule().strokeBorder(toast.isError ? palette.danger.opacity(0.65) : Color.clear, lineWidth: 1)
+                        )
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -73,6 +74,7 @@ struct MainWorkbenchView: View {
             }
         }
         .navigationTitle(store.isDirty ? "\(store.documentTitle) — Edited" : store.documentTitle)
+        .tint(palette.accent)
         .preferredColorScheme(store.appearance.preferredColorScheme)
         .background(palette.windowBackground)
         .background(KeyboardShortcutCatcher(store: store))
@@ -337,10 +339,13 @@ struct MainWorkbenchView: View {
                                 .lineLimit(1)
                         }
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 6.5)
+                        .padding(.horizontal, 7.5)
                         .padding(.vertical, 3)
-                        .background(isSelected ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 5))
-                        .foregroundStyle(isSelected ? palette.accent : .secondary)
+                        .background(
+                            isSelected ? AnyShapeStyle(palette.accent) : AnyShapeStyle(.clear),
+                            in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                        )
+                        .foregroundStyle(isSelected ? palette.onAccent : .secondary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -384,289 +389,307 @@ struct MainWorkbenchView: View {
         }
     }
 
-    // MARK: - Apple Pro Studio Header Bar
+    // MARK: - Unified Studio Header Bar (MacCad / MacPoly Design Language)
 
     private var topHeaderBar: some View {
-        let compact = headerWidth < 1340
-        let hideWordmark = headerWidth < 1220
+        let compact = headerWidth < 1260
 
-        return HStack(spacing: compact ? 8 : 12) {
-            // Left: Sidebar toggle + Brand + Workspace Mode Switcher
-            HStack(spacing: compact ? 6 : 10) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { store.showSidebar.toggle() }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13.5))
-                        .frame(width: 28, height: 26)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(store.showSidebar ? palette.accent : .secondary)
-                .help("Toggle Components Sidebar")
-
-                HStack(spacing: 7) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(
-                                LinearGradient(
-                                    colors: [palette.accent, palette.accent.opacity(0.72)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 26, height: 26)
-                        Image(systemName: "bolt.horizontal.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(palette.isDark ? Color.black.opacity(0.85) : Color.white)
+        return ZStack {
+            // Left & Right Clusters
+            HStack(spacing: 10) {
+                // Left: Sidebar toggle + Calm Clickable Document Menu
+                HStack(spacing: 6) {
+                    StudioIconButton(
+                        systemImage: "sidebar.left",
+                        label: "Toggle Components Sidebar",
+                        palette: palette,
+                        isActive: store.showSidebar
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.16)) { store.showSidebar.toggle() }
                     }
-                    if !hideWordmark {
-                        Text("MacELab")
-                            .font(.system(size: 14, weight: .bold, design: .rounded))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
 
-                // Workspace Mode Switcher: Schematic | Breadboard | PCB | 3D
-                HStack(spacing: 2) {
-                    ForEach(WorkspaceCanvasMode.allCases) { mode in
-                        let active = store.canvasMode == mode
+                    Menu {
                         Button {
-                            withAnimation(.easeInOut(duration: 0.14)) {
-                                store.setPrimaryCanvasMode(mode)
+                            store.saveCurrentProject()
+                        } label: {
+                            Label("Save Project", systemImage: "square.and.arrow.down")
+                        }
+                        Button {
+                            store.activeModal = .saveProject(isCopy: true)
+                        } label: {
+                            Label("Save As Copy…", systemImage: "doc.on.doc")
+                        }
+                        Divider()
+                        Button {
+                            if let tabManager {
+                                tabManager.openFileInNewTabPanel()
+                            } else {
+                                store.openElabFilePanel()
                             }
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: mode.iconName)
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                Text(mode.rawValue)
-                                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                            Label("Open .elab File…", systemImage: "folder.badge.plus")
+                        }
+                        Button {
+                            store.activeModal = .projects
+                        } label: {
+                            Label("Projects Library…", systemImage: "folder")
+                        }
+                        Button {
+                            store.activeModal = .examples
+                        } label: {
+                            Label("Explore Examples…", systemImage: "sparkles.rectangle.stack")
+                        }
+                        Divider()
+                        Button {
+                            openWindow(id: "workbench")
+                        } label: {
+                            Label("New Independent Window", systemImage: "macwindow.badge.plus")
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bolt.horizontal.fill")
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundStyle(palette.accent)
+                            Text(store.documentTitle)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if store.isDirty {
+                                Circle()
+                                    .fill(palette.accent)
+                                    .frame(width: 5.5, height: 5.5)
+                                    .help("Unsaved changes (autosaved locally)")
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(maxWidth: compact ? 200 : 280, alignment: .leading)
+                    .help(store.workspace.error ?? (store.isDirty ? "Unsaved changes — click for Save, Open & Projects" : "Saved in MacELab library — click for File actions"))
+                }
+
+                Spacer(minLength: 12)
+
+                // Right: Calm Studio Action Cluster (Wizard · Tools · Export · ⌘K · Theme · Inspector)
+                HStack(spacing: 5) {
+                    StudioToolbarPill(
+                        title: compact ? "" : "Wizard",
+                        systemImage: "wand.and.stars",
+                        palette: palette,
+                        isActive: store.activeModal == .designWizard || store.activeModal == .designWizardRetune
+                    ) {
+                        store.activeModal = .designWizard
+                    }
+                    .help("Design From Goal Wizard — 25 real-world circuits (⇧⌘W)")
+
+                    let anyToolActive = store.dmmEnabled || store.funcGenOverlayEnabled || store.isSplitViewActive || store.agent.enabled || store.isFocusMode
+                    Button {
+                        showToolsPopover.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "wrench.and.screwdriver")
+                                .font(.system(size: 11.5, weight: .medium))
+                            if !compact {
+                                Text("Tools")
+                                    .font(.system(size: 12, weight: .medium))
                                     .lineLimit(1)
                             }
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, compact ? 7 : 9)
-                            .padding(.vertical, 4.5)
-                            .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
-                            .foregroundStyle(active ? palette.accent : .secondary)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(showToolsPopover ? palette.onAccent.opacity(0.8) : Color.primary.opacity(0.45))
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(2)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
-                .padding(.leading, compact ? 0 : 4)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-
-            Spacer(minLength: 10)
-
-            // Center: Calm Clickable Document Menu Pill (Save, Open, Projects, Share/Export, New Window)
-            Menu {
-                Button {
-                    store.saveCurrentProject()
-                } label: {
-                    Label("Save Project", systemImage: "square.and.arrow.down")
-                }
-                Button {
-                    store.activeModal = .saveProject(isCopy: true)
-                } label: {
-                    Label("Save As Copy…", systemImage: "doc.on.doc")
-                }
-                Divider()
-                Button {
-                    if let tabManager {
-                        tabManager.openFileInNewTabPanel()
-                    } else {
-                        store.openElabFilePanel()
-                    }
-                } label: {
-                    Label("Open .elab File…", systemImage: "folder.badge.plus")
-                }
-                Button {
-                    store.activeModal = .projects
-                } label: {
-                    Label("Projects Library…", systemImage: "folder")
-                }
-                Button {
-                    store.activeModal = .examples
-                } label: {
-                    Label("Explore Examples…", systemImage: "sparkles.rectangle.stack")
-                }
-                Divider()
-                Menu("Share & Export") {
-                    Button {
-                        store.activeModal = .shopDrawing
-                    } label: {
-                        Label("Shop Drawing Studio (PDF / SVG / DXF)…", systemImage: "doc.text.magnifyingglass")
-                    }
-                    Divider()
-                    Button {
-                        store.shareArtifact(kind: "png", defaultFilename: "\(store.documentTitle).png")
-                    } label: {
-                        Label("Schematic PNG…", systemImage: "photo")
-                    }
-                    Button {
-                        store.shareArtifact(kind: "pdf", defaultFilename: "\(store.documentTitle).pdf")
-                    } label: {
-                        Label("Schematic PDF…", systemImage: "doc.richtext")
-                    }
-                    Button {
-                        store.exportBreadboardBuildBookletPDF()
-                    } label: {
-                        Label("1:1 Breadboard Booklet PDF…", systemImage: "printer.fill")
-                    }
-                    Button {
-                        store.shareArtifact(kind: "project", defaultFilename: "\(store.documentTitle).elab")
-                    } label: {
-                        Label(".elab Project File…", systemImage: "doc.badge.gearshape")
-                    }
-                }
-                Divider()
-                Button {
-                    openWindow(id: "workbench")
-                } label: {
-                    Label("New Independent Window", systemImage: "macwindow.badge.plus")
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(store.documentTitle)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    if store.isDirty {
-                        Circle()
-                            .fill(palette.accent)
-                            .frame(width: 6, height: 6)
-                            .help("Unsaved changes (autosaved locally)")
-                    }
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(palette.surfaceSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
-            }
-            .menuStyle(.borderlessButton)
-            .frame(minWidth: 100, maxWidth: 300)
-            .layoutPriority(-1)
-            .help(store.workspace.error ?? (store.isDirty ? "Unsaved changes — click for Save, Open, Projects & Export" : "Saved in MacELab library — click for File & Export actions"))
-
-            Spacer(minLength: 10)
-
-            // Right: Calm 4-element Studio Cluster (Tools ▾ · ⌘K · Theme · Inspector)
-            HStack(spacing: 6) {
-                let anyToolActive = store.dmmEnabled || store.funcGenOverlayEnabled || store.isSplitViewActive || store.agent.enabled || store.isFocusMode
-                Button {
-                    showToolsPopover.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "wrench.and.screwdriver")
-                                .font(.system(size: 11.5, weight: .semibold))
-                            if anyToolActive {
+                        .foregroundStyle(showToolsPopover ? palette.onAccent : Color.primary.opacity(0.85))
+                        .padding(.horizontal, compact ? 7.5 : 9)
+                        .frame(height: 27)
+                        .background(
+                            showToolsPopover
+                                ? AnyShapeStyle(palette.accent)
+                                : AnyShapeStyle(Color.primary.opacity(0.055)),
+                            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        )
+                        .overlay(alignment: .topTrailing) {
+                            if anyToolActive && !showToolsPopover {
                                 Circle()
                                     .fill(store.dmmEnabled ? palette.warning : palette.accent)
                                     .frame(width: 5.5, height: 5.5)
-                                    .offset(x: 2.5, y: -2)
+                                    .padding(3)
                             }
                         }
-                        if !compact {
-                            Text("Tools")
-                                .font(.system(size: 12, weight: .medium))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Bench Tools: Multimeter, Function Generator, Logic Analyzer, Calculators, My Parts Bin & Split View")
+                    .popover(isPresented: $showToolsPopover, arrowEdge: .bottom) {
+                        studioToolsPopover
+                    }
+                    .background(
+                        HStack(spacing: 0) {
+                            Color.clear.frame(width: 1, height: 1)
+                                .popover(isPresented: $showCalcPopover, arrowEdge: .bottom) {
+                                    ElectronicsCalculatorsPopover(store: store, palette: palette)
+                                }
+                            Color.clear.frame(width: 1, height: 1)
+                                .popover(isPresented: $store.showCircuitExplainer, arrowEdge: .bottom) {
+                                    CircuitExplainerPopover(store: store, palette: palette)
+                                }
+                        }
+                    )
+
+                    // Export / Share Menu (Shop Drawing, Lab Report, Gerber/BOM, PNG, PDF, .elab)
+                    Menu {
+                        Button {
+                            store.activeModal = .shopDrawing
+                        } label: {
+                            Label("Shop Drawing Studio (PDF / SVG / DXF)…", systemImage: "doc.text.magnifyingglass")
+                        }
+                        Button {
+                            store.activeModal = .smartBOM
+                        } label: {
+                            Label("Smart BOM & JLCPCB Gerber Export…", systemImage: "list.bullet.rectangle")
+                        }
+                        Button {
+                            store.activeModal = .labReport
+                        } label: {
+                            Label("Interactive Lab Report…", systemImage: "doc.richtext")
+                        }
+                        Divider()
+                        Button {
+                            store.shareArtifact(kind: "png", defaultFilename: "\(store.documentTitle).png")
+                        } label: {
+                            Label("Schematic PNG…", systemImage: "photo")
+                        }
+                        Button {
+                            store.shareArtifact(kind: "pdf", defaultFilename: "\(store.documentTitle).pdf")
+                        } label: {
+                            Label("Schematic PDF…", systemImage: "doc.fill")
+                        }
+                        Button {
+                            store.exportBreadboardBuildBookletPDF()
+                        } label: {
+                            Label("1:1 Breadboard Booklet PDF…", systemImage: "printer.fill")
+                        }
+                        Button {
+                            store.shareArtifact(kind: "project", defaultFilename: "\(store.documentTitle).elab")
+                        } label: {
+                            Label(".elab Project File…", systemImage: "doc.badge.gearshape")
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.primary.opacity(0.82))
+                            .frame(width: 28, height: 27)
+                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(width: 28, height: 27)
+                    .help("Export & Share (Shop Drawings, Gerbers, BOM, Lab Report, PNG, PDF)")
+
+                    // Command Palette (⌘K)
+                    Button {
+                        store.activeModal = .commandPalette()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 11.5, weight: .medium))
+                            if !compact {
+                                StudioKeycap("⌘K")
+                            }
+                        }
+                        .foregroundStyle(Color.primary.opacity(0.82))
+                        .padding(.horizontal, compact ? 7.5 : 8)
+                        .frame(height: 27)
+                        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Command Palette — search every tool, example, and action (⌘K)")
+
+                    // Studio Theme Picker (with live accent dot)
+                    Button {
+                        showThemePopover = true
+                    } label: {
+                        ZStack(alignment: .bottomTrailing) {
+                            Image(systemName: store.appearance.iconName)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(Color.primary.opacity(0.82))
+                            Circle()
+                                .fill(palette.accent)
+                                .frame(width: 6, height: 6)
+                                .offset(x: 2, y: 2)
+                        }
+                        .frame(width: 28, height: 27)
+                        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Workspace Theme (\(store.appearance.label))")
+                    .popover(isPresented: $showThemePopover, arrowEdge: .bottom) {
+                        ThemePickerPopover(selected: store.appearance, palette: palette) { theme in
+                            store.appearance = theme
+                            tabManager?.syncAppearanceAcrossTabs(theme)
+                        }
+                    }
+
+                    StudioIconButton(
+                        systemImage: "sidebar.right",
+                        label: "Toggle Inspector (⌥⌘2)",
+                        palette: palette,
+                        isActive: store.showInspector
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.16)) { store.showInspector.toggle() }
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            // True Center: MacCad / MacPoly Centered Mode Switcher with Solid Accent Active Pill
+            HStack(spacing: 2) {
+                ForEach(WorkspaceCanvasMode.allCases) { mode in
+                    let active = store.canvasMode == mode
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            store.setPrimaryCanvasMode(mode)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: mode.iconName)
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(mode.rawValue)
+                                .font(.system(size: 12, weight: active ? .semibold : .medium))
                                 .lineLimit(1)
                         }
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, compact ? 9 : 11)
+                        .frame(height: 26)
+                        .background(
+                            active ? AnyShapeStyle(palette.accent) : AnyShapeStyle(.clear),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .foregroundStyle(active ? palette.onAccent : Color.primary.opacity(0.75))
+                        .contentShape(Rectangle())
                     }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, compact ? 7 : 9)
-                    .padding(.vertical, 5)
-                    .background(showToolsPopover ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(showToolsPopover ? palette.accent : palette.borderSubtle, lineWidth: 1))
-                    .foregroundStyle(showToolsPopover ? palette.accent : .primary)
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                .help("Bench Tools: Multimeter, Explain & What-If Labs, Calculators, My Parts Bin, Smart BOM, Split View & Focus")
-                .popover(isPresented: $showToolsPopover, arrowEdge: .bottom) {
-                    studioToolsPopover
-                }
-                // Hidden popover anchors for Calculators & Circuit Explainer when triggered from Tools or Inspector
-                .background(
-                    HStack(spacing: 0) {
-                        Color.clear.frame(width: 1, height: 1)
-                            .popover(isPresented: $showCalcPopover, arrowEdge: .bottom) {
-                                ElectronicsCalculatorsPopover(store: store, palette: palette)
-                            }
-                        Color.clear.frame(width: 1, height: 1)
-                            .popover(isPresented: $store.showCircuitExplainer, arrowEdge: .bottom) {
-                                CircuitExplainerPopover(store: store, palette: palette)
-                            }
-                    }
-                )
-
-                Button {
-                    store.activeModal = .commandPalette()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 11.5))
-                        Text("⌘K")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .help("Command Palette — search every tool, example, and action (⌘K)")
-
-                // Studio Theme Picker
-                Button {
-                    showThemePopover = true
-                } label: {
-                    Image(systemName: store.appearance.iconName)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 26)
-                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
-                }
-                .buttonStyle(.plain)
-                .help("Themes (\(store.appearance.label))")
-                .popover(isPresented: $showThemePopover, arrowEdge: .bottom) {
-                    ThemePickerPopover(selected: store.appearance, palette: palette) { theme in
-                        store.appearance = theme
-                        tabManager?.syncAppearanceAcrossTabs(theme)
-                    }
-                }
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { store.showInspector.toggle() }
-                } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 13.5))
-                        .frame(width: 28, height: 26)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(store.showInspector ? palette.accent : .secondary)
-                .help("Toggle Inspector (⌥⌘2)")
             }
+            .padding(2.5)
+            .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(palette.borderSubtle, lineWidth: 1)
+            )
             .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(height: 46)
+        .frame(height: 42)
         .background(
             GeometryReader { geo in
-                palette.sidebarBackground
+                palette.windowBackground
                     .onAppear { headerWidth = geo.size.width }
                     .onChange(of: geo.size.width) { _, w in headerWidth = w }
             }
@@ -904,7 +927,7 @@ struct MainWorkbenchView: View {
                     .foregroundStyle(.secondary)
             }
 
-            // 1-Click Scope Bay Toggle (like Xcode's bottom debug area toggle)
+            // 1-Click Scope Bay Toggle (solid accent when open, quiet neutral when collapsed)
             Button {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     store.showInstruments.toggle()
@@ -912,14 +935,17 @@ struct MainWorkbenchView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text(store.showInstruments ? "Hide Scope" : "Scope")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(store.showInstruments ? "Scope" : "Show Scope")
                         .font(.system(size: 10.5, weight: .medium))
                 }
-                .foregroundStyle(store.showInstruments ? palette.accent : .secondary)
-                .padding(.horizontal, 6)
+                .foregroundStyle(store.showInstruments ? palette.onAccent : .secondary)
+                .padding(.horizontal, 7)
                 .padding(.vertical, 2)
-                .background(store.showInstruments ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 4.5))
+                .background(
+                    store.showInstruments ? AnyShapeStyle(palette.accent) : AnyShapeStyle(palette.surfaceSubtle),
+                    in: RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                )
             }
             .buttonStyle(.plain)
             .help("Toggle bottom Scope & Instruments bay (⌘3)")
@@ -936,8 +962,8 @@ struct MainWorkbenchView: View {
         }
         .lineLimit(1)
         .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .background(palette.sidebarBackground)
+        .frame(height: 24)
+        .background(palette.windowBackground)
         .overlay(alignment: .top) {
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
         }

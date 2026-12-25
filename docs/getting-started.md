@@ -78,8 +78,8 @@ Switch themes anytime from **Studio → Appearance & Themes** (synced across all
 | Mode | Themes |
 | :--- | :--- |
 | **Automatic** | **System** (follows macOS Light/Dark mode) |
-| **Light Themes** | **Studio Light**, **Drafting Paper**, **Solarized Light**, **Blueprint Day**, **Sage Lab** |
-| **Dark Themes** | **Apollo Teal** *(signature)*, **Graphite Dark**, **Midnight Obsidian**, **Nordic Frost**, **CRT Phosphor** |
+| **Light Themes** | **Light**, **Alabaster**, **Parchment** |
+| **Dark Themes** | **Dark** *(default)*, **Graphite**, **Midnight**, **Titanium**, **Carbon**, **Blueprint**, **Nord**, **Copper**, **High Contrast** |
 
 ---
 

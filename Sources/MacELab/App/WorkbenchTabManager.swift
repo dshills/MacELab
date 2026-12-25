@@ -431,8 +431,8 @@ struct WorkbenchTabBar: View {
             .padding(.trailing, 8)
             .help("New Circuit Tab (⌘T)")
         }
-        .frame(height: 31)
-        .background(palette.windowBackground.opacity(0.92))
+        .frame(height: 29)
+        .background(palette.windowBackground)
         .overlay(alignment: .bottom) {
             Rectangle().fill(palette.borderSubtle).frame(height: 1)
         }

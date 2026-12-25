@@ -305,8 +305,7 @@ struct PCBLayoutCanvasView: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+                            .studioGlassCapsule(palette, elevated: false)
 
                             Spacer()
 
@@ -448,8 +447,8 @@ struct PCBLayoutCanvasView: View {
                     }
                 }
                 .padding(2.5)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+                .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
 
                 // 2. Unified Active Layer, Trace Width & Physics Lens menu
                 Menu {
@@ -719,19 +718,23 @@ struct PCBLayoutCanvasView: View {
     private func pcbToolBtn(_ title: String, icon: String, active: Bool, compact: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: compact ? 11.5 : 10.5))
+                Image(systemName: icon).font(.system(size: compact ? 11.5 : 10.5, weight: .semibold))
                 if !compact {
                     Text(title)
-                        .font(.system(size: 11, weight: active ? .semibold : .regular))
+                        .font(.system(size: 11, weight: active ? .semibold : .medium))
                         .lineLimit(1)
                 }
             }
             .fixedSize(horizontal: true, vertical: false)
             .frame(minWidth: compact ? 24 : nil, minHeight: 20)
-            .padding(.horizontal, compact ? 4 : 7)
+            .padding(.horizontal, compact ? 4 : 7.5)
             .padding(.vertical, 3.5)
-            .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
-            .foregroundStyle(active ? palette.accent : .primary)
+            .background(
+                active ? AnyShapeStyle(palette.accent) : AnyShapeStyle(.clear),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .foregroundStyle(active ? palette.onAccent : Color.primary.opacity(0.78))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(title)
@@ -745,6 +748,7 @@ struct PCBLayoutCanvasView: View {
                 Text("Layers").tag(0)
                 Text("Board & Rules").tag(1)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
             .padding(.horizontal, 14)
@@ -1112,8 +1116,7 @@ struct PCBLayoutCanvasView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+        .studioGlassCapsule(palette)
     }
 
     // MARK: - Unified Compact Score + DRC Status Pill
@@ -1245,8 +1248,8 @@ struct PCBLayoutCanvasView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke((issues.isEmpty ? palette.borderSubtle : drcTone.opacity(0.45)), lineWidth: 1))
+            .studioGlassCapsule(palette)
+            .overlay(Capsule().strokeBorder(issues.isEmpty ? Color.clear : drcTone.opacity(0.55), lineWidth: 1))
         }
     }
 

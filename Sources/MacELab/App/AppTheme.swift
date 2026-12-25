@@ -1,20 +1,24 @@
 import SwiftUI
 import AppKit
 
+/// Shared Apple Pro Studio appearance system aligned with MacCad & MacPoly.
+/// All 13 themes share identical window, sidebar/ledger, canvas/paper, and accent palettes.
 enum AppAppearance: String, CaseIterable, Identifiable {
     case system
-    // Light Themes
+    // Light Themes (3)
     case light
-    case draftingPaper
-    case solarizedLight
-    case blueprintDay
-    case sageLab
-    // Dark Themes
-    case apollo
+    case alabaster
+    case parchment
+    // Dark Themes (9)
     case dark
+    case graphite
     case midnight
+    case titanium
+    case carbon
+    case blueprint
     case nord
-    case phosphor
+    case copper
+    case highContrast
 
     var id: String { rawValue }
 
@@ -24,14 +28,29 @@ enum AppAppearance: String, CaseIterable, Identifiable {
         case dark = "Dark Themes"
     }
 
-    static let lightThemes: [AppAppearance] = [.light, .draftingPaper, .solarizedLight, .blueprintDay, .sageLab]
-    static let darkThemes: [AppAppearance] = [.apollo, .dark, .midnight, .nord, .phosphor]
+    static let lightThemes: [AppAppearance] = [.light, .alabaster, .parchment]
+    static let darkThemes: [AppAppearance] = [.dark, .graphite, .midnight, .titanium, .carbon, .blueprint, .nord, .copper, .highContrast]
+
+    /// Smoothly migrates legacy MacELab theme keys into the unified MacCad/MacPoly palette set.
+    static func fromSaved(_ raw: String?) -> AppAppearance {
+        guard let raw else { return .dark }
+        if let exact = AppAppearance(rawValue: raw) { return exact }
+        switch raw {
+        case "apollo":         return .dark
+        case "draftingPaper":  return .parchment
+        case "solarizedLight": return .parchment
+        case "blueprintDay":   return .alabaster
+        case "sageLab":        return .alabaster
+        case "phosphor":       return .carbon
+        default:               return .dark
+        }
+    }
 
     var group: Group {
         switch self {
         case .system: return .automatic
-        case .light, .draftingPaper, .solarizedLight, .blueprintDay, .sageLab: return .light
-        case .apollo, .dark, .midnight, .nord, .phosphor: return .dark
+        case .light, .alabaster, .parchment: return .light
+        default: return .dark
         }
     }
 
@@ -40,17 +59,19 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 
     private var meta: (label: String, desc: String, icon: String) {
         switch self {
-        case .system:         return ("System",            "Matches macOS Light or Dark mode",                  "circle.lefthalf.filled")
-        case .light:          return ("Studio Light",      "Crisp white workbench with cobalt schematics",      "sun.max.fill")
-        case .draftingPaper:  return ("Drafting Paper",    "Warm archival vellum with blueprint ink",           "doc.plaintext.fill")
-        case .solarizedLight: return ("Solarized Light",   "Low-glare warm sand with teal traces",              "sun.horizon.fill")
-        case .blueprintDay:   return ("Blueprint Day",     "Cool technical pad with drafting blue lines",       "ruler.fill")
-        case .sageLab:        return ("Sage Lab",          "Soft botanical lab with emerald & copper",          "leaf.fill")
-        case .apollo:         return ("Apollo Teal",       "Signature deep aerospace teal & luminous cyan",     "sparkles")
-        case .dark:           return ("Graphite Dark",     "Neutral macOS graphite with sky-blue accents",      "moon.stars.fill")
-        case .midnight:       return ("Midnight Obsidian", "True OLED obsidian with electric indigo",           "moon.fill")
-        case .nord:           return ("Nordic Frost",      "Arctic polar slate with frost cyan wires",          "snowflake")
-        case .phosphor:       return ("CRT Phosphor",      "Classic Tektronix CRT phosphor green & amber",      "waveform.path.ecg")
+        case .system:       return ("System",        "Matches macOS Light or Dark mode",         "circle.lefthalf.filled")
+        case .light:        return ("Light",         "Neutral studio light with cobalt blue",    "sun.max.fill")
+        case .alabaster:    return ("Alabaster",     "Soft stone light with deep royal blue",    "square.fill")
+        case .parchment:    return ("Parchment",     "Warm archival vellum with bronze ink",     "doc.plaintext.fill")
+        case .dark:         return ("Dark",          "Neutral studio dark with sky cyan",        "moon.stars.fill")
+        case .graphite:     return ("Graphite",      "Machined slate with crisp ice blue",       "circle.hexagongrid.fill")
+        case .midnight:     return ("Midnight",      "Deep navy obsidian with electric blue",    "moon.fill")
+        case .titanium:     return ("Titanium",      "Brushed titanium grey with warm amber",    "cube.fill")
+        case .carbon:       return ("Carbon",        "Matte obsidian black with volt lime",      "bolt.fill")
+        case .blueprint:    return ("Blueprint",     "Engineering drafting blue with cyan ink",  "ruler.fill")
+        case .nord:         return ("Nord",          "Arctic polar slate with frost cyan",       "snowflake")
+        case .copper:       return ("Copper",        "Warm bronze studio with copper glow",      "flame.fill")
+        case .highContrast: return ("High Contrast", "Pure black & crisp yellow accessibility",  "circle.righthalf.filled")
         }
     }
 
@@ -71,12 +92,13 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 
 struct StudioPalette {
     let isDark: Bool
-    let isApollo: Bool
+    let isHighContrast: Bool
 
     let windowBackground: Color
     let sidebarBackground: Color
     let inspectorBackground: Color
     let canvasBackground: Color
+    let fieldBackground: Color
     let canvasGridDot: Color
     let canvasGridMajor: Color
     let surfaceElevated: Color
@@ -85,6 +107,8 @@ struct StudioPalette {
     let borderStrong: Color
 
     let accent: Color
+    /// WCAG high-contrast foreground (black or white) drawn on top of solid `accent` fills.
+    let onAccent: Color
     let accentSoft: Color
     let schematicStroke: Color
     let schematicWire: Color
@@ -94,7 +118,7 @@ struct StudioPalette {
     let pinHover: Color
     let selectionGlow: Color
 
-    // Oscilloscope / Instrument Bench (precision bench tuned to harmonize with each theme)
+    // Oscilloscope / Instrument Bench
     let instrumentBackground: Color
     let instrumentPlotBackground: Color
     let instrumentGrid: Color
@@ -112,162 +136,329 @@ struct StudioPalette {
 
     static func resolve(_ appearance: AppAppearance, systemScheme: ColorScheme) -> StudioPalette {
         switch appearance {
-        case .system:         return systemScheme == .dark ? .dark : .light
-        case .light:          return .light
-        case .draftingPaper:  return .draftingPaper
-        case .solarizedLight: return .solarizedLight
-        case .blueprintDay:   return .blueprintDay
-        case .sageLab:        return .sageLab
-        case .apollo:         return .apollo
-        case .dark:           return .dark
-        case .midnight:       return .midnight
-        case .nord:           return .nord
-        case .phosphor:       return .phosphor
+        case .system:       return systemScheme == .dark ? .dark : .light
+        case .light:        return .light
+        case .alabaster:    return .alabaster
+        case .parchment:    return .parchment
+        case .dark:         return .dark
+        case .graphite:     return .graphite
+        case .midnight:     return .midnight
+        case .titanium:     return .titanium
+        case .carbon:       return .carbon
+        case .blueprint:    return .blueprint
+        case .nord:         return .nord
+        case .copper:       return .copper
+        case .highContrast: return .highContrast
         }
     }
 
+    private static func relativeLuminance(_ rgb: UInt32) -> Double {
+        func ch(_ shift: UInt32) -> Double {
+            let v = Double((rgb >> shift) & 0xFF) / 255.0
+            return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+    }
+
     private static func make(
-        dark: Bool, apollo: Bool = false,
-        win: UInt32, side: UInt32, insp: UInt32? = nil, canvas: UInt32, elevated: UInt32,
-        gridTint: UInt32, uiTint: UInt32? = nil, gridAlpha: (Double, Double) = (0.14, 0.065),
-        uiAlpha: (Double, Double, Double) = (0.06, 0.12, 0.24),
-        accent: UInt32, accentSoftAlpha: Double? = nil, glow: UInt32? = nil,
-        stroke: UInt32, wire: UInt32, label: UInt32, val: UInt32, pin: UInt32, pinHover: UInt32,
-        instBg: UInt32, instPlot: UInt32, instTint: UInt32, instBorderTint: UInt32? = nil,
-        instAlpha: (Double, Double, Double) = (0.09, 0.20, 0.13),
-        instText: UInt32, instMuted: UInt32,
-        pos: UInt32, warn: UInt32, danger: UInt32, cue: UInt32,
-        traces: [UInt32]
+        dark: Bool, highContrast: Bool = false,
+        win: UInt32, side: UInt32, canvas: UInt32, elevated: UInt32,
+        ink: UInt32, secondary: UInt32,
+        accent: UInt32, count: UInt32, valid: UInt32, invalid: UInt32,
+        wire: UInt32? = nil, gridTint: UInt32? = nil,
+        traces: [UInt32]? = nil
     ) -> StudioPalette {
-        let g = Color(rgb: gridTint)
-        let u = Color(rgb: uiTint ?? gridTint)
+        let gTint = Color(rgb: gridTint ?? (dark ? 0xFFFFFF : 0x0F172A))
+        let uTint = Color(rgb: dark ? 0xFFFFFF : 0x0F172A)
         let a = Color(rgb: accent)
-        let ig = Color(rgb: instTint)
-        let ib = Color(rgb: instBorderTint ?? instTint)
+        let onA: Color = relativeLuminance(accent) > 0.179 ? .black : .white
+        let instBgHex: UInt32 = dark ? side : 0x16191F
+        let instPlotHex: UInt32 = dark ? canvas : 0x101319
+        let instTint = Color(rgb: highContrast ? 0xFFFFFF : 0xE2E8F0)
+        let resolvedTraces: [UInt32] = traces ?? [accent, count, valid, 0xC084FC, invalid, 0x60A5FA]
+
         return StudioPalette(
-            isDark: dark, isApollo: apollo,
-            windowBackground: Color(rgb: win), sidebarBackground: Color(rgb: side),
-            inspectorBackground: Color(rgb: insp ?? side), canvasBackground: Color(rgb: canvas),
-            canvasGridDot: g.opacity(gridAlpha.0), canvasGridMajor: g.opacity(gridAlpha.1),
-            surfaceElevated: Color(rgb: elevated), surfaceSubtle: u.opacity(uiAlpha.0),
-            borderSubtle: u.opacity(uiAlpha.1), borderStrong: u.opacity(uiAlpha.2),
-            accent: a, accentSoft: a.opacity(accentSoftAlpha ?? (dark ? 0.16 : 0.14)),
-            schematicStroke: Color(rgb: stroke), schematicWire: Color(rgb: wire),
-            schematicLabel: Color(rgb: label), schematicValue: Color(rgb: val),
-            pinFill: Color(rgb: pin), pinHover: Color(rgb: pinHover),
-            selectionGlow: Color(rgb: glow ?? accent),
-            instrumentBackground: Color(rgb: instBg), instrumentPlotBackground: Color(rgb: instPlot),
-            instrumentGrid: ig.opacity(instAlpha.0), instrumentGridZero: ig.opacity(instAlpha.1),
-            instrumentText: Color(rgb: instText), instrumentMuted: Color(rgb: instMuted),
-            instrumentBorder: ib.opacity(instAlpha.2),
-            positive: Color(rgb: pos), warning: Color(rgb: warn), danger: Color(rgb: danger), currentCue: Color(rgb: cue),
-            traceColors: traces.map { Color(rgb: $0) }
+            isDark: dark,
+            isHighContrast: highContrast,
+            windowBackground: Color(rgb: win),
+            sidebarBackground: Color(rgb: side),
+            inspectorBackground: Color(rgb: side),
+            canvasBackground: Color(rgb: canvas),
+            fieldBackground: Color(rgb: canvas),
+            canvasGridDot: gTint.opacity(highContrast ? 0.18 : (dark ? 0.085 : 0.095)),
+            canvasGridMajor: gTint.opacity(highContrast ? 0.10 : (dark ? 0.038 : 0.045)),
+            surfaceElevated: Color(rgb: elevated),
+            surfaceSubtle: uTint.opacity(highContrast ? 0.12 : (dark ? 0.048 : 0.042)),
+            borderSubtle: uTint.opacity(highContrast ? 0.30 : (dark ? 0.095 : 0.095)),
+            borderStrong: uTint.opacity(highContrast ? 0.55 : (dark ? 0.18 : 0.19)),
+            accent: a,
+            onAccent: onA,
+            accentSoft: a.opacity(dark ? 0.16 : 0.13),
+            schematicStroke: Color(rgb: ink),
+            schematicWire: Color(rgb: wire ?? accent),
+            schematicLabel: Color(rgb: ink),
+            schematicValue: Color(rgb: secondary),
+            pinFill: Color(rgb: wire ?? accent),
+            pinHover: Color(rgb: count),
+            selectionGlow: a,
+            instrumentBackground: Color(rgb: instBgHex),
+            instrumentPlotBackground: Color(rgb: instPlotHex),
+            instrumentGrid: instTint.opacity(highContrast ? 0.16 : 0.08),
+            instrumentGridZero: instTint.opacity(highContrast ? 0.30 : 0.18),
+            instrumentText: Color(rgb: dark ? ink : 0xF1F5F9),
+            instrumentMuted: Color(rgb: dark ? secondary : 0x8B97AA),
+            instrumentBorder: uTint.opacity(highContrast ? 0.30 : 0.10),
+            positive: Color(rgb: valid),
+            warning: Color(rgb: count),
+            danger: Color(rgb: invalid),
+            currentCue: Color(rgb: count),
+            traceColors: resolvedTraces.map { Color(rgb: $0) }
         )
     }
 
-    // MARK: - Light Themes
+    // MARK: - Light Themes (Exact MacCad / MacPoly Shared Palettes)
 
     static let light = make(
-        dark: false, win: 0xF1F3F6, side: 0xF5F7F9, insp: 0xF7F8FA, canvas: 0xFCFDFF, elevated: 0xFFFFFF,
-        gridTint: 0x000000, gridAlpha: (0.09, 0.045), uiAlpha: (0.04, 0.085, 0.17),
-        accent: 0x0A7AE0, accentSoftAlpha: 0.13, stroke: 0x1F2938, wire: 0x1F70AD, label: 0x1A212E, val: 0x57667A,
-        pin: 0x1F80C2, pinHover: 0xF58529, instBg: 0x181B20, instPlot: 0x101216, instTint: 0xFFFFFF,
-        instAlpha: (0.08, 0.18, 0.10), instText: 0xEBF0F7, instMuted: 0x8F9EB3,
-        pos: 0x24A361, warn: 0xDB8A1A, danger: 0xD63838, cue: 0xF08529,
-        traces: [0x5CDBF5, 0xFABD52, 0x8AE68F, 0xD18FFA, 0xFA7A85, 0x75ADFF]
+        dark: false,
+        win: 0xF6F7F9, side: 0xF2F4F7, canvas: 0xFAFBFD, elevated: 0xFFFFFF,
+        ink: 0x0F172A, secondary: 0x5B677A,
+        accent: 0x2563EB, count: 0xA65305, valid: 0x15803D, invalid: 0xBE123C,
+        wire: 0x1D4ED8,
+        traces: [0x38BDF8, 0xF59E0B, 0x4ADE80, 0xC084FC, 0xFB7185, 0x60A5FA]
     )
 
-    static let draftingPaper = make(
-        dark: false, win: 0xEFEAE0, side: 0xF4EFE6, insp: 0xF5F1E8, canvas: 0xFBF7ED, elevated: 0xFEFBF7,
-        gridTint: 0x574229, uiTint: 0x4D381F, gridAlpha: (0.14, 0.065), uiAlpha: (0.055, 0.11, 0.22),
-        accent: 0x2E5CAD, accentSoftAlpha: 0.13, stroke: 0x2E261F, wire: 0x29579E, label: 0x29211A, val: 0x705C47,
-        pin: 0xB85729, pinHover: 0xE06B1F, instBg: 0x1D1B19, instPlot: 0x151311, instTint: 0xF5E6CC,
-        instAlpha: (0.08, 0.18, 0.10), instText: 0xF2EDE0, instMuted: 0xA89985,
-        pos: 0x2E8F57, warn: 0xCC7A1A, danger: 0xC73833, cue: 0xDB701F,
-        traces: [0x75D6F5, 0xFABD57, 0x94E08A, 0xDB99F0, 0xF58075, 0x8FB8FA]
+    static let alabaster = make(
+        dark: false,
+        win: 0xF5F5F2, side: 0xE9EAE7, canvas: 0xFEFEFB, elevated: 0xFFFFFF,
+        ink: 0x1C2736, secondary: 0x566272,
+        accent: 0x164EC0, count: 0x904601, valid: 0x106C48, invalid: 0xAF2140,
+        wire: 0x164EC0,
+        traces: [0x38BDF8, 0xF59E0B, 0x34D399, 0xC084FC, 0xFB7185, 0x60A5FA]
     )
 
-    static let solarizedLight = make(
-        dark: false, win: 0xEAE3D0, side: 0xEEE8D5, insp: 0xF0EAD8, canvas: 0xFDF6E3, elevated: 0xFEFAED,
-        gridTint: 0x596E75, gridAlpha: (0.16, 0.07), uiAlpha: (0.075, 0.14, 0.26),
-        accent: 0x2AA198, accentSoftAlpha: 0.15, glow: 0x268BD2, stroke: 0x073642, wire: 0x268BD2, label: 0x073642, val: 0x657B83,
-        pin: 0x2AA198, pinHover: 0xCB4B16, instBg: 0x002B36, instPlot: 0x002029, instTint: 0x94A8A8,
-        instAlpha: (0.11, 0.24, 0.14), instText: 0xEDE8D6, instMuted: 0x829496,
-        pos: 0x859900, warn: 0xB58900, danger: 0xDC322F, cue: 0xCB4B16,
-        traces: [0x2AA198, 0xB58900, 0x859900, 0x6C71C4, 0xD33682, 0x268BD2]
+    static let parchment = make(
+        dark: false,
+        win: 0xF4EFE4, side: 0xE8E1D3, canvas: 0xFFF9EE, elevated: 0xFFFCF5,
+        ink: 0x35291D, secondary: 0x6A5947,
+        accent: 0x85470D, count: 0x165876, valid: 0x326432, invalid: 0xA22135,
+        wire: 0x165876, gridTint: 0x574229,
+        traces: [0x60C5E8, 0xF5B84D, 0x82D982, 0xD394EB, 0xF27C74, 0x85B0F2]
     )
 
-    static let blueprintDay = make(
-        dark: false, win: 0xE4EDF7, side: 0xEBF2FA, insp: 0xEDF4FA, canvas: 0xF3F9FE, elevated: 0xFBFDFF,
-        gridTint: 0x1A5CAD, uiTint: 0x14529E, gridAlpha: (0.16, 0.085), uiAlpha: (0.065, 0.13, 0.24),
-        accent: 0x0F61D1, stroke: 0x123366, wire: 0x0F6BCC, label: 0x0F2957, val: 0x426B9E,
-        pin: 0x0F75DB, pinHover: 0xF27524, instBg: 0x111B2A, instPlot: 0x0B131F, instTint: 0x8FCCFF,
-        instAlpha: (0.10, 0.22, 0.14), instText: 0xEBF5FF, instMuted: 0x8AADD6,
-        pos: 0x1A9E70, warn: 0xE08514, danger: 0xD63842, cue: 0xF07A24,
-        traces: [0x61DBFF, 0xFFBD4D, 0x75EBA3, 0xC794FF, 0xFF7A8A, 0x85B8FF]
-    )
-
-    static let sageLab = make(
-        dark: false, win: 0xEAEFEA, side: 0xEFF4EF, insp: 0xF1F5F1, canvas: 0xF7FAF7, elevated: 0xFDFEFD,
-        gridTint: 0x245738, uiTint: 0x1F5233, gridAlpha: (0.14, 0.065), uiAlpha: (0.055, 0.11, 0.22),
-        accent: 0x1F855C, stroke: 0x1F3329, wire: 0x247A57, label: 0x1A2E24, val: 0x577561,
-        pin: 0xBD6B2E, pinHover: 0xE67A24, instBg: 0x131C17, instPlot: 0x0C1310, instTint: 0x9EE6BD,
-        instAlpha: (0.09, 0.20, 0.12), instText: 0xEBF7F0, instMuted: 0x8AB399,
-        pos: 0x24945C, warn: 0xD6851F, danger: 0xD13D38, cue: 0xDB7529,
-        traces: [0x70EBA8, 0xFAC25C, 0x66D6F5, 0xD699F5, 0xFA8580, 0xA3D1FF]
-    )
-
-    // MARK: - Dark Themes
+    // MARK: - Dark Themes (Exact MacCad / MacPoly Shared Palettes)
 
     static let dark = make(
-        dark: true, win: 0x17181C, side: 0x1C1D21, canvas: 0x141519, elevated: 0x25272C,
-        gridTint: 0xFFFFFF, gridAlpha: (0.085, 0.04), uiAlpha: (0.05, 0.09, 0.18),
-        accent: 0x47A8FF, glow: 0x57B8FF, stroke: 0xD1E0F2, wire: 0x73C7F2, label: 0xF0F5FC, val: 0x9EB3CC,
-        pin: 0x6BC7FA, pinHover: 0xFFA847, instBg: 0x16171B, instPlot: 0x0E0F13, instTint: 0xFFFFFF,
-        instAlpha: (0.075, 0.17, 0.09), instText: 0xEDF2FA, instMuted: 0x94A1B8,
-        pos: 0x52D68F, warn: 0xFAB842, danger: 0xFA666B, cue: 0xFFB34D,
-        traces: [0x61E0FA, 0xFAC25C, 0x8FEB94, 0xD194FA, 0xFA808A, 0x80B8FF]
+        dark: true,
+        win: 0x16191F, side: 0x1B1F27, canvas: 0x12151B, elevated: 0x232833,
+        ink: 0xF1F5F9, secondary: 0x8B97AA,
+        accent: 0x38BDF8, count: 0xF59E0B, valid: 0x22C55E, invalid: 0xF43F5E,
+        wire: 0x5CC8FA,
+        traces: [0x38BDF8, 0xF59E0B, 0x4ADE80, 0xC084FC, 0xFB7185, 0x60A5FA]
     )
 
-    static let apollo = make(
-        dark: true, apollo: true, win: 0x0C1A20, side: 0x0F1F26, canvas: 0x09151B, elevated: 0x152931,
-        gridTint: 0x8CDBEB, gridAlpha: (0.12, 0.055), uiAlpha: (0.065, 0.13, 0.25),
-        accent: 0x6BD6E0, glow: 0x85EBF5, stroke: 0x9EE0ED, wire: 0x7AD1E0, label: 0xE0F5FA, val: 0x8FC7D6,
-        pin: 0x73DBE6, pinHover: 0xF5C270, instBg: 0x0B171C, instPlot: 0x081114, instTint: 0x8CDBEB,
-        instAlpha: (0.085, 0.20, 0.13), instText: 0xE6F5F7, instMuted: 0x85B3BF,
-        pos: 0x85E0A3, warn: 0xF0C26B, danger: 0xF27A75, cue: 0xF0C26B,
-        traces: [0x75D6E0, 0xF0C275, 0xADE09E, 0xCCA3EB, 0xF0998A, 0x8FBDF0]
+    static let graphite = make(
+        dark: true,
+        win: 0x14171C, side: 0x20242C, canvas: 0x101319, elevated: 0x282D37,
+        ink: 0xF0F5FA, secondary: 0xA6B0C1,
+        accent: 0x58C7FF, count: 0xFFC46A, valid: 0x4ADE92, invalid: 0xFF7787,
+        wire: 0x6BD0FF
     )
 
     static let midnight = make(
-        dark: true, win: 0x0A0B10, side: 0x0E0F16, canvas: 0x07080C, elevated: 0x161822,
-        gridTint: 0x9EA8FF, gridAlpha: (0.11, 0.05), uiAlpha: (0.065, 0.13, 0.25),
-        accent: 0x858FFF, accentSoftAlpha: 0.18, glow: 0x949EFF, stroke: 0xD6DEFA, wire: 0x8FA3FF, label: 0xF2F5FF, val: 0x9EA8D6,
-        pin: 0x99A8FF, pinHover: 0xFF9E5C, instBg: 0x090A0F, instPlot: 0x06060A, instTint: 0x9EA8FF,
-        instAlpha: (0.09, 0.20, 0.13), instText: 0xF0F2FF, instMuted: 0x949CC2,
-        pos: 0x52E0A3, warn: 0xFABD4D, danger: 0xFA6B7A, cue: 0xFFAD57,
-        traces: [0x8FA8FF, 0xFABD61, 0x5CE6BD, 0xDB8AFF, 0xFF7A99, 0x6BDBFF]
+        dark: true,
+        win: 0x090E1A, side: 0x111C30, canvas: 0x060C19, elevated: 0x18253F,
+        ink: 0xE6EFFF, secondary: 0xA1B4D4,
+        accent: 0x6DABFF, count: 0xFFBF70, valid: 0x52E7BA, invalid: 0xFF829E,
+        wire: 0x7EB6FF, gridTint: 0x8BB2F0
+    )
+
+    static let titanium = make(
+        dark: true,
+        win: 0x292D32, side: 0x363B41, canvas: 0x22262B, elevated: 0x3F454C,
+        ink: 0xF4F5F6, secondary: 0xB9C2CB,
+        accent: 0xFFB84D, count: 0x80DAFF, valid: 0x72E7A4, invalid: 0xFF9295,
+        wire: 0x80DAFF
+    )
+
+    static let carbon = make(
+        dark: true,
+        win: 0x0C0C0E, side: 0x19191C, canvas: 0x09090B, elevated: 0x222226,
+        ink: 0xF3F5EF, secondary: 0xACB3A4,
+        accent: 0xBAF649, count: 0x89C6FF, valid: 0x44E3C8, invalid: 0xFF747D,
+        wire: 0xA8E85A
+    )
+
+    static let blueprint = make(
+        dark: true,
+        win: 0x102C4C, side: 0x183C63, canvas: 0x0C2642, elevated: 0x204B7A,
+        ink: 0xF1FBFF, secondary: 0xAFCEE8,
+        accent: 0x64E8FF, count: 0xFFCF77, valid: 0x70F2BE, invalid: 0xFFA299,
+        wire: 0x7CEDFF, gridTint: 0x8ED6FF
     )
 
     static let nord = make(
-        dark: true, win: 0x242933, side: 0x2E3440, canvas: 0x21262F, elevated: 0x3B4252,
-        gridTint: 0x88C0D0, uiTint: 0xD8DEE9, gridAlpha: (0.13, 0.06), uiAlpha: (0.06, 0.11, 0.22),
-        accent: 0x88C0D0, accentSoftAlpha: 0.18, stroke: 0xE5E9F0, wire: 0x81A1C1, label: 0xECEFF4, val: 0xA3B8CC,
-        pin: 0x8FBCBB, pinHover: 0xD08770, instBg: 0x242932, instPlot: 0x1B1F27, instTint: 0x88C0D0, instBorderTint: 0xD8DEE9,
-        instAlpha: (0.09, 0.20, 0.11), instText: 0xECEFF4, instMuted: 0x99A8BD,
-        pos: 0xA3BE8C, warn: 0xEBCB8B, danger: 0xBF616A, cue: 0xD08770,
-        traces: [0x88C0D0, 0xEBCB8B, 0xA3BE8C, 0xB48EAD, 0xD08770, 0x81A1C1]
+        dark: true,
+        win: 0x2E3440, side: 0x3B4252, canvas: 0x272E39, elevated: 0x434C5E,
+        ink: 0xECEFF4, secondary: 0xC1CDDF,
+        accent: 0x94D5E5, count: 0xF6CB77, valid: 0xABE4AA, invalid: 0xFFA4AD,
+        wire: 0x88C0D0, gridTint: 0x88C0D0
     )
 
-    static let phosphor = make(
-        dark: true, win: 0x09100C, side: 0x0C1410, canvas: 0x060C09, elevated: 0x121E17,
-        gridTint: 0x3DEB85, gridAlpha: (0.14, 0.065), uiAlpha: (0.065, 0.14, 0.28),
-        accent: 0x42EB85, glow: 0x57FA99, stroke: 0x8FF5B3, wire: 0x42E080, label: 0xD6FCE0, val: 0x75C794,
-        pin: 0x52F08F, pinHover: 0xFFC23D, instBg: 0x080E0B, instPlot: 0x050907, instTint: 0x42EB85,
-        instAlpha: (0.11, 0.24, 0.15), instText: 0xD6FCE0, instMuted: 0x70B88A,
-        pos: 0x47F08A, warn: 0xFAC742, danger: 0xFA6B66, cue: 0xFFC23D,
-        traces: [0x47F58F, 0xFFC747, 0x6BE6F5, 0xDB9EFA, 0xFA7A7A, 0xB3F566]
+    static let copper = make(
+        dark: true,
+        win: 0x211C19, side: 0x302824, canvas: 0x171310, elevated: 0x3B312C,
+        ink: 0xFFF1E5, secondary: 0xCAB5A6,
+        accent: 0xFFA975, count: 0x68DFDC, valid: 0xA2DE8D, invalid: 0xFF869D,
+        wire: 0xFFB88A, gridTint: 0xE6C2A8
     )
+
+    static let highContrast = make(
+        dark: true, highContrast: true,
+        win: 0x000000, side: 0x171717, canvas: 0x000000, elevated: 0x242424,
+        ink: 0xFFFFFF, secondary: 0xE1E1E1,
+        accent: 0xFFED00, count: 0x5FFFFF, valid: 0x73FF98, invalid: 0xFF9CB0,
+        wire: 0x5FFFFF
+    )
+}
+
+// MARK: - Shared Apple Studio Glass & Control Chrome (MacCad / MacPoly Family)
+
+struct StudioFloatModifier<S: InsettableShape>: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    let palette: StudioPalette
+    let shape: S
+    var elevated: Bool = true
+
+    func body(content: Content) -> some View {
+        let solid = reduceTransparency || contrast == .increased || palette.isHighContrast
+        content
+            .background(palette.sidebarBackground.opacity(solid ? 1.0 : 0.84), in: shape)
+            .background(.ultraThinMaterial, in: shape)
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: !palette.isDark
+                            ? [.white.opacity(0.9), .black.opacity(0.11)]
+                            : [.white.opacity(solid ? 0.55 : 0.18), .white.opacity(solid ? 0.55 : 0.04)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.8
+                )
+            }
+            .shadow(
+                color: .black.opacity(elevated ? (palette.isDark ? 0.34 : 0.12) : 0),
+                radius: elevated ? 14 : 0,
+                y: elevated ? 5 : 0
+            )
+    }
+}
+
+extension View {
+    func studioGlassCapsule(_ palette: StudioPalette, elevated: Bool = true) -> some View {
+        modifier(StudioFloatModifier(palette: palette, shape: Capsule(), elevated: elevated))
+    }
+
+    func studioGlassPanel(_ palette: StudioPalette, cornerRadius: CGFloat = 12, elevated: Bool = true) -> some View {
+        modifier(StudioFloatModifier(palette: palette, shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), elevated: elevated))
+    }
+}
+
+/// Square icon button matching MacPoly's `StudioDockIconButton` (solid accent fill when active, quiet hover otherwise).
+struct StudioIconButton: View {
+    let systemImage: String
+    let label: String
+    let palette: StudioPalette
+    var isActive: Bool = false
+    var size: CGFloat = 28
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: size * 0.46, weight: .medium))
+                .foregroundStyle(isActive ? palette.onAccent : Color.primary.opacity(isHovering ? 1.0 : 0.78))
+                .frame(width: size, height: size)
+                .background(
+                    isActive
+                        ? AnyShapeStyle(palette.accent)
+                        : AnyShapeStyle(Color.primary.opacity(isHovering ? 0.10 : 0)),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
+/// Toolbar pill button matching MacPoly's `StudioDirectorPillButton`.
+struct StudioToolbarPill: View {
+    let title: String
+    let systemImage: String
+    let palette: StudioPalette
+    var isActive: Bool = false
+    var isOn: Bool = false
+    var prominent: Bool = false
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        let filled = isActive || prominent
+        Button(action: action) {
+            HStack(spacing: 5.5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11.5, weight: .medium))
+                if !title.isEmpty {
+                    Text(title)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(filled ? palette.onAccent : Color.primary.opacity(isHovering ? 1.0 : 0.85))
+            .padding(.horizontal, title.isEmpty ? 7.5 : 9.5)
+            .frame(height: 27)
+            .background(
+                filled
+                    ? AnyShapeStyle(palette.accent)
+                    : AnyShapeStyle(Color.primary.opacity(isHovering ? 0.11 : 0.055)),
+                in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+            )
+            .overlay(alignment: .topTrailing) {
+                if isOn && !filled {
+                    Circle()
+                        .fill(palette.accent)
+                        .frame(width: 5.5, height: 5.5)
+                        .padding(3)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+    }
+}
+
+/// Crisp keyboard shortcut keycap matching MacPoly's `StudioKeycap`.
+struct StudioKeycap: View {
+    let key: String
+    init(_ key: String) { self.key = key }
+    var body: some View {
+        Text(key)
+            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .foregroundStyle(.primary.opacity(0.82))
+            .padding(.horizontal, 4.5)
+            .frame(minWidth: 17, minHeight: 17)
+            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+            )
+    }
 }
 
 enum EngineeringFormat {
@@ -334,7 +525,7 @@ extension Notification.Name {
     static let macELabAppearanceChanged = Notification.Name("MacELab.appearanceChanged")
 }
 
-// MARK: - Visual Theme Swatch & Popover Picker
+// MARK: - Visual Theme Swatch & Popover Picker (13 Shared MacCad / MacPoly Themes)
 
 struct ThemeSwatchChip: View {
     let theme: AppAppearance
@@ -345,50 +536,51 @@ struct ThemeSwatchChip: View {
                 StudioPalette.light.canvasBackground
                 StudioPalette.dark.canvasBackground
             }
-            .frame(width: 30, height: 20)
-            .clipShape(RoundedRectangle(cornerRadius: 5))
+            .frame(width: 28, height: 18)
+            .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 5)
-                    .stroke(Color.primary.opacity(0.22), lineWidth: 0.9)
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    .stroke(Color.primary.opacity(0.22), lineWidth: 0.8)
             )
         } else {
             let sw = theme.previewSwatches
             ZStack {
-                RoundedRectangle(cornerRadius: 5)
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
                     .fill(sw.canvas)
-                // Mini schematic wire + accent node preview
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     RoundedRectangle(cornerRadius: 1)
                         .fill(sw.wire)
-                        .frame(width: 11, height: 2.2)
+                        .frame(width: 10, height: 2.2)
                     Circle()
                         .fill(sw.accent)
-                        .frame(width: 6, height: 6)
+                        .frame(width: 5.5, height: 5.5)
                 }
             }
-            .frame(width: 30, height: 20)
+            .frame(width: 28, height: 18)
             .overlay(
-                RoundedRectangle(cornerRadius: 5)
-                    .stroke(sw.accent.opacity(0.55), lineWidth: 0.9)
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    .stroke(sw.accent.opacity(0.55), lineWidth: 0.8)
             )
         }
     }
 }
 
-/// Interactive visual Theme Picker grouped into Automatic, Light Themes (5), and Dark Themes (5).
+/// Compact 2-column visual Theme Picker matching the 13 shared MacCad & MacPoly themes.
 struct ThemePickerPopover: View {
     let selected: AppAppearance
     let palette: StudioPalette
     let onSelect: (AppAppearance) -> Void
 
+    private let columns = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Studio Themes")
-                    .font(.system(size: 13.5, weight: .bold))
+                Text("Workspace Theme")
+                    .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
                 Text(selected.label)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.accent)
             }
 
@@ -396,24 +588,24 @@ struct ThemePickerPopover: View {
 
             Divider()
 
-            sectionHeader("LIGHT THEMES", icon: "sun.max.fill")
-            VStack(spacing: 4) {
+            sectionHeader("LIGHT", icon: "sun.max.fill")
+            LazyVGrid(columns: columns, spacing: 5) {
                 ForEach(AppAppearance.lightThemes) { theme in
-                    themeRow(theme)
+                    themeCell(theme)
                 }
             }
 
             Divider()
 
-            sectionHeader("DARK THEMES", icon: "moon.stars.fill")
-            VStack(spacing: 4) {
+            sectionHeader("DARK", icon: "moon.stars.fill")
+            LazyVGrid(columns: columns, spacing: 5) {
                 ForEach(AppAppearance.darkThemes) { theme in
-                    themeRow(theme)
+                    themeCell(theme)
                 }
             }
         }
         .padding(14)
-        .frame(width: 292)
+        .frame(width: 318)
     }
 
     private func sectionHeader(_ title: String, icon: String) -> some View {
@@ -433,34 +625,63 @@ struct ThemePickerPopover: View {
         return Button {
             onSelect(theme)
         } label: {
-            HStack(spacing: 9) {
+            HStack(spacing: 8) {
                 ThemeSwatchChip(theme: theme)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(theme.label)
                         .font(.system(size: 12, weight: active ? .semibold : .medium))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
                     Text(theme.shortDescription)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 if active {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 13))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(palette.accent)
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(active ? palette.accentSoft : palette.surfaceSubtle.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
+            .padding(.vertical, 5.5)
+            .background(active ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .stroke(active ? palette.accent : Color.clear, lineWidth: 1)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private func themeCell(_ theme: AppAppearance) -> some View {
+        let active = selected == theme
+        return Button {
+            onSelect(theme)
+        } label: {
+            HStack(spacing: 7) {
+                ThemeSwatchChip(theme: theme)
+                Text(theme.label)
+                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if active {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(palette.accent)
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5.5)
+            .background(active ? palette.accentSoft : palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(active ? palette.accent : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(theme.shortDescription)
     }
 }

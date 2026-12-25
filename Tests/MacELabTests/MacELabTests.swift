@@ -2122,9 +2122,9 @@ final class MacELabTests: XCTestCase {
     }
 
     func testLightAndDarkStudioThemesCatalogAndResolution() {
-        XCTAssertEqual(AppAppearance.lightThemes.count, 5, "Should provide 5 curated Light themes")
-        XCTAssertEqual(AppAppearance.darkThemes.count, 5, "Should provide 5 curated Dark themes")
-        XCTAssertEqual(AppAppearance.allCases.count, 11, "System + 5 Light + 5 Dark = 11 appearance choices")
+        XCTAssertEqual(AppAppearance.lightThemes.count, 3, "Should provide 3 shared Light Studio themes (Light, Alabaster, Parchment)")
+        XCTAssertEqual(AppAppearance.darkThemes.count, 9, "Should provide 9 shared Dark Studio themes (Dark, Graphite, Midnight, Titanium, Carbon, Blueprint, Nord, Copper, High Contrast)")
+        XCTAssertEqual(AppAppearance.allCases.count, 13, "System + 3 Light + 9 Dark = 13 shared MacCad/MacPoly/MacELab appearance choices")
 
         for theme in AppAppearance.lightThemes {
             XCTAssertTrue(theme.isLightTheme)
@@ -2145,6 +2145,13 @@ final class MacELabTests: XCTestCase {
         XCTAssertNil(AppAppearance.system.preferredColorScheme)
         XCTAssertFalse(StudioPalette.resolve(.system, systemScheme: .light).isDark)
         XCTAssertTrue(StudioPalette.resolve(.system, systemScheme: .dark).isDark)
+
+        // Legacy theme preference migration
+        XCTAssertEqual(AppAppearance.fromSaved("apollo"), .dark)
+        XCTAssertEqual(AppAppearance.fromSaved("draftingPaper"), .parchment)
+        XCTAssertEqual(AppAppearance.fromSaved("blueprintDay"), .alabaster)
+        XCTAssertEqual(AppAppearance.fromSaved("phosphor"), .carbon)
+        XCTAssertEqual(AppAppearance.fromSaved(nil), .dark)
     }
 
     @MainActor

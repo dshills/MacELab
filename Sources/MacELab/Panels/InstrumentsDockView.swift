@@ -12,29 +12,39 @@ struct InstrumentsDockView: View {
                     ForEach(InstrumentTab.allCases) { tab in
                         let active = store.instrumentTab == tab
                         Button {
-                            store.instrumentTab = tab
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                store.instrumentTab = tab
+                            }
                         } label: {
                             HStack(spacing: 5) {
                                 Text(tab.rawValue)
-                                    .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
                                 if tab == .tests, let count = store.snapshot?.experimentChecks?.count, count > 0 {
                                     Text("\(count)")
                                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
-                                        .background(palette.accent.opacity(0.25), in: Capsule())
+                                        .background(
+                                            active ? palette.onAccent.opacity(0.22) : palette.accent.opacity(0.25),
+                                            in: Capsule()
+                                        )
                                 }
                             }
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(active ? palette.accent.opacity(0.22) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                            .foregroundStyle(active ? palette.accent : palette.instrumentMuted)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                active ? AnyShapeStyle(palette.accent) : AnyShapeStyle(Color.clear),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .foregroundStyle(active ? palette.onAccent : palette.instrumentMuted)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(3)
-                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                .padding(2.5)
+                .background(palette.instrumentPlotBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.instrumentBorder, lineWidth: 1))
 
                 Spacer()
 

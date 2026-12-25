@@ -6,26 +6,32 @@ struct InspectorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Segmented tab bar
+            // Segmented tab bar (solid-accent active pill on recessed track)
             HStack(spacing: 2) {
                 ForEach(InspectorTab.allCases) { tab in
                     let active = store.inspectorTab == tab
                     Button {
-                        store.inspectorTab = tab
+                        withAnimation(.easeInOut(duration: 0.12)) {
+                            store.inspectorTab = tab
+                        }
                     } label: {
                         Text(tab.rawValue)
-                            .font(.system(size: 12, weight: active ? .semibold : .medium))
+                            .font(.system(size: 11.5, weight: active ? .semibold : .medium))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(active ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-                            .foregroundStyle(active ? palette.accent : .secondary)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                active ? AnyShapeStyle(palette.accent) : AnyShapeStyle(Color.clear),
+                                in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            )
+                            .foregroundStyle(active ? palette.onAccent : Color.primary.opacity(0.75))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(4)
-            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.borderSubtle, lineWidth: 1))
+            .padding(3)
+            .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
 

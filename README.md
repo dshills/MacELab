@@ -44,7 +44,7 @@ Automatically converts any schematic into a realistic 400-tie or 830-tie solderl
 
 ### Built for macOS
 - **Multi-Tab & Multi-Window**: Open multiple circuits side-by-side in tabs (`⌘T`) or independent windows (`⌘⌥N`) backed by a single shared local engine.
-- **10 Light & Dark Themes**: Includes *Apollo Teal*, *Studio Light*, *Drafting Paper*, *Solarized Light*, *Blueprint Day*, *Sage Lab*, *Graphite Dark*, *Midnight Obsidian*, *Nordic Frost*, *CRT Phosphor*, and automatic *System* appearance.
+- **13 Shared Studio Themes**: Light (*Light*, *Alabaster*, *Parchment*), Dark (*Dark*, *Graphite*, *Midnight*, *Titanium*, *Carbon*, *Blueprint*, *Nord*, *Copper*, *High Contrast*), plus automatic *System* appearance — matching the shared MacCad & MacPoly Studio design language.
 - **Private Local Library & Local MCP**: Dedicated library in `~/Library/Application Support/MacELab` with checkpoints, Recovery History, reversible Trash, `.zip` backup, Spotlight **Command Palette (`⌘K`)**, and an opt-in **Local MCP Agent** bridge.
 
 ---
@@ -88,7 +88,7 @@ Complete user documentation lives in the [`./docs`](./docs) directory:
 
 | Guide | What You'll Learn |
 | :--- | :--- |
-| [**Getting Started & Workspace Basics**](./docs/getting-started.md) | Installation, window tour, tabs, split views, multi-window, Focus Mode, and all 10 Light/Dark themes |
+| [**Getting Started & Workspace Basics**](./docs/getting-started.md) | Installation, window tour, tabs, split views, multi-window, Focus Mode, and all 13 Light/Dark Studio themes |
 | [**Design From Goal: 25 Circuit Wizards**](./docs/design-from-goal-wizards.md) | Plain-English Goal Finder, all 25 circuit wizards, live predicted curves, Parts Bin stocking, and Re-Tune workflow |
 | [**Schematic Editor & Live Simulation**](./docs/schematic-and-simulation.md) | Drafting & wiring tools, interactive components, multi-sheet schematics, Circuit Explainer, and troubleshooting |
 | [**Virtual Bench Instruments**](./docs/virtual-bench-instruments.md) | Oscilloscope, Spectrum FFT + THD, Digital Logic Analyzer, Function Generator, Dual-Probe DMM, AC Bode Sweeps, and Monte Carlo |

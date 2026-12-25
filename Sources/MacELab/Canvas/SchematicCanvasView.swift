@@ -291,7 +291,7 @@ struct SchematicCanvasView: View {
     private var canvasToolbar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
-                // Mode segmented pills
+                // Mode segmented pills (solid-accent active tool on recessed track)
                 HStack(spacing: 2) {
                     toolButton(label: "Select", icon: "cursorarrow", active: store.activeTool == .select, shortcut: "V") {
                         store.activeTool = .select
@@ -310,9 +310,9 @@ struct SchematicCanvasView: View {
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(3)
-                .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+                .padding(2.5)
+                .background(palette.fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.borderSubtle, lineWidth: 1))
 
             Divider().frame(height: 18)
 
@@ -588,10 +588,9 @@ struct SchematicCanvasView: View {
         return Text(text)
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 11)
             .padding(.vertical, 5)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+            .studioGlassCapsule(palette, elevated: false)
     }
 
     private func zoomHUD(size: CGSize) -> some View {
@@ -624,24 +623,27 @@ struct SchematicCanvasView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+        .studioGlassCapsule(palette)
     }
 
     private func toolButton(label: String, icon: String, active: Bool, shortcut: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 11, weight: .semibold))
                 Text(label)
-                    .font(.system(size: 12, weight: active ? .semibold : .regular))
+                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
                     .lineLimit(1)
             }
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .background(active ? palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 6))
-            .foregroundStyle(active ? palette.accent : .primary)
+            .background(
+                active ? AnyShapeStyle(palette.accent) : AnyShapeStyle(.clear),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .foregroundStyle(active ? palette.onAccent : Color.primary.opacity(0.78))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("\(label) (\(shortcut))")

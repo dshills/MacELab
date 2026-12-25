@@ -316,16 +316,16 @@ final class WorkbenchStore: ObservableObject {
         self.engineManager = engineManager ?? EngineProcessManager()
         self.persistCookie = persistCookie
         self.ownsEngineLifecycle = ownsEngineLifecycle
-        let saved = UserDefaults.standard.string(forKey: "MacELab.appearance") ?? AppAppearance.apollo.rawValue
-        self.appearance = AppAppearance(rawValue: saved) ?? .apollo
+        let saved = UserDefaults.standard.string(forKey: "MacELab.appearance")
+        self.appearance = AppAppearance.fromSaved(saved)
         self.showLiveTelemetryBadges = UserDefaults.standard.bool(forKey: "MacELab.showLiveTelemetryBadges")
         self.appearanceObserver = NotificationCenter.default.addObserver(
             forName: .macELabAppearanceChanged,
             object: nil,
             queue: .main
         ) { [weak self] note in
-            guard let raw = note.userInfo?["appearance"] as? String,
-                  let next = AppAppearance(rawValue: raw) else { return }
+            guard let raw = note.userInfo?["appearance"] as? String else { return }
+            let next = AppAppearance.fromSaved(raw)
             Task { @MainActor [weak self] in
                 guard let self, self.appearance != next else { return }
                 self.appearance = next

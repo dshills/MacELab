@@ -146,7 +146,7 @@ struct CircuitDesignWizardSheet: View {
             HStack(spacing: 0) {
                 goalRail
                     .frame(width: 262)
-                    .background(palette.sidebarBackground.opacity(0.65))
+                    .background(palette.sidebarBackground)
 
                 Divider()
 
@@ -229,10 +229,18 @@ struct CircuitDesignWizardSheet: View {
                         Text(isBuilding ? "Building…" : (isRetune ? "Update Circuit" : "Build & Simulate"))
                             .font(.system(size: 12.5, weight: .semibold))
                     }
-                    .padding(.horizontal, 6)
+                    .foregroundStyle(palette.onAccent)
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .background(
+                        (isBuilding || bp.hasBlockingError || !store.isConnected)
+                            ? AnyShapeStyle(palette.accent.opacity(0.4))
+                            : AnyShapeStyle(palette.accent),
+                        in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(palette.accent)
+                .buttonStyle(.plain)
                 .disabled(isBuilding || bp.hasBlockingError || !store.isConnected)
                 .keyboardShortcut(.defaultAction)
             }
@@ -240,6 +248,8 @@ struct CircuitDesignWizardSheet: View {
             .padding(.vertical, 11)
             .background(palette.sidebarBackground)
         }
+        .tint(palette.accent)
+        .background(palette.windowBackground)
         .frame(width: 980, height: 700)
     }
 
