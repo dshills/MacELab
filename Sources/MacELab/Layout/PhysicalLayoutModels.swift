@@ -1059,6 +1059,126 @@ struct PCBVia: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+/// Interactive bench-probe Test Point (SMD copper pad or through-hole scope clip loop) tied to a net.
+enum PCBTestPointStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case smdPad = "SMD Pad"
+    case thtLoop = "THT Loop"
+    var id: String { rawValue }
+}
+
+struct PCBTestPoint: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    var label: String
+    var netID: String
+    var xMM: Double
+    var yMM: Double
+    var side: PCBBoardSide
+    var style: PCBTestPointStyle
+    var padDiameterMM: Double
+    var drillMM: Double
+
+    init(
+        id: String,
+        label: String,
+        netID: String,
+        xMM: Double,
+        yMM: Double,
+        side: PCBBoardSide = .front,
+        style: PCBTestPointStyle = .smdPad,
+        padDiameterMM: Double? = nil,
+        drillMM: Double? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.netID = netID
+        self.xMM = xMM
+        self.yMM = yMM
+        self.side = side
+        self.style = style
+        self.padDiameterMM = padDiameterMM ?? (style == .thtLoop ? 2.2 : 1.8)
+        self.drillMM = drillMM ?? (style == .thtLoop ? 1.0 : 0.0)
+    }
+}
+
+/// Custom user-placed board silkscreen text/notes (e.g., board title, Rev 1.0, "9V IN", polarity cues).
+struct PCBSilkText: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    var text: String
+    var xMM: Double
+    var yMM: Double
+    var side: PCBBoardSide
+    var fontSizeMM: Double
+    var rotationDeg: Int
+
+    init(
+        id: String,
+        text: String,
+        xMM: Double,
+        yMM: Double,
+        side: PCBBoardSide = .front,
+        fontSizeMM: Double = 1.6,
+        rotationDeg: Int = 0
+    ) {
+        self.id = id
+        self.text = text
+        self.xMM = xMM
+        self.yMM = yMM
+        self.side = side
+        self.fontSizeMM = fontSizeMM
+        self.rotationDeg = rotationDeg
+    }
+}
+
+/// Custom milled board interior cutout slot or board-edge notch (emitted on Edge.Cuts and checked by DRC).
+enum PCBBoardCutoutKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case slot = "Milled Slot"
+    case edgeNotch = "Edge Notch"
+    var id: String { rawValue }
+}
+
+struct PCBBoardCutout: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    var label: String
+    var kind: PCBBoardCutoutKind
+    var xMM: Double
+    var yMM: Double
+    var widthMM: Double
+    var heightMM: Double
+    var cornerRadiusMM: Double
+
+    init(
+        id: String,
+        label: String = "Slot",
+        kind: PCBBoardCutoutKind = .slot,
+        xMM: Double,
+        yMM: Double,
+        widthMM: Double = 10.0,
+        heightMM: Double = 4.0,
+        cornerRadiusMM: Double = 1.0
+    ) {
+        self.id = id
+        self.label = label
+        self.kind = kind
+        self.xMM = xMM
+        self.yMM = yMM
+        self.widthMM = max(1.5, widthMM)
+        self.heightMM = max(1.5, heightMM)
+        self.cornerRadiusMM = max(0.0, cornerRadiusMM)
+    }
+
+    var rectMM: CGRect {
+        CGRect(x: xMM - widthMM * 0.5, y: yMM - heightMM * 0.5, width: widthMM, height: heightMM)
+    }
+
+    /// Distance from point `pt` to this cutout rectangle (0 if inside).
+    func distanceToPoint(_ pt: PCBPointMM) -> Double {
+        let r = rectMM
+        let dx = max(r.minX - pt.x, 0.0, pt.x - r.maxX)
+        let dy = max(r.minY - pt.y, 0.0, pt.y - r.maxY)
+        return hypot(dx, dy)
+    }
+}
+
 struct PCBLayout: Codable, Equatable, Sendable {
     /// Incremented whenever the automated PCB placement/routing engine advances so stale auto-generated
     /// layouts saved by older builds upgrade automatically while preserving user-customized boards.
@@ -1079,6 +1199,9 @@ struct PCBLayout: Codable, Equatable, Sendable {
     var placements: [PCBPlacement] = []
     var traces: [PCBTrace] = []
     var vias: [PCBVia] = []
+    var testPoints: [PCBTestPoint] = []
+    var silkTexts: [PCBSilkText] = []
+    var boardCutouts: [PCBBoardCutout] = []
     var rooms: [PCBSubsystemRoom] = []
     var powerZones: [PCBPowerZone] = []
     var optimizationSummary: PCBOptimizationSummary? = nil
@@ -1105,6 +1228,9 @@ struct PCBLayout: Codable, Equatable, Sendable {
         placements = try c.decodeIfPresent([PCBPlacement].self, forKey: .placements) ?? []
         traces = try c.decodeIfPresent([PCBTrace].self, forKey: .traces) ?? []
         vias = try c.decodeIfPresent([PCBVia].self, forKey: .vias) ?? []
+        testPoints = try c.decodeIfPresent([PCBTestPoint].self, forKey: .testPoints) ?? []
+        silkTexts = try c.decodeIfPresent([PCBSilkText].self, forKey: .silkTexts) ?? []
+        boardCutouts = try c.decodeIfPresent([PCBBoardCutout].self, forKey: .boardCutouts) ?? []
         rooms = try c.decodeIfPresent([PCBSubsystemRoom].self, forKey: .rooms) ?? []
         powerZones = try c.decodeIfPresent([PCBPowerZone].self, forKey: .powerZones) ?? []
         optimizationSummary = try c.decodeIfPresent(PCBOptimizationSummary.self, forKey: .optimizationSummary)

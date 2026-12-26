@@ -438,6 +438,238 @@ struct PCBInspectorView: View {
             showGroundPourToggle: true,
             onStackupChanged: nil
         )
+
+        Divider().opacity(0.6)
+
+        handFinishingInspectorSection
+    }
+
+    @ViewBuilder
+    private var handFinishingInspectorSection: some View {
+        let layout = store.pcbLayout
+        let totalCount = layout.testPoints.count + layout.silkTexts.count + layout.boardCutouts.count
+
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                sectionTitle("HAND-FINISHING")
+                Spacer()
+                if totalCount > 0 {
+                    Text("\(totalCount)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(palette.accentSoft, in: Capsule())
+                        .foregroundStyle(palette.accent)
+                }
+            }
+
+            // Quick 1-click creation buttons
+            HStack(spacing: 5) {
+                Button {
+                    let gndNet = store.pcbAnalysis.netInfo.groundNetID ?? "GND"
+                    let idx = layout.testPoints.count + 1
+                    let x = max(7.0, min(layout.widthMM - 7.0, layout.widthMM - 9.0 - Double((idx - 1) % 4) * 5.0))
+                    let y = max(7.0, min(layout.heightMM - 7.0, 9.0))
+                    _ = store.addPCBTestPoint(
+                        netID: gndNet,
+                        label: gndNet == "GND" ? "GND\(idx == 1 ? "" : "\(idx)")" : "TP\(idx)",
+                        at: PCBPointMM(x: x, y: y),
+                        side: .front,
+                        style: .thtLoop
+                    )
+                    store.focusPCB(at: PCBPointMM(x: x, y: y))
+                } label: {
+                    Label("GND Loop", systemImage: "scope")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Add a through-hole GND probe loop for oscilloscope clip")
+
+                Button {
+                    let rawTitle = store.documentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let text = layout.silkTexts.isEmpty
+                        ? (rawTitle.isEmpty ? "MACELAB REV 1.0" : String(rawTitle.uppercased().prefix(18)))
+                        : "REV 1.\(layout.silkTexts.count)"
+                    let x = layout.widthMM * 0.5
+                    let y = max(4.0, min(layout.heightMM - 4.0, 4.5 + Double(layout.silkTexts.count % 3) * 3.0))
+                    store.addPCBSilkText(text: text, at: PCBPointMM(x: x, y: y), side: .front, fontSizeMM: 1.8)
+                    store.focusPCB(at: PCBPointMM(x: x, y: y))
+                } label: {
+                    Label("Silk Text", systemImage: "textformat")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Add custom silkscreen text on F.SilkS")
+
+                Button {
+                    let x = layout.widthMM * 0.5
+                    let y = max(8.0, min(layout.heightMM - 8.0, layout.heightMM - 8.5))
+                    store.addPCBBoardCutout(
+                        label: "Slot \(layout.boardCutouts.count + 1)",
+                        kind: .slot,
+                        at: PCBPointMM(x: x, y: y),
+                        widthMM: 10.0,
+                        heightMM: 3.5,
+                        cornerRadiusMM: 1.0
+                    )
+                    store.focusPCB(at: PCBPointMM(x: x, y: y))
+                } label: {
+                    Label("Slot", systemImage: "rectangle.dashed")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Add a milled Edge.Cuts cutout slot")
+            }
+
+            if totalCount == 0 {
+                Text("Use the canvas toolbar (Test Point, Silk Text, Cutout) or quick buttons above to add bench probe loops, board legends, or milled slots.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !layout.testPoints.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Test Points (\(layout.testPoints.count))")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(layout.testPoints) { tp in
+                        HStack(spacing: 6) {
+                            Button {
+                                store.highlightedNetID = tp.netID
+                                store.focusPCB(at: PCBPointMM(x: tp.xMM, y: tp.yMM))
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: tp.style == .thtLoop ? "circle.circle.fill" : "smallcircle.filled.circle")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(Color(red: 0.94, green: 0.78, blue: 0.28))
+                                    Text(tp.label)
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                    Text(tp.netID)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text(tp.style == .thtLoop ? "THT" : (tp.side == .front ? "F.SMD" : "B.SMD"))
+                                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                store.removePCBTestPoint(id: tp.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Delete test point \(tp.label)")
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 5))
+                    }
+                }
+            }
+
+            if !layout.silkTexts.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Silkscreen Text (\(layout.silkTexts.count))")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(layout.silkTexts) { st in
+                        HStack(spacing: 6) {
+                            Button {
+                                store.focusPCB(at: PCBPointMM(x: st.xMM, y: st.yMM))
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "textformat")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(palette.accent)
+                                    Text(st.text)
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text(st.side == .front ? "F.SilkS" : "B.SilkS")
+                                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                store.removePCBSilkText(id: st.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Delete silkscreen text")
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 5))
+                    }
+                }
+            }
+
+            if !layout.boardCutouts.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Board Cutouts (\(layout.boardCutouts.count))")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(layout.boardCutouts) { cut in
+                        HStack(spacing: 6) {
+                            Button {
+                                store.focusPCB(at: PCBPointMM(x: cut.xMM, y: cut.yMM))
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "rectangle.dashed")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(palette.warning)
+                                    Text(cut.label)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text(String(format: "%.1f×%.1f", cut.widthMM, cut.heightMM))
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                store.removePCBBoardCutout(id: cut.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Delete board cutout \(cut.label)")
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 5))
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Audit & DRC Tab

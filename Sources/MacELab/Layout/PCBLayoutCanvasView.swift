@@ -16,7 +16,15 @@ struct PCBLayoutCanvasView: View {
         case move
         case route
         case via
+        case testPoint
+        case silkText
+        case cutout
         case measure
+    }
+
+    private struct RouteSnapTarget {
+        let point: PCBPointMM
+        let isPadOrTP: Bool
     }
 
     @State private var activeTool: PCBTool = .move
@@ -42,6 +50,29 @@ struct PCBLayoutCanvasView: View {
     @State private var dragOrigMM = PCBPointMM(x: 0, y: 0)
     @State private var dragPreviewMM: PCBPointMM?
 
+    // Trace vertex/segment dragging state
+    @State private var draggingTraceVertexIdx: Int?
+    @State private var draggingTracePreviewPoints: [PCBPointMM]?
+
+    // Via / Test Point / Silkscreen Text / Board Cutout selection & drag states
+    @State private var selectedViaID: String?
+    @State private var draggingViaID: String?
+    @State private var dragViaPreviewMM: PCBPointMM?
+
+    @State private var selectedTestPointID: String?
+    @State private var draggingTestPointID: String?
+    @State private var dragTestPointPreviewMM: PCBPointMM?
+
+    @State private var selectedSilkTextID: String?
+    @State private var draggingSilkTextID: String?
+    @State private var dragSilkTextPreviewMM: PCBPointMM?
+
+    @State private var selectedCutoutID: String?
+    @State private var draggingCutoutID: String?
+    @State private var dragCutoutPreviewMM: PCBPointMM?
+    @State private var drawingCutoutStartMM: PCBPointMM?
+    @State private var drawingCutoutEndMM: PCBPointMM?
+
     // 45° interactive routing state
     @State private var routingNetID: String?
     @State private var routingPoints: [PCBPointMM] = []
@@ -64,6 +95,14 @@ struct PCBLayoutCanvasView: View {
     private var ratsnest: [PCBRatsnestLine] { store.pcbAnalysis.ratsnest }
     private var drcViolations: [PCBDrcViolation] { store.pcbAnalysis.drcViolations }
     private var physicsReport: PCBPhysicsReport { store.pcbAnalysis.physicsReport }
+
+    private func clearHandFinishingSelection() {
+        selectedTraceID = nil
+        selectedViaID = nil
+        selectedTestPointID = nil
+        selectedSilkTextID = nil
+        selectedCutoutID = nil
+    }
 
     private var activeRouteSegments: [PCBPointMM] {
         guard activeTool == .route, routingNetID != nil, let last = routingPoints.last else {
@@ -117,10 +156,11 @@ struct PCBLayoutCanvasView: View {
                     panMM: viewPanMM,
                     rulerInset: rulerThickness
                 )
-                let currentNetInfo = netInfo
-                let currentViolations = drcViolations
-                let currentPhysics = physicsReport
-                let snapPad = snappedSameNetPad()
+                let analysis = store.pcbAnalysis
+                let currentNetInfo = analysis.netInfo
+                let currentViolations = analysis.drcViolations
+                let currentPhysics = analysis.physicsReport
+                let snapTarget = snappedSameNetTarget()
                 let hasClash = activeRouteHasClash
 
                 ZStack {
@@ -137,6 +177,7 @@ struct PCBLayoutCanvasView: View {
                                 drawGroundPourWithThermals(in: &context, geom: geom, netInfo: currentNetInfo, report: currentPhysics)
                             }
                         }
+                        drawBoardCutouts(in: &context, geom: geom)
                         if !realisticPreview {
                             if visibility.subsystemRooms && !store.pcbLayout.rooms.isEmpty {
                                 drawSubsystemRooms(in: &context, geom: geom)
@@ -166,7 +207,10 @@ struct PCBLayoutCanvasView: View {
                             drawCopperLayer(.frontCopper, in: &context, geom: geom, netInfo: currentNetInfo)
                         }
                         drawVias(in: &context, geom: geom)
+                        drawTestPoints(in: &context, geom: geom)
                         drawFootprints(in: &context, geom: geom, netInfo: currentNetInfo)
+                        drawSilkTexts(in: &context, geom: geom)
+                        drawSelectedTraceHandles(in: &context, geom: geom)
                         if viewMode == .thermal {
                             drawThermalComponentBadges(in: &context, geom: geom, report: currentPhysics)
                         } else if viewMode == .emi {
@@ -177,7 +221,8 @@ struct PCBLayoutCanvasView: View {
                         if !realisticPreview && visibility.ratsnest {
                             drawRatsnest(in: &context, geom: geom)
                         }
-                        drawActiveRoutePreview(in: &context, geom: geom, snapPad: snapPad, hasClash: hasClash)
+                        drawActiveRoutePreview(in: &context, geom: geom, snapTarget: snapTarget, hasClash: hasClash)
+                        drawActiveCutoutPreview(in: &context, geom: geom)
                         drawDRCMarkers(in: &context, geom: geom, violations: currentViolations)
                         drawMeasureCaliper(in: &context, geom: geom)
                         drawDMMProbes(in: &context, geom: geom)
@@ -314,6 +359,18 @@ struct PCBLayoutCanvasView: View {
                             } else if let tid = selectedTraceID,
                                       let tr = store.pcbLayout.traces.first(where: { $0.id == tid }) {
                                 selectedTraceHUD(tr)
+                            } else if let vid = selectedViaID,
+                                      let via = store.pcbLayout.vias.first(where: { $0.id == vid }) {
+                                selectedViaHUD(via)
+                            } else if let tpid = selectedTestPointID,
+                                      let tp = store.pcbLayout.testPoints.first(where: { $0.id == tpid }) {
+                                selectedTestPointHUD(tp)
+                            } else if let sid = selectedSilkTextID,
+                                      let st = store.pcbLayout.silkTexts.first(where: { $0.id == sid }) {
+                                selectedSilkTextHUD(st)
+                            } else if let cid = selectedCutoutID,
+                                      let cut = store.pcbLayout.boardCutouts.first(where: { $0.id == cid }) {
+                                selectedCutoutHUD(cut)
                             } else if let ms = measureStartMM, let me = measureEndMM {
                                 measureReadoutHUD(from: ms, to: me)
                             }
@@ -372,19 +429,108 @@ struct PCBLayoutCanvasView: View {
             }
             store.zoomRequestDelta = 0
         }
+        .background(
+            PCBKeyShortcutCatcher { event in
+                handlePCBKeyDown(event)
+            }
+        )
+    }
+
+    private func handlePCBKeyDown(_ event: NSEvent) -> Bool {
+        guard store.isModeVisible(.pcb), store.activeModal == nil else { return false }
+        let mods = event.modifierFlags.intersection([.command, .option, .control])
+        guard mods.isEmpty else { return false }
+
+        switch event.keyCode {
+        case 53: // Escape
+            if routingNetID != nil {
+                routingNetID = nil
+                routingPoints = []
+                return true
+            }
+            if activeTool != .move {
+                activeTool = .move
+                return true
+            }
+            if selectedTraceID != nil || selectedViaID != nil || selectedTestPointID != nil || selectedSilkTextID != nil || selectedCutoutID != nil {
+                clearHandFinishingSelection()
+                return true
+            }
+            return false
+
+        case 51, 117: // Backspace / Forward Delete
+            if routingNetID != nil {
+                if routingPoints.count > 1 {
+                    routingPoints.removeLast()
+                } else {
+                    routingNetID = nil
+                    routingPoints = []
+                }
+                return true
+            }
+            if let tid = selectedTraceID {
+                store.removePCBTrace(id: tid); selectedTraceID = nil; return true
+            }
+            if let vid = selectedViaID {
+                store.removePCBVia(id: vid); selectedViaID = nil; return true
+            }
+            if let tpid = selectedTestPointID {
+                store.removePCBTestPoint(id: tpid); selectedTestPointID = nil; return true
+            }
+            if let sid = selectedSilkTextID {
+                store.removePCBSilkText(id: sid); selectedSilkTextID = nil; return true
+            }
+            if let cid = selectedCutoutID {
+                store.removePCBBoardCutout(id: cid); selectedCutoutID = nil; return true
+            }
+            return false
+
+        default:
+            break
+        }
+
+        guard let ch = event.charactersIgnoringModifiers?.lowercased() else { return false }
+        if routingNetID != nil {
+            if ch == "f" || ch == "/" {
+                miterHorizontalFirst.toggle()
+                return true
+            }
+            if ch == "v" {
+                dropViaAndFlipLayer()
+                return true
+            }
+        } else {
+            if ch == "x" {
+                activeTool = .route
+                clearHandFinishingSelection()
+                return true
+            }
+            if ch == "v" {
+                activeTool = .via
+                clearHandFinishingSelection()
+                return true
+            }
+        }
+        return false
     }
 
     private var statusHintText: String {
         switch activeTool {
         case .move:
-            return "Drag footprints · Click pad/trace to highlight net · Scroll to pan · ⌥-scroll or pinch to zoom"
+            return "Drag parts, vias, trace handles, test points, text or cutouts · Click trace to reshape · ⌥-scroll/pinch zoom"
         case .route:
             if let net = routingNetID {
-                return "Routing \(net) on \(activeLayer.rawValue) — right-click to flip 45° elbow · click destination pad"
+                return "Routing \(net) on \(activeLayer.rawValue) — right-click/F flips 45° · V drops via · ⌫ undoes bend · snaps to pads & same-net traces"
             }
-            return "Click any pad to start a 45° copper trace"
+            return "Click any pad, test point, via, or trace to start a 45° copper trace"
         case .via:
-            return "Click board to place a plated through-hole via (\(String(format: "%.2f", store.pcbLayout.designRules.minViaDrillMM)) mm drill)"
+            return "Click board or trace to place a plated through-hole via (\(String(format: "%.2f", store.pcbLayout.designRules.minViaDrillMM)) mm drill)"
+        case .testPoint:
+            return "Click any pad, trace, or board spot to drop a probe Test Point (TP1, TP2, GND)"
+        case .silkText:
+            return "Click anywhere on the board to place custom Front/Back silkscreen text or labels"
+        case .cutout:
+            return "Drag (or click) on the board to cut a milled slot or board-edge notch (Edge.Cuts)"
         case .measure:
             return "Click and drag between any two points or pads to measure mm, mil & angle"
         }
@@ -435,15 +581,32 @@ struct PCBLayoutCanvasView: View {
                     }
                     pcbToolBtn("Trace", icon: "point.topleft.down.to.point.bottomright.curvepath", active: activeTool == .route, compact: compactTools) {
                         activeTool = .route
-                        selectedTraceID = nil
+                        clearHandFinishingSelection()
                     }
                     pcbToolBtn("Via", icon: "circle.circle", active: activeTool == .via, compact: compactTools) {
                         activeTool = .via
                         routingNetID = nil; routingPoints = []
+                        clearHandFinishingSelection()
+                    }
+                    pcbToolBtn("Test Pt", icon: "target", active: activeTool == .testPoint, compact: compactTools) {
+                        activeTool = .testPoint
+                        routingNetID = nil; routingPoints = []
+                        clearHandFinishingSelection()
+                    }
+                    pcbToolBtn("Text", icon: "textformat", active: activeTool == .silkText, compact: compactTools) {
+                        activeTool = .silkText
+                        routingNetID = nil; routingPoints = []
+                        clearHandFinishingSelection()
+                    }
+                    pcbToolBtn("Cutout", icon: "rectangle.dashed", active: activeTool == .cutout, compact: compactTools) {
+                        activeTool = .cutout
+                        routingNetID = nil; routingPoints = []
+                        clearHandFinishingSelection()
                     }
                     pcbToolBtn("Measure", icon: "ruler", active: activeTool == .measure, compact: compactTools) {
                         activeTool = .measure
                         routingNetID = nil; routingPoints = []
+                        clearHandFinishingSelection()
                     }
                 }
                 .padding(2.5)
@@ -1008,6 +1171,18 @@ struct PCBLayoutCanvasView: View {
                 .padding(.vertical, 4)
                 .background(.ultraThinMaterial, in: Capsule())
 
+            if routingPoints.count > 1 {
+                Button {
+                    routingPoints.removeLast()
+                } label: {
+                    Image(systemName: "delete.left")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Undo last bend (⌫)")
+            }
+
             Button {
                 miterHorizontalFirst.toggle()
             } label: {
@@ -1020,7 +1195,7 @@ struct PCBLayoutCanvasView: View {
             Button {
                 dropViaAndFlipLayer()
             } label: {
-                Label("Via → \(activeLayer == .frontCopper ? "B.Cu" : "F.Cu")", systemImage: "arrow.triangle.2.circlepath.circle")
+                Label("Via → \(nextViaLayer().rawValue)", systemImage: "arrow.triangle.2.circlepath.circle")
                     .font(.system(size: 11, weight: .semibold))
             }
             .buttonStyle(.borderedProminent)
@@ -1043,24 +1218,246 @@ struct PCBLayoutCanvasView: View {
     }
 
     private func selectedTraceHUD(_ tr: PCBTrace) -> some View {
-        HStack(spacing: 8) {
-            Text("\(tr.id) · \(tr.layer.rawValue) · \(String(format: "%.2f mm × %.1f mm", tr.widthMM, tr.lengthMM))")
+        HStack(spacing: 6) {
+            Text("\(tr.id) · \(tr.netID) · \(String(format: "%.1f mm", tr.lengthMM))")
                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(.ultraThinMaterial, in: Capsule())
+
+            Menu {
+                ForEach([0.20, 0.25, 0.35, 0.50, 0.65, 1.00, 1.50], id: \.self) { w in
+                    Button(String(format: "%.2f mm", w)) {
+                        store.updatePCBTrace(id: tr.id, widthMM: w)
+                    }
+                }
+            } label: {
+                Text(String(format: "%.2f mm", tr.widthMM))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
+            .fixedSize()
+            .help("Change trace copper width")
+
+            Menu {
+                ForEach(availableRoutingLayers, id: \.self) { layer in
+                    Button {
+                        store.updatePCBTrace(id: tr.id, layer: layer)
+                    } label: {
+                        Label(layer.displayName, systemImage: tr.layer == layer ? "checkmark" : "")
+                    }
+                }
+            } label: {
+                Text(tr.layer.rawValue)
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
+            .fixedSize()
+            .help("Move trace to another copper layer")
+
+            if tr.points.count >= 3, let first = tr.points.first, let last = tr.points.last {
+                Button {
+                    let candH = PCB45Miter.segments(from: first, to: last, horizontalFirst: true)
+                    let candV = PCB45Miter.segments(from: first, to: last, horizontalFirst: false)
+                    let chosen: [PCBPointMM] = !PCB45Miter.hasClearanceConflict(points: candH, layer: tr.layer, widthMM: tr.widthMM, netID: tr.netID, layout: store.pcbLayout, snapshot: store.snapshot)
+                        ? candH
+                        : candV
+                    store.updatePCBTrace(id: tr.id, points: chosen)
+                } label: {
+                    Label("45°", systemImage: "wand.and.stars")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Straighten trace into a clean 45° miter")
+            }
 
             Button(role: .destructive) {
                 store.removePCBTrace(id: tr.id)
                 selectedTraceID = nil
             } label: {
-                Label("Delete Trace", systemImage: "trash")
+                Image(systemName: "trash")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(palette.danger)
+            .controlSize(.small)
+            .help("Delete selected trace (⌫)")
+        }
+    }
+
+    private func selectedViaHUD(_ via: PCBVia) -> some View {
+        HStack(spacing: 7) {
+            Text("\(via.id) · Net \(via.netID) · Ø\(String(format: "%.2f", via.drillMM)) mm")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.ultraThinMaterial, in: Capsule())
+
+            Button(role: .destructive) {
+                store.removePCBVia(id: via.id)
+                selectedViaID = nil
+            } label: {
+                Label("Delete Via", systemImage: "trash")
                     .font(.system(size: 11, weight: .semibold))
             }
             .buttonStyle(.borderedProminent)
             .tint(palette.danger)
             .controlSize(.small)
         }
+    }
+
+    private func selectedTestPointHUD(_ tp: PCBTestPoint) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "target")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(Color(red: 0.94, green: 0.78, blue: 0.30))
+
+            TextField("Label", text: Binding(
+                get: { tp.label },
+                set: { store.updatePCBTestPoint(id: tp.id, label: $0) }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+            .frame(width: 96)
+
+            Picker("Style", selection: Binding(
+                get: { tp.style },
+                set: { store.updatePCBTestPoint(id: tp.id, style: $0) }
+            )) {
+                Text("SMD").tag(PCBTestPointStyle.smdPad)
+                Text("Loop").tag(PCBTestPointStyle.thtLoop)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.mini)
+            .frame(width: 92)
+
+            Button(tp.side == .front ? "Top" : "Bot") {
+                store.updatePCBTestPoint(id: tp.id, side: tp.side == .front ? .back : .front)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button(role: .destructive) {
+                store.removePCBTestPoint(id: tp.id)
+                selectedTestPointID = nil
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(palette.danger)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .studioGlassCapsule(palette)
+    }
+
+    private func selectedSilkTextHUD(_ st: PCBSilkText) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "textformat")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(palette.accent)
+
+            TextField("Silkscreen Text", text: Binding(
+                get: { st.text },
+                set: { store.updatePCBSilkText(id: st.id, text: $0) }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .frame(width: 124)
+
+            Stepper(value: Binding(
+                get: { st.fontSizeMM },
+                set: { store.updatePCBSilkText(id: st.id, fontSizeMM: $0) }
+            ), in: 0.8...5.0, step: 0.2) {
+                Text(String(format: "%.1fmm", st.fontSizeMM))
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            }
+            .controlSize(.mini)
+
+            Button {
+                store.updatePCBSilkText(id: st.id, rotationDeg: (st.rotationDeg + 90) % 360)
+            } label: {
+                Image(systemName: "rotate.right")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Rotate 90°")
+
+            Button(st.side == .front ? "F.SilkS" : "B.SilkS") {
+                store.updatePCBSilkText(id: st.id, side: st.side == .front ? .back : .front)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button(role: .destructive) {
+                store.removePCBSilkText(id: st.id)
+                selectedSilkTextID = nil
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(palette.danger)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .studioGlassCapsule(palette)
+    }
+
+    private func selectedCutoutHUD(_ cut: PCBBoardCutout) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "rectangle.dashed")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(Color(red: 0.96, green: 0.80, blue: 0.25))
+
+            Picker("Kind", selection: Binding(
+                get: { cut.kind },
+                set: { store.updatePCBBoardCutout(id: cut.id, kind: $0) }
+            )) {
+                Text("Slot").tag(PCBBoardCutoutKind.slot)
+                Text("Notch").tag(PCBBoardCutoutKind.edgeNotch)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.mini)
+            .frame(width: 96)
+
+            Stepper(value: Binding(
+                get: { cut.widthMM },
+                set: { store.updatePCBBoardCutout(id: cut.id, widthMM: $0) }
+            ), in: 1.5...80.0, step: 1.0) {
+                Text(String(format: "W%.0f", cut.widthMM))
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            }
+            .controlSize(.mini)
+
+            Stepper(value: Binding(
+                get: { cut.heightMM },
+                set: { store.updatePCBBoardCutout(id: cut.id, heightMM: $0) }
+            ), in: 1.5...80.0, step: 1.0) {
+                Text(String(format: "H%.0f", cut.heightMM))
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            }
+            .controlSize(.mini)
+
+            Button(role: .destructive) {
+                store.removePCBBoardCutout(id: cut.id)
+                selectedCutoutID = nil
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(palette.danger)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .studioGlassCapsule(palette)
     }
 
     private func measureReadoutHUD(from a: PCBPointMM, to b: PCBPointMM) -> some View {
@@ -1323,17 +1720,106 @@ struct PCBLayoutCanvasView: View {
                     return
                 }
 
+                if activeTool == .cutout {
+                    let g = store.pcbLayout.gridMM
+                    let startPt = geom.screenToMM(value.startLocation)
+                    if drawingCutoutStartMM == nil {
+                        drawingCutoutStartMM = PCBPointMM(
+                            x: max(0, min(store.pcbLayout.widthMM, PCBAutoLayoutEngine.snapToGrid(startPt.x, grid: g))),
+                            y: max(0, min(store.pcbLayout.heightMM, PCBAutoLayoutEngine.snapToGrid(startPt.y, grid: g)))
+                        )
+                    }
+                    drawingCutoutEndMM = PCBPointMM(
+                        x: max(0, min(store.pcbLayout.widthMM, PCBAutoLayoutEngine.snapToGrid(ptMM.x, grid: g))),
+                        y: max(0, min(store.pcbLayout.heightMM, PCBAutoLayoutEngine.snapToGrid(ptMM.y, grid: g)))
+                    )
+                    return
+                }
+
                 guard activeTool == .move else { return }
                 let moved = hypot(value.translation.width, value.translation.height)
                 if moved > 3 {
-                    if draggingPartID == nil, let pl = hitTestFootprint(at: geom.screenToMM(value.startLocation)) {
-                        draggingPartID = pl.componentID
-                        dragStartMM = geom.screenToMM(value.startLocation)
-                        dragOrigMM = PCBPointMM(x: pl.xMM, y: pl.yMM)
-                        store.selectObject(pl.componentID)
+                    let startPt = geom.screenToMM(value.startLocation)
+                    let grid = store.pcbLayout.gridMM
+                    let anyDragActive = draggingPartID != nil || draggingTraceVertexIdx != nil || draggingViaID != nil
+                        || draggingTestPointID != nil || draggingSilkTextID != nil || draggingCutoutID != nil
+
+                    if !anyDragActive {
+                        // 1. Selected trace vertex or midpoint bend handle
+                        if let tid = selectedTraceID,
+                           let tr = store.pcbLayout.traces.first(where: { $0.id == tid }),
+                           let handle = hitTestTraceHandle(trace: tr, at: startPt) {
+                            if handle.isMidpoint {
+                                var pts = tr.points
+                                pts.insert(handle.point, at: handle.index + 1)
+                                draggingTracePreviewPoints = pts
+                                draggingTraceVertexIdx = handle.index + 1
+                            } else {
+                                draggingTracePreviewPoints = tr.points
+                                draggingTraceVertexIdx = handle.index
+                            }
+                        } else if let tp = hitTestTestPoint(at: startPt) {
+                            draggingTestPointID = tp.id
+                            selectedTestPointID = tp.id
+                            dragStartMM = startPt
+                            dragOrigMM = PCBPointMM(x: tp.xMM, y: tp.yMM)
+                        } else if let st = hitTestSilkText(at: startPt) {
+                            draggingSilkTextID = st.id
+                            selectedSilkTextID = st.id
+                            dragStartMM = startPt
+                            dragOrigMM = PCBPointMM(x: st.xMM, y: st.yMM)
+                        } else if let cut = hitTestBoardCutout(at: startPt) {
+                            draggingCutoutID = cut.id
+                            selectedCutoutID = cut.id
+                            dragStartMM = startPt
+                            dragOrigMM = PCBPointMM(x: cut.xMM, y: cut.yMM)
+                        } else if let via = hitTestVia(at: startPt) {
+                            draggingViaID = via.id
+                            selectedViaID = via.id
+                            dragStartMM = startPt
+                            dragOrigMM = PCBPointMM(x: via.xMM, y: via.yMM)
+                        } else if let pl = hitTestFootprint(at: startPt) {
+                            draggingPartID = pl.componentID
+                            dragStartMM = startPt
+                            dragOrigMM = PCBPointMM(x: pl.xMM, y: pl.yMM)
+                            store.selectObject(pl.componentID)
+                        }
                     }
-                    if draggingPartID != nil {
-                        let grid = store.pcbLayout.gridMM
+
+                    if let vIdx = draggingTraceVertexIdx, var pts = draggingTracePreviewPoints, vIdx < pts.count {
+                        let nx = max(1.0, min(store.pcbLayout.widthMM - 1.0, PCBAutoLayoutEngine.snapToGrid(ptMM.x, grid: grid)))
+                        let ny = max(1.0, min(store.pcbLayout.heightMM - 1.0, PCBAutoLayoutEngine.snapToGrid(ptMM.y, grid: grid)))
+                        pts[vIdx] = PCBPointMM(x: nx, y: ny)
+                        draggingTracePreviewPoints = pts
+                    } else if draggingTestPointID != nil {
+                        let nx = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.x + (ptMM.x - dragStartMM.x), grid: grid)
+                        let ny = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.y + (ptMM.y - dragStartMM.y), grid: grid)
+                        dragTestPointPreviewMM = PCBPointMM(
+                            x: max(1.5, min(store.pcbLayout.widthMM - 1.5, nx)),
+                            y: max(1.5, min(store.pcbLayout.heightMM - 1.5, ny))
+                        )
+                    } else if draggingSilkTextID != nil {
+                        let nx = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.x + (ptMM.x - dragStartMM.x), grid: grid * 0.5)
+                        let ny = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.y + (ptMM.y - dragStartMM.y), grid: grid * 0.5)
+                        dragSilkTextPreviewMM = PCBPointMM(
+                            x: max(1.5, min(store.pcbLayout.widthMM - 1.5, nx)),
+                            y: max(1.5, min(store.pcbLayout.heightMM - 1.5, ny))
+                        )
+                    } else if draggingCutoutID != nil {
+                        let nx = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.x + (ptMM.x - dragStartMM.x), grid: grid)
+                        let ny = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.y + (ptMM.y - dragStartMM.y), grid: grid)
+                        dragCutoutPreviewMM = PCBPointMM(
+                            x: max(0.0, min(store.pcbLayout.widthMM, nx)),
+                            y: max(0.0, min(store.pcbLayout.heightMM, ny))
+                        )
+                    } else if draggingViaID != nil {
+                        let nx = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.x + (ptMM.x - dragStartMM.x), grid: grid)
+                        let ny = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.y + (ptMM.y - dragStartMM.y), grid: grid)
+                        dragViaPreviewMM = PCBPointMM(
+                            x: max(1.5, min(store.pcbLayout.widthMM - 1.5, nx)),
+                            y: max(1.5, min(store.pcbLayout.heightMM - 1.5, ny))
+                        )
+                    } else if draggingPartID != nil {
                         let nx = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.x + (ptMM.x - dragStartMM.x), grid: grid)
                         let ny = PCBAutoLayoutEngine.snapToGrid(dragOrigMM.y + (ptMM.y - dragStartMM.y), grid: grid)
                         dragPreviewMM = PCBPointMM(
@@ -1356,11 +1842,76 @@ struct PCBLayoutCanvasView: View {
                     return
                 }
 
+                if activeTool == .cutout {
+                    defer {
+                        drawingCutoutStartMM = nil
+                        drawingCutoutEndMM = nil
+                    }
+                    guard endMM.x >= -2, endMM.x <= store.pcbLayout.widthMM + 2,
+                          endMM.y >= -2, endMM.y <= store.pcbLayout.heightMM + 2 else { return }
+                    let g = store.pcbLayout.gridMM
+                    let cx: Double, cy: Double, w: Double, h: Double
+                    if let a = drawingCutoutStartMM, let b = drawingCutoutEndMM, moved > 6 {
+                        cx = (a.x + b.x) * 0.5
+                        cy = (a.y + b.y) * 0.5
+                        w = max(2.0, abs(b.x - a.x))
+                        h = max(2.0, abs(b.y - a.y))
+                    } else {
+                        cx = max(5.0, min(store.pcbLayout.widthMM - 5.0, PCBAutoLayoutEngine.snapToGrid(endMM.x, grid: g)))
+                        cy = max(3.0, min(store.pcbLayout.heightMM - 3.0, PCBAutoLayoutEngine.snapToGrid(endMM.y, grid: g)))
+                        w = 10.0; h = 4.0
+                    }
+                    let touchesEdge = (cx - w * 0.5 <= 0.6) || (cx + w * 0.5 >= store.pcbLayout.widthMM - 0.6)
+                        || (cy - h * 0.5 <= 0.6) || (cy + h * 0.5 >= store.pcbLayout.heightMM - 0.6)
+                    let cut = store.addPCBBoardCutout(
+                        label: touchesEdge ? "Edge Notch" : "Milled Slot",
+                        kind: touchesEdge ? .edgeNotch : .slot,
+                        at: PCBPointMM(x: cx, y: cy),
+                        widthMM: w,
+                        heightMM: h,
+                        cornerRadiusMM: touchesEdge ? 0.5 : min(1.0, min(w, h) * 0.35)
+                    )
+                    clearHandFinishingSelection()
+                    selectedCutoutID = cut.id
+                    activeTool = .move
+                    return
+                }
+
                 defer {
                     draggingPartID = nil
                     dragPreviewMM = nil
+                    draggingTraceVertexIdx = nil
+                    draggingTracePreviewPoints = nil
+                    draggingViaID = nil
+                    dragViaPreviewMM = nil
+                    draggingTestPointID = nil
+                    dragTestPointPreviewMM = nil
+                    draggingSilkTextID = nil
+                    dragSilkTextPreviewMM = nil
+                    draggingCutoutID = nil
+                    dragCutoutPreviewMM = nil
                 }
 
+                if let tid = selectedTraceID, draggingTraceVertexIdx != nil, let pts = draggingTracePreviewPoints {
+                    store.updatePCBTrace(id: tid, points: pts)
+                    return
+                }
+                if let tpid = draggingTestPointID, let target = dragTestPointPreviewMM {
+                    store.updatePCBTestPoint(id: tpid, point: target)
+                    return
+                }
+                if let sid = draggingSilkTextID, let target = dragSilkTextPreviewMM {
+                    store.updatePCBSilkText(id: sid, point: target)
+                    return
+                }
+                if let cid = draggingCutoutID, let target = dragCutoutPreviewMM {
+                    store.updatePCBBoardCutout(id: cid, point: target)
+                    return
+                }
+                if let vid = draggingViaID, let target = dragViaPreviewMM {
+                    store.movePCBVia(id: vid, to: target)
+                    return
+                }
                 if let dragID = draggingPartID, let target = dragPreviewMM {
                     store.movePCBPart(componentID: dragID, to: target)
                     return
@@ -1369,7 +1920,17 @@ struct PCBLayoutCanvasView: View {
                 guard moved <= 5 else { return }
 
                 if store.dmmEnabled {
-                    if let pad = hitTestPad(at: endMM) {
+                    if let tp = hitTestTestPoint(at: endMM) {
+                        let term = netInfo.netToTerminals[tp.netID]?.first
+                        store.placeDMMProbe(DMMProbeTarget(
+                            source: .pcbPad(componentID: tp.id, terminal: tp.label, ptMM: PCBPointMM(x: tp.xMM, y: tp.yMM)),
+                            label: tp.label,
+                            netID: tp.netID,
+                            terminalRef: term,
+                            breadboardStripID: nil
+                        ))
+                        return
+                    } else if let pad = hitTestPad(at: endMM) {
                         let termRef = "\(pad.componentID).\(pad.terminalName)"
                         store.placeDMMProbe(DMMProbeTarget(
                             source: .pcbPad(componentID: pad.componentID, terminal: termRef, ptMM: pad.point),
@@ -1403,13 +1964,75 @@ struct PCBLayoutCanvasView: View {
                         x: PCBAutoLayoutEngine.snapToGrid(clampedX, grid: store.pcbLayout.gridMM),
                         y: PCBAutoLayoutEngine.snapToGrid(clampedY, grid: store.pcbLayout.gridMM)
                     )
-                    store.addPCBVia(netID: routingNetID ?? highlightedNetID ?? netInfo.groundNetID ?? "GND", at: snapped)
+                    let inferredNet = hitTestPad(at: endMM)?.netID
+                        ?? hitTestTrace(at: endMM)?.netID
+                        ?? hitTestTestPoint(at: endMM)?.netID
+                        ?? routingNetID
+                        ?? highlightedNetID
+                        ?? netInfo.groundNetID
+                        ?? "GND"
+                    store.addPCBVia(netID: inferredNet, at: snapped)
+
+                case .testPoint:
+                    guard endMM.x >= 0, endMM.x <= store.pcbLayout.widthMM,
+                          endMM.y >= 0, endMM.y <= store.pcbLayout.heightMM else { break }
+                    let margin = max(store.pcbLayout.designRules.edgeClearanceMM + 0.8, 1.8)
+                    let clampedX = min(max(endMM.x, margin), max(margin, store.pcbLayout.widthMM - margin))
+                    let clampedY = min(max(endMM.y, margin), max(margin, store.pcbLayout.heightMM - margin))
+                    let snapped = PCBPointMM(
+                        x: PCBAutoLayoutEngine.snapToGrid(clampedX, grid: store.pcbLayout.gridMM),
+                        y: PCBAutoLayoutEngine.snapToGrid(clampedY, grid: store.pcbLayout.gridMM)
+                    )
+                    let inferredNet = hitTestPad(at: endMM)?.netID
+                        ?? hitTestTrace(at: endMM)?.netID
+                        ?? hitTestVia(at: endMM)?.netID
+                        ?? highlightedNetID
+                        ?? netInfo.groundNetID
+                        ?? "GND"
+                    let style: PCBTestPointStyle = inferredNet == netInfo.groundNetID ? .thtLoop : .smdPad
+                    let side: PCBBoardSide = activeLayer == .backCopper ? .back : .front
+                    let tp = store.addPCBTestPoint(netID: inferredNet, at: snapped, side: side, style: style)
+                    clearHandFinishingSelection()
+                    selectedTestPointID = tp.id
+                    highlightedNetID = tp.netID
+
+                case .silkText:
+                    guard endMM.x >= 0, endMM.x <= store.pcbLayout.widthMM,
+                          endMM.y >= 0, endMM.y <= store.pcbLayout.heightMM else { break }
+                    let snapped = PCBPointMM(
+                        x: max(3.0, min(store.pcbLayout.widthMM - 3.0, PCBAutoLayoutEngine.snapToGrid(endMM.x, grid: store.pcbLayout.gridMM))),
+                        y: max(3.0, min(store.pcbLayout.heightMM - 3.0, PCBAutoLayoutEngine.snapToGrid(endMM.y, grid: store.pcbLayout.gridMM)))
+                    )
+                    let side: PCBBoardSide = activeLayer == .backCopper ? .back : .front
+                    let defaultLabel = store.pcbLayout.silkTexts.isEmpty ? "\(store.documentTitle) Rev 1.0" : "LABEL"
+                    let st = store.addPCBSilkText(text: defaultLabel, at: snapped, side: side)
+                    clearHandFinishingSelection()
+                    selectedSilkTextID = st.id
+                    activeTool = .move
 
                 case .route:
                     let hitPad = hitTestPad(at: endMM)
+                    let hitTP = hitTestTestPoint(at: endMM)
+                    let hitVia = hitTestVia(at: endMM)
+                    let hitTrace = hitTestTrace(at: endMM)
                     if let net = routingNetID, let last = routingPoints.last {
                         if let pad = hitPad, pad.netID == net || pad.netID == nil {
                             let miter = PCB45Miter.segments(from: last, to: pad.point, horizontalFirst: miterHorizontalFirst)
+                            routingPoints.append(contentsOf: miter.dropFirst())
+                            finishCurrentRoute()
+                        } else if let tp = hitTP, tp.netID == net {
+                            let pt = PCBPointMM(x: tp.xMM, y: tp.yMM)
+                            let miter = PCB45Miter.segments(from: last, to: pt, horizontalFirst: miterHorizontalFirst)
+                            routingPoints.append(contentsOf: miter.dropFirst())
+                            finishCurrentRoute()
+                        } else if let via = hitVia, via.netID == net {
+                            let pt = PCBPointMM(x: via.xMM, y: via.yMM)
+                            let miter = PCB45Miter.segments(from: last, to: pt, horizontalFirst: miterHorizontalFirst)
+                            routingPoints.append(contentsOf: miter.dropFirst())
+                            finishCurrentRoute()
+                        } else if let tr = hitTrace, tr.netID == net, tr.layer == activeLayer,
+                                  let proj = nearestPointOnTrace(tr, to: endMM) {
+                            let miter = PCB45Miter.segments(from: last, to: proj, horizontalFirst: miterHorizontalFirst)
                             routingPoints.append(contentsOf: miter.dropFirst())
                             finishCurrentRoute()
                         } else {
@@ -1425,35 +2048,68 @@ struct PCBLayoutCanvasView: View {
                         routingNetID = net
                         highlightedNetID = net
                         routingPoints = [pad.point]
+                    } else if let tp = hitTP {
+                        routingNetID = tp.netID
+                        highlightedNetID = tp.netID
+                        routingPoints = [PCBPointMM(x: tp.xMM, y: tp.yMM)]
+                    } else if let via = hitVia {
+                        routingNetID = via.netID
+                        highlightedNetID = via.netID
+                        routingPoints = [PCBPointMM(x: via.xMM, y: via.yMM)]
+                    } else if let tr = hitTrace, let proj = nearestPointOnTrace(tr, to: endMM) {
+                        routingNetID = tr.netID
+                        highlightedNetID = tr.netID
+                        activeLayer = tr.layer
+                        routingPoints = [proj]
                     }
 
                 case .move:
-                    if let pad = hitTestPad(at: endMM), let net = pad.netID {
+                    if let tp = hitTestTestPoint(at: endMM) {
+                        clearHandFinishingSelection()
+                        selectedTestPointID = tp.id
+                        highlightedNetID = tp.netID
+                    } else if let st = hitTestSilkText(at: endMM) {
+                        clearHandFinishingSelection()
+                        selectedSilkTextID = st.id
+                    } else if let pad = hitTestPad(at: endMM), let net = pad.netID {
                         highlightedNetID = (highlightedNetID == net) ? nil : net
-                        selectedTraceID = nil
+                        clearHandFinishingSelection()
                         if let pl = hitTestFootprint(at: endMM) {
                             store.selectObject(pl.componentID)
                         }
                     } else if let pl = hitTestFootprint(at: endMM) {
-                        selectedTraceID = nil
+                        clearHandFinishingSelection()
                         store.selectObject(pl.componentID)
                     } else if let tr = hitTestTrace(at: endMM) {
+                        clearHandFinishingSelection()
                         selectedTraceID = tr.id
                         highlightedNetID = tr.netID
                     } else if let via = hitTestVia(at: endMM) {
-                        selectedTraceID = nil
+                        clearHandFinishingSelection()
+                        selectedViaID = via.id
                         highlightedNetID = via.netID
+                    } else if let cut = hitTestBoardCutout(at: endMM) {
+                        clearHandFinishingSelection()
+                        selectedCutoutID = cut.id
                     } else {
-                        selectedTraceID = nil
+                        clearHandFinishingSelection()
                         highlightedNetID = nil
                         focusedDRCLocation = nil
                         store.selectObject("")
                     }
 
-                case .measure:
+                case .cutout, .measure:
                     break
                 }
             }
+    }
+
+    private func nextViaLayer() -> PCBLayer {
+        let layers = availableRoutingLayers
+        if let idx = layers.firstIndex(of: activeLayer), layers.count > 1 {
+            return layers[(idx + 1) % layers.count]
+        }
+        return activeLayer == .frontCopper ? .backCopper : .frontCopper
     }
 
     private func dropViaAndFlipLayer() {
@@ -1462,7 +2118,7 @@ struct PCBLayoutCanvasView: View {
             store.addPCBTrace(netID: net, layer: activeLayer, points: routingPoints)
         }
         store.addPCBVia(netID: net, at: last)
-        activeLayer = (activeLayer == .frontCopper) ? .backCopper : .frontCopper
+        activeLayer = nextViaLayer()
         routingPoints = [last]
     }
 
@@ -1474,22 +2130,113 @@ struct PCBLayoutCanvasView: View {
         routingPoints = []
     }
 
-    private func snappedSameNetPad() -> PCBPointMM? {
+    private func snappedSameNetTarget() -> RouteSnapTarget? {
         guard activeTool == .route, let net = routingNetID, let h = hoverMM else { return nil }
         if let pad = hitTestPad(at: h, radiusMM: 2.2), pad.netID == net {
-            return pad.point
+            return RouteSnapTarget(point: pad.point, isPadOrTP: true)
+        }
+        if let tp = hitTestTestPoint(at: h, radiusMM: 2.2), tp.netID == net {
+            return RouteSnapTarget(point: PCBPointMM(x: tp.xMM, y: tp.yMM), isPadOrTP: true)
+        }
+        if let via = hitTestVia(at: h), via.netID == net {
+            return RouteSnapTarget(point: PCBPointMM(x: via.xMM, y: via.yMM), isPadOrTP: false)
+        }
+        // Magnetic Steiner T-junction snap to same-net trace on active layer
+        var bestPt: PCBPointMM?
+        var bestD = 1.6
+        for tr in store.pcbLayout.traces where tr.netID == net && tr.layer == activeLayer && tr.points.count >= 2 {
+            if let proj = nearestPointOnTrace(tr, to: h) {
+                let d = hypot(proj.x - h.x, proj.y - h.y)
+                if d < bestD {
+                    bestD = d
+                    bestPt = proj
+                }
+            }
+        }
+        if let bestPt {
+            return RouteSnapTarget(point: bestPt, isPadOrTP: false)
         }
         return nil
     }
 
     private func snappedRouteHoverTarget() -> PCBPointMM? {
-        if let pad = snappedSameNetPad() { return pad }
+        if let target = snappedSameNetTarget() { return target.point }
         guard let h = hoverMM else { return nil }
         let g = store.pcbLayout.gridMM
         return PCBPointMM(
             x: PCBAutoLayoutEngine.snapToGrid(h.x, grid: g),
             y: PCBAutoLayoutEngine.snapToGrid(h.y, grid: g)
         )
+    }
+
+    private func nearestPointOnTrace(_ tr: PCBTrace, to pt: PCBPointMM) -> PCBPointMM? {
+        guard tr.points.count >= 2 else { return nil }
+        var best: PCBPointMM?
+        var bestD = Double.infinity
+        for i in 0..<(tr.points.count - 1) {
+            let a = tr.points[i], b = tr.points[i + 1]
+            let dx = b.x - a.x, dy = b.y - a.y
+            let lenSq = dx * dx + dy * dy
+            let t = lenSq > 1e-12 ? max(0.0, min(1.0, ((pt.x - a.x) * dx + (pt.y - a.y) * dy) / lenSq)) : 0.0
+            let proj = PCBPointMM(x: a.x + dx * t, y: a.y + dy * t)
+            let d = hypot(proj.x - pt.x, proj.y - pt.y)
+            if d < bestD {
+                bestD = d
+                best = proj
+            }
+        }
+        return best
+    }
+
+    private func hitTestTraceHandle(trace: PCBTrace, at ptMM: PCBPointMM) -> (index: Int, point: PCBPointMM, isMidpoint: Bool)? {
+        for (idx, v) in trace.points.enumerated() {
+            if hypot(v.x - ptMM.x, v.y - ptMM.y) <= 1.35 {
+                return (idx, v, false)
+            }
+        }
+        for i in 0..<(trace.points.count - 1) {
+            let mid = PCBPointMM(
+                x: (trace.points[i].x + trace.points[i + 1].x) * 0.5,
+                y: (trace.points[i].y + trace.points[i + 1].y) * 0.5
+            )
+            if hypot(mid.x - ptMM.x, mid.y - ptMM.y) <= 1.20 {
+                return (i, mid, true)
+            }
+        }
+        return nil
+    }
+
+    private func hitTestTestPoint(at ptMM: PCBPointMM, radiusMM: Double = 1.8) -> PCBTestPoint? {
+        for tp in store.pcbLayout.testPoints.reversed() {
+            if hypot(tp.xMM - ptMM.x, tp.yMM - ptMM.y) <= max(radiusMM, tp.padDiameterMM * 0.65) {
+                return tp
+            }
+        }
+        return nil
+    }
+
+    private func hitTestSilkText(at ptMM: PCBPointMM) -> PCBSilkText? {
+        for st in store.pcbLayout.silkTexts.reversed() {
+            let approxW = max(3.5, Double(st.text.count) * st.fontSizeMM * 0.65)
+            let approxH = max(2.2, st.fontSizeMM * 1.45)
+            let isRot = (abs(st.rotationDeg) % 180) == 90
+            let hw = (isRot ? approxH : approxW) * 0.5 + 0.8
+            let hh = (isRot ? approxW : approxH) * 0.5 + 0.8
+            if abs(ptMM.x - st.xMM) <= hw && abs(ptMM.y - st.yMM) <= hh {
+                return st
+            }
+        }
+        return nil
+    }
+
+    private func hitTestBoardCutout(at ptMM: PCBPointMM) -> PCBBoardCutout? {
+        for cut in store.pcbLayout.boardCutouts.reversed() {
+            let r = cut.rectMM.insetBy(dx: -1.2, dy: -1.2)
+            if r.contains(CGPoint(x: ptMM.x, y: ptMM.y)) {
+                return cut
+            }
+        }
+        return nil
     }
 
     private func hitTestFootprint(at ptMM: PCBPointMM) -> PCBPlacement? {
@@ -1757,6 +2504,9 @@ struct PCBLayoutCanvasView: View {
         var hitTeardrops = Path()
 
         for tr in store.pcbLayout.traces where tr.layer == layer && tr.points.count >= 2 {
+            let effectivePts = (selectedTraceID == tr.id && draggingTracePreviewPoints != nil)
+                ? draggingTracePreviewPoints!
+                : tr.points
             let wPx = max(1.8, CGFloat(tr.widthMM) * geom.pxPerMM)
             let isNetHit = activeNet != nil && tr.netID == activeNet
             let isSelected = selectedTraceID == tr.id
@@ -1765,7 +2515,7 @@ struct PCBLayoutCanvasView: View {
 
             @inline(__always)
             func appendPolyline(to path: inout Path) {
-                for (idx, pt) in tr.points.enumerated() {
+                for (idx, pt) in effectivePts.enumerated() {
                     let sp = geom.mmToScreen(pt)
                     if idx == 0 { path.move(to: sp) } else { path.addLine(to: sp) }
                 }
@@ -1859,9 +2609,16 @@ struct PCBLayoutCanvasView: View {
         var haloByPurpose: [PCBViaPurpose: Path] = [:]
 
         for via in store.pcbLayout.vias {
-            let sp = geom.mmToScreen(PCBPointMM(x: via.xMM, y: via.yMM))
+            let vPt = (draggingViaID == via.id && dragViaPreviewMM != nil)
+                ? dragViaPreviewMM!
+                : PCBPointMM(x: via.xMM, y: via.yMM)
+            let sp = geom.mmToScreen(vPt)
             let outerR = max(3.2, CGFloat(via.outerMM) * 0.5 * geom.pxPerMM)
             let drillR = max(1.4, CGFloat(via.drillMM) * 0.5 * geom.pxPerMM)
+            if selectedViaID == via.id {
+                let sr = outerR + 4.5
+                context.stroke(Path(ellipseIn: CGRect(x: sp.x - sr, y: sp.y - sr, width: sr * 2, height: sr * 2)), with: .color(palette.selectionGlow), lineWidth: 2.0)
+            }
             if activeNet != nil && via.netID == activeNet {
                 let gr = outerR + 3.0
                 netGlowPath.addEllipse(in: CGRect(x: sp.x - gr, y: sp.y - gr, width: gr * 2, height: gr * 2))
@@ -2663,10 +3420,210 @@ struct PCBLayoutCanvasView: View {
         }
     }
 
+    private func drawBoardCutouts(in context: inout GraphicsContext, geom: PCBGeometry) {
+        let edgeGold = Color(red: 0.96, green: 0.80, blue: 0.25)
+        for cut in store.pcbLayout.boardCutouts {
+            let centerMM = (draggingCutoutID == cut.id && dragCutoutPreviewMM != nil)
+                ? dragCutoutPreviewMM!
+                : PCBPointMM(x: cut.xMM, y: cut.yMM)
+            let tl = geom.mmToScreen(PCBPointMM(x: centerMM.x - cut.widthMM * 0.5, y: centerMM.y - cut.heightMM * 0.5))
+            let wPx = CGFloat(cut.widthMM) * geom.pxPerMM
+            let hPx = CGFloat(cut.heightMM) * geom.pxPerMM
+            let rect = CGRect(x: tl.x, y: tl.y, width: wPx, height: hPx)
+            let cr = min(min(wPx, hPx) * 0.45, CGFloat(cut.cornerRadiusMM) * geom.pxPerMM)
+            let shape = Path(roundedRect: rect, cornerRadius: cr)
+
+            context.fill(shape, with: .color(palette.canvasBackground))
+            if !realisticPreview {
+                // Subtle diagonal milled hatch inside slot
+                context.drawLayer { layerCtx in
+                    layerCtx.clip(to: shape)
+                    var hatch = Path()
+                    var offset: CGFloat = -hPx
+                    while offset < wPx + hPx {
+                        hatch.move(to: CGPoint(x: rect.minX + offset, y: rect.minY))
+                        hatch.addLine(to: CGPoint(x: rect.minX + offset - hPx, y: rect.maxY))
+                        offset += 7.0
+                    }
+                    layerCtx.stroke(hatch, with: .color(edgeGold.opacity(0.18)), lineWidth: 0.8)
+                }
+            }
+            let isSelected = selectedCutoutID == cut.id
+            context.stroke(shape, with: .color(isSelected ? palette.selectionGlow : edgeGold), lineWidth: isSelected ? 2.2 : 1.5)
+            if !realisticPreview && wPx >= 24 {
+                context.draw(
+                    Text(cut.label)
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(isSelected ? palette.selectionGlow : edgeGold.opacity(0.85)),
+                    at: CGPoint(x: rect.midX, y: rect.midY),
+                    anchor: .center
+                )
+            }
+        }
+    }
+
+    private func drawActiveCutoutPreview(in context: inout GraphicsContext, geom: PCBGeometry) {
+        guard activeTool == .cutout, let a = drawingCutoutStartMM, let b = drawingCutoutEndMM else { return }
+        let tl = geom.mmToScreen(PCBPointMM(x: min(a.x, b.x), y: min(a.y, b.y)))
+        let br = geom.mmToScreen(PCBPointMM(x: max(a.x, b.x), y: max(a.y, b.y)))
+        let rect = CGRect(x: tl.x, y: tl.y, width: max(4, br.x - tl.x), height: max(4, br.y - tl.y))
+        let gold = Color(red: 0.96, green: 0.80, blue: 0.25)
+        context.fill(Path(roundedRect: rect, cornerRadius: 3), with: .color(gold.opacity(0.14)))
+        context.stroke(Path(roundedRect: rect, cornerRadius: 3), with: .color(gold), style: StrokeStyle(lineWidth: 1.6, dash: [5, 3]))
+        let wMM = abs(b.x - a.x), hMM = abs(b.y - a.y)
+        context.draw(
+            Text(String(format: "%.1f × %.1f mm", max(2.0, wMM), max(2.0, hMM)))
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(gold),
+            at: CGPoint(x: rect.midX, y: rect.minY - 9),
+            anchor: .center
+        )
+    }
+
+    private func drawTestPoints(in context: inout GraphicsContext, geom: PCBGeometry) {
+        let activeNet = highlightedNetID ?? routingNetID
+        for tp in store.pcbLayout.testPoints {
+            let pt = (draggingTestPointID == tp.id && dragTestPointPreviewMM != nil)
+                ? dragTestPointPreviewMM!
+                : PCBPointMM(x: tp.xMM, y: tp.yMM)
+            let sp = geom.mmToScreen(pt)
+            let r = max(4.5, CGFloat(tp.padDiameterMM * 0.5) * geom.pxPerMM)
+            let isSelected = selectedTestPointID == tp.id
+            let isNetHit = activeNet != nil && tp.netID == activeNet
+
+            if isSelected {
+                let sr = r + 4.5
+                context.stroke(Path(ellipseIn: CGRect(x: sp.x - sr, y: sp.y - sr, width: sr * 2, height: sr * 2)), with: .color(palette.selectionGlow), lineWidth: 2.0)
+            } else if isNetHit {
+                let gr = r + 3.5
+                context.fill(Path(ellipseIn: CGRect(x: sp.x - gr, y: sp.y - gr, width: gr * 2, height: gr * 2)), with: .color(Color(red: 0.25, green: 0.94, blue: 0.88).opacity(0.48)))
+            }
+
+            // Outer silkscreen target ring
+            let ringR = r + 2.2
+            context.stroke(
+                Path(ellipseIn: CGRect(x: sp.x - ringR, y: sp.y - ringR, width: ringR * 2, height: ringR * 2)),
+                with: .color((tp.side == .front ? Color.white : Color(red: 0.42, green: 0.90, blue: 0.88)).opacity(0.75)),
+                style: StrokeStyle(lineWidth: 1.0, dash: [3, 2])
+            )
+
+            // ENIG gold pad
+            let padColor = isNetHit ? Color(red: 0.35, green: 0.98, blue: 0.90) : Color(red: 0.94, green: 0.78, blue: 0.30)
+            context.fill(Path(ellipseIn: CGRect(x: sp.x - r, y: sp.y - r, width: r * 2, height: r * 2)), with: .color(padColor))
+
+            if tp.style == .thtLoop && tp.drillMM > 0 {
+                let dr = max(2.2, CGFloat(tp.drillMM * 0.5) * geom.pxPerMM)
+                context.fill(Path(ellipseIn: CGRect(x: sp.x - dr, y: sp.y - dr, width: dr * 2, height: dr * 2)), with: .color(Color(red: 0.06, green: 0.07, blue: 0.09)))
+            } else {
+                // Inner probe crosshair dot on SMD pad
+                context.stroke(Path(ellipseIn: CGRect(x: sp.x - r * 0.45, y: sp.y - r * 0.45, width: r * 0.9, height: r * 0.9)), with: .color(.black.opacity(0.35)), lineWidth: 0.9)
+            }
+
+            let showSilk = tp.side == .front ? visibility.frontSilk : visibility.backSilk
+            if showSilk {
+                let fontSize = max(8.0, min(11.0, geom.pxPerMM * 0.95))
+                context.draw(
+                    Text(tp.label)
+                        .font(.system(size: fontSize, weight: .bold, design: .monospaced))
+                        .foregroundStyle(isSelected ? palette.selectionGlow : Color.white.opacity(0.92)),
+                    at: CGPoint(x: sp.x, y: sp.y - ringR - 5),
+                    anchor: .center
+                )
+            }
+        }
+    }
+
+    private func drawSilkTexts(in context: inout GraphicsContext, geom: PCBGeometry) {
+        for st in store.pcbLayout.silkTexts {
+            let showSilk = st.side == .front ? visibility.frontSilk : visibility.backSilk
+            guard showSilk else { continue }
+            let pt = (draggingSilkTextID == st.id && dragSilkTextPreviewMM != nil)
+                ? dragSilkTextPreviewMM!
+                : PCBPointMM(x: st.xMM, y: st.yMM)
+            let sp = geom.mmToScreen(pt)
+            let fontPx = max(7.5, CGFloat(st.fontSizeMM) * geom.pxPerMM)
+            let isSelected = selectedSilkTextID == st.id
+            let color: Color = isSelected
+                ? palette.selectionGlow
+                : (st.side == .front ? Color.white.opacity(realisticPreview ? 0.94 : 0.88) : Color(red: 0.42, green: 0.90, blue: 0.88).opacity(0.86))
+
+            let resolved = context.resolve(
+                Text(st.text)
+                    .font(.system(size: fontPx, weight: .bold, design: .monospaced))
+                    .foregroundStyle(color)
+            )
+            let measured = resolved.measure(in: CGSize(width: 600, height: 120))
+            context.drawLayer { layerCtx in
+                layerCtx.translateBy(x: sp.x, y: sp.y)
+                layerCtx.rotate(by: .degrees(Double(st.rotationDeg)))
+                if isSelected {
+                    let box = CGRect(x: -measured.width * 0.5 - 4, y: -measured.height * 0.5 - 2, width: measured.width + 8, height: measured.height + 4)
+                    layerCtx.stroke(Path(roundedRect: box, cornerRadius: 3), with: .color(palette.selectionGlow), style: StrokeStyle(lineWidth: 1.2, dash: [3, 2]))
+                }
+                layerCtx.draw(resolved, at: .zero, anchor: .center)
+            }
+        }
+    }
+
+    private func drawSelectedTraceHandles(in context: inout GraphicsContext, geom: PCBGeometry) {
+        guard !realisticPreview, activeTool == .move,
+              let tid = selectedTraceID,
+              let tr = store.pcbLayout.traces.first(where: { $0.id == tid }) else { return }
+        let pts = draggingTracePreviewPoints ?? tr.points
+        guard pts.count >= 2 else { return }
+
+        // If dragging a trace handle, check live clearance clash and show warning envelope!
+        if draggingTracePreviewPoints != nil {
+            var tempLayout = store.pcbLayout
+            tempLayout.traces.removeAll { $0.id == tr.id }
+            let clash = PCB45Miter.hasClearanceConflict(
+                points: pts,
+                layer: tr.layer,
+                widthMM: tr.widthMM,
+                netID: tr.netID,
+                layout: tempLayout,
+                snapshot: store.snapshot
+            )
+            if clash {
+                var p = Path()
+                for (i, pt) in pts.enumerated() {
+                    let sp = geom.mmToScreen(pt)
+                    if i == 0 { p.move(to: sp) } else { p.addLine(to: sp) }
+                }
+                let envW = max(6.0, CGFloat(tr.widthMM + store.pcbLayout.designRules.minClearanceMM * 2.0) * geom.pxPerMM)
+                context.stroke(p, with: .color(palette.danger.opacity(0.32)), style: StrokeStyle(lineWidth: envW, lineCap: .round, lineJoin: .round))
+            }
+        }
+
+        // Segment midpoint bend diamonds (drag to insert a new vertex!)
+        for i in 0..<(pts.count - 1) {
+            let mid = geom.mmToScreen(PCBPointMM(x: (pts[i].x + pts[i + 1].x) * 0.5, y: (pts[i].y + pts[i + 1].y) * 0.5))
+            var diamond = Path()
+            let r: CGFloat = 4.0
+            diamond.move(to: CGPoint(x: mid.x, y: mid.y - r))
+            diamond.addLine(to: CGPoint(x: mid.x + r, y: mid.y))
+            diamond.addLine(to: CGPoint(x: mid.x, y: mid.y + r))
+            diamond.addLine(to: CGPoint(x: mid.x - r, y: mid.y))
+            diamond.closeSubpath()
+            context.fill(diamond, with: .color(Color.black.opacity(0.8)))
+            context.stroke(diamond, with: .color(palette.accent), lineWidth: 1.3)
+        }
+
+        // Draggable vertex circles
+        for (idx, pt) in pts.enumerated() {
+            let sp = geom.mmToScreen(pt)
+            let isDragging = draggingTraceVertexIdx == idx
+            let r: CGFloat = isDragging ? 5.5 : 4.5
+            let circle = Path(ellipseIn: CGRect(x: sp.x - r, y: sp.y - r, width: r * 2, height: r * 2))
+            context.fill(circle, with: .color(isDragging ? palette.accent : .white))
+            context.stroke(circle, with: .color(Color.black.opacity(0.75)), lineWidth: 1.4)
+        }
+    }
+
     private func drawActiveRoutePreview(
         in context: inout GraphicsContext,
         geom: PCBGeometry,
-        snapPad: PCBPointMM?,
+        snapTarget: RouteSnapTarget?,
         hasClash: Bool
     ) {
         guard activeTool == .route, !routingPoints.isEmpty else { return }
@@ -2680,7 +3637,7 @@ struct PCBLayoutCanvasView: View {
         }
         let color: Color = hasClash
             ? Color(red: 1.0, green: 0.22, blue: 0.24)
-            : (activeLayer == .frontCopper ? Color(red: 0.98, green: 0.38, blue: 0.34) : Color(red: 0.32, green: 0.70, blue: 1.0))
+            : layerDotColor(for: activeLayer)
         let w = max(2.2, CGFloat(store.pcbLayout.defaultTraceWidthMM) * geom.pxPerMM)
 
         // Clearance halo envelope around preview trace
@@ -2688,11 +3645,12 @@ struct PCBLayoutCanvasView: View {
         context.stroke(p, with: .color(color.opacity(hasClash ? 0.28 : 0.14)), style: StrokeStyle(lineWidth: clearEnv, lineCap: .round, lineJoin: .round))
         context.stroke(p, with: .color(color.opacity(0.95)), style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round))
 
-        // Magnetic same-net pad bullseye target
-        if let pad = snapPad {
-            let sp = geom.mmToScreen(pad)
+        // Magnetic same-net pad/TP bullseye (green) or Steiner T-junction trace/via snap (cyan)
+        if let snap = snapTarget {
+            let sp = geom.mmToScreen(snap.point)
             let r1: CGFloat = max(7.0, geom.pxPerMM * 1.15)
-            context.stroke(Path(ellipseIn: CGRect(x: sp.x - r1, y: sp.y - r1, width: r1 * 2, height: r1 * 2)), with: .color(Color(red: 0.20, green: 0.94, blue: 0.56)), lineWidth: 2.0)
+            let snapColor = snap.isPadOrTP ? Color(red: 0.20, green: 0.94, blue: 0.56) : Color(red: 0.25, green: 0.94, blue: 0.88)
+            context.stroke(Path(ellipseIn: CGRect(x: sp.x - r1, y: sp.y - r1, width: r1 * 2, height: r1 * 2)), with: .color(snapColor), lineWidth: 2.0)
         }
     }
 
@@ -2884,6 +3842,49 @@ struct PCBLayoutCanvasView: View {
 
         func screenToMM(_ pt: CGPoint) -> PCBPointMM {
             PCBPointMM(x: Double((pt.x - boardRect.minX) / pxPerMM), y: Double((pt.y - boardRect.minY) / pxPerMM))
+        }
+    }
+}
+
+/// Lightweight local key-event monitor scoped to the active PCB canvas window (ignores focused text fields/controls).
+private struct PCBKeyShortcutCatcher: NSViewRepresentable {
+    let onKeyDown: (NSEvent) -> Bool
+
+    func makeNSView(context: Context) -> MonitorView {
+        let v = MonitorView()
+        v.onKeyDown = onKeyDown
+        return v
+    }
+
+    func updateNSView(_ nsView: MonitorView, context: Context) {
+        nsView.onKeyDown = onKeyDown
+    }
+
+    final class MonitorView: NSView {
+        var onKeyDown: ((NSEvent) -> Bool)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil && monitor == nil {
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    guard let self, let win = self.window, event.window === win else { return event }
+                    if win.firstResponder is NSTextView || win.firstResponder is NSTextField || win.firstResponder is NSControl {
+                        return event
+                    }
+                    if self.onKeyDown?(event) == true {
+                        return nil
+                    }
+                    return event
+                }
+            } else if window == nil, let m = monitor {
+                NSEvent.removeMonitor(m)
+                monitor = nil
+            }
+        }
+
+        deinit {
+            if let m = monitor { NSEvent.removeMonitor(m) }
         }
     }
 }

@@ -638,6 +638,15 @@ enum PCBShopDrawingEngine {
             }
         }
 
+        // 4. Through-hole Test Point drills
+        for tp in layout.testPoints where tp.style == .thtLoop && tp.drillMM > 0.05 {
+            let d = (tp.drillMM * 100).rounded() / 100
+            let k = Key(diaTenths: Int((d * 100).rounded()), plated: true, role: "Test Point")
+            var cur = buckets[k] ?? (d, [])
+            cur.pts.append(PCBPointMM(x: tp.xMM, y: tp.yMM))
+            buckets[k] = cur
+        }
+
         let sortedKeys = buckets.keys.sorted { a, b in
             if a.plated != b.plated { return a.plated && !b.plated }
             if a.diaTenths != b.diaTenths { return a.diaTenths < b.diaTenths }
@@ -1069,9 +1078,25 @@ enum PCBShopDrawingEngine {
             }
         }
 
-        // Board Outline + Galvanic Isolation Moat if present
+        // Board Outline + Custom Milled Cutouts + Galvanic Isolation Moat if present
         canvas.withLayer(.outline) {
             canvas.strokeRoundedRect(boardRect, cornerRadius: CGFloat(layout.cornerRadiusMM) * pxPerMM, style: BlueprintColors.outlineHeavy)
+            for cut in layout.boardCutouts {
+                let r = cut.rectMM
+                let tl = pt(PCBPointMM(x: Double(r.minX), y: Double(r.maxY)))
+                let cutRect = CGRect(x: tl.x, y: tl.y, width: CGFloat(cut.widthMM) * pxPerMM, height: CGFloat(cut.heightMM) * pxPerMM)
+                canvas.strokeRoundedRect(cutRect, cornerRadius: CGFloat(cut.cornerRadiusMM) * pxPerMM, style: BlueprintColors.outlineHeavy)
+                canvas.strokeLine(CGPoint(x: cutRect.minX, y: cutRect.minY), CGPoint(x: cutRect.maxX, y: cutRect.maxY), style: BlueprintColors.hairline)
+                canvas.strokeLine(CGPoint(x: cutRect.minX, y: cutRect.maxY), CGPoint(x: cutRect.maxX, y: cutRect.minY), style: BlueprintColors.hairline)
+                canvas.drawHaloText(
+                    String(format: "CUTOUT %.1f×%.1f", cut.widthMM, cut.heightMM),
+                    at: CGPoint(x: cutRect.midX, y: cutRect.maxY + 2.5),
+                    size: 5.8,
+                    bold: true,
+                    alignment: .center,
+                    color: BlueprintColors.blueprint
+                )
+            }
             if let isoX = physics.isolationBarrierXMM {
                 let x = boardRect.minX + CGFloat(isoX) * pxPerMM
                 canvas.strokeLine(
@@ -1080,6 +1105,28 @@ enum PCBShopDrawingEngine {
                     style: PCBDrawingVectorPage.StrokeStyleSpec(r: 0.78, g: 0.25, b: 0.22, a: 0.8, width: 0.9, dash: [5, 3])
                 )
                 canvas.drawHaloText("ISOLATION MOAT", at: CGPoint(x: x + 4, y: boardRect.maxY - 12), size: 6.5, bold: true, color: .init(r: 0.72, g: 0.20, b: 0.18, a: 1))
+            }
+        }
+
+        // User-Placed Test Points & Front Silkscreen Text on Fabrication Sheet
+        if !layout.testPoints.isEmpty {
+            canvas.withLayer(.silkscreen) {
+                for tp in layout.testPoints {
+                    let c = pt(PCBPointMM(x: tp.xMM, y: tp.yMM))
+                    let r = max(2.0, CGFloat(tp.padDiameterMM * 0.5) * pxPerMM)
+                    canvas.strokeCircle(center: c, radius: r, style: BlueprintColors.outlineMed)
+                    canvas.drawHaloText(tp.label, at: CGPoint(x: c.x, y: c.y + r + 2.0), size: 5.6, bold: true, mono: true, alignment: .center, color: BlueprintColors.blueprint)
+                }
+            }
+        }
+        if !layout.silkTexts.isEmpty {
+            canvas.withLayer(.silkscreen) {
+                for st in layout.silkTexts where st.side == .front && !st.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let c = pt(PCBPointMM(x: st.xMM, y: st.yMM))
+                    let sz = max(5.0, min(14.0, CGFloat(st.fontSizeMM) * pxPerMM * 0.92))
+                    let rad = -CGFloat(st.rotationDeg) * .pi / 180.0
+                    canvas.drawText(st.text, at: c, size: sz, bold: true, mono: true, alignment: .center, rotationRad: rad, color: BlueprintColors.inkMuted)
+                }
             }
         }
 
@@ -1498,6 +1545,18 @@ enum PCBShopDrawingEngine {
             for mh in layout.mountingHoleCenters {
                 canvas.strokeCircle(center: pt(mh), radius: max(2.2, 1.6 * pxPerMM), style: BlueprintColors.outlineMed)
             }
+            for cut in layout.boardCutouts {
+                let r = cut.rectMM
+                let xMinMM = mirroredX ? (bw - Double(r.maxX)) : Double(r.minX)
+                let cutRect = CGRect(
+                    x: boardRect.minX + CGFloat(xMinMM) * pxPerMM,
+                    y: boardRect.maxY - CGFloat(r.maxY) * pxPerMM,
+                    width: CGFloat(cut.widthMM) * pxPerMM,
+                    height: CGFloat(cut.heightMM) * pxPerMM
+                )
+                canvas.strokeRoundedRect(cutRect, cornerRadius: CGFloat(cut.cornerRadiusMM) * pxPerMM, style: BlueprintColors.outlineHeavy)
+                canvas.strokeLine(CGPoint(x: cutRect.minX, y: cutRect.minY), CGPoint(x: cutRect.maxX, y: cutRect.maxY), style: BlueprintColors.hairline)
+            }
         }
 
         // Components on this side
@@ -1589,6 +1648,34 @@ enum PCBShopDrawingEngine {
                         )
                     }
                 }
+            }
+        }
+
+        // Test Points on this side (or THT loops visible on both sides)
+        for tp in layout.testPoints where tp.side == side || tp.style == .thtLoop {
+            let c = pt(PCBPointMM(x: tp.xMM, y: tp.yMM))
+            let r = max(2.2, CGFloat(tp.padDiameterMM * 0.5) * pxPerMM)
+            canvas.withLayer(.copper) {
+                canvas.fillCircle(center: c, radius: r, color: BlueprintColors.padFill)
+                canvas.strokeCircle(center: c, radius: r, style: BlueprintColors.outlineMed)
+                if tp.style == .thtLoop && tp.drillMM > 0.05 {
+                    canvas.fillCircle(center: c, radius: max(1.0, CGFloat(tp.drillMM * 0.5) * pxPerMM), color: BlueprintColors.paperWhite)
+                }
+            }
+            if options.showRefDes {
+                canvas.withLayer(.silkscreen) {
+                    canvas.drawHaloText(tp.label, at: CGPoint(x: c.x, y: c.y + r + 2.2), size: 5.8, bold: true, mono: true, alignment: .center, color: BlueprintColors.accentBlue)
+                }
+            }
+        }
+
+        // Custom Silkscreen Legends on this side
+        canvas.withLayer(.silkscreen) {
+            for st in layout.silkTexts where st.side == side && !st.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let c = pt(PCBPointMM(x: st.xMM, y: st.yMM))
+                let sz = max(5.2, min(14.0, CGFloat(st.fontSizeMM) * pxPerMM * 0.92))
+                let rad = (mirroredX ? 1.0 : -1.0) * CGFloat(st.rotationDeg) * .pi / 180.0
+                canvas.drawText(st.text, at: c, size: sz, bold: true, mono: true, alignment: .center, rotationRad: rad, color: BlueprintColors.inkPrimary)
             }
         }
 

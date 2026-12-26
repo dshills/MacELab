@@ -1742,6 +1742,84 @@ enum EnclosureVectorFont {
         return Double(text.count) * advance - cell * 1.5
     }
 
+    /// Generates 2D vector line segments (in board mm, Y-down) for silkscreen Gerber stroke rendering.
+    static func strokeSegments(
+        text: String,
+        centerXMM: Double,
+        centerYMM: Double,
+        letterHeightMM: Double,
+        rotationDeg: Int = 0,
+        mirrorX: Bool = false
+    ) -> [(PCBPointMM, PCBPointMM)] {
+        let clean = sanitize(text, maxChars: 48)
+        let chars = Array(clean)
+        guard !chars.isEmpty, letterHeightMM > 0.2 else { return [] }
+        let cell = letterHeightMM / 7.0
+        let advance = cell * 6.5
+        let totalW = measureWidth(clean, letterHeightMM: letterHeightMM)
+        let startX = -totalW * 0.5
+        let startY = -letterHeightMM * 0.5
+        let rad = Double(rotationDeg) * .pi / 180.0
+        let ca = cos(rad), sa = sin(rad)
+
+        func xform(_ lx: Double, _ ly: Double) -> PCBPointMM {
+            let mx = mirrorX ? -lx : lx
+            return PCBPointMM(
+                x: centerXMM + mx * ca - ly * sa,
+                y: centerYMM + mx * sa + ly * ca
+            )
+        }
+
+        var segments: [(PCBPointMM, PCBPointMM)] = []
+        for (ci, ch) in chars.enumerated() {
+            guard let rows = glyphs[ch] else { continue }
+            let gx = startX + Double(ci) * advance
+            // Merge contiguous horizontal runs per row for clean compact Gerber strokes
+            for row in 0..<7 {
+                let bits = rows[row]
+                var col = 0
+                while col < 5 {
+                    let isSet = (bits & (1 << (4 - col))) != 0
+                    if !isSet { col += 1; continue }
+                    let runStart = col
+                    while col + 1 < 5 && (bits & (1 << (4 - (col + 1)))) != 0 {
+                        col += 1
+                    }
+                    let y = startY + (Double(row) + 0.5) * cell
+                    let x0 = gx + (Double(runStart) + 0.5) * cell
+                    let x1 = gx + (Double(col) + 0.5) * cell
+                    if runStart == col {
+                        // Single dot/stem pixel: emit tiny vertical stroke if adjacent row doesn't cover it
+                        segments.append((xform(x0, y - cell * 0.25), xform(x0, y + cell * 0.25)))
+                    } else {
+                        segments.append((xform(x0, y), xform(x1, y)))
+                    }
+                    col += 1
+                }
+            }
+            // Also emit contiguous vertical strokes of length >= 2 for crisp stems
+            for col in 0..<5 {
+                var row = 0
+                while row < 7 {
+                    let isSet = (rows[row] & (1 << (4 - col))) != 0
+                    if !isSet { row += 1; continue }
+                    let runStart = row
+                    while row + 1 < 7 && (rows[row + 1] & (1 << (4 - col))) != 0 {
+                        row += 1
+                    }
+                    if row > runStart {
+                        let x = gx + (Double(col) + 0.5) * cell
+                        let y0 = startY + (Double(runStart) + 0.5) * cell
+                        let y1 = startY + (Double(row) + 0.5) * cell
+                        segments.append((xform(x, y0), xform(x, y1)))
+                    }
+                    row += 1
+                }
+            }
+        }
+        return segments
+    }
+
     /// Extrudes crisp, watertight, zero-internal-wall 3D solid letters on the XY plane from z0 to z1.
     static func appendExtrudedText(
         _ out: inout [CADTriangle],

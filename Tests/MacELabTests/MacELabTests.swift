@@ -4468,4 +4468,188 @@ final class MacELabTests: XCTestCase {
         XCTAssertLessThanOrEqual(stagedURL.lastPathComponent.utf8.count, 200)
         XCTAssertFalse(stagedURL.lastPathComponent.hasPrefix("."))
     }
+
+    @MainActor
+    func testInteractivePCBHandFinishingToolsAndExports() throws {
+        // 1. Codable round-trip + backward compatibility when new arrays are omitted from older saved JSON
+        var pcb = PCBLayout()
+        pcb.widthMM = 80
+        pcb.heightMM = 55
+        pcb.stackup = .twoLayer
+        pcb.mountingHoles = true
+        pcb.groundPourEnabled = true
+
+        let r1 = ComponentModel(
+            id: "R1", kind: "resistor", name: "Resistor", terminals: ["a", "b"],
+            position: ELabPoint(x: 0, y: 0), value: 1000, unit: "Ω", model: nil, rotation: 0,
+            label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+            illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+            block: nil, thermal: nil, device: nil, power: nil
+        )
+        let snap = WorkbenchSnapshot(
+            document: DocumentState(dirty: false, generation: 1),
+            commandRevision: 1, revision: 1,
+            components: [r1],
+            wires: [],
+            nets: [NetModel(id: "VCC", terminals: ["R1.a"], labels: nil), NetModel(id: "GND", terminals: ["R1.b"], labels: nil)],
+            status: "ready", paused: false, canUndo: false, canRedo: false
+        )
+        pcb.placements = [
+            PCBPlacement(componentID: "R1", xMM: 20, yMM: 20, rotationDeg: 0, footprintStyle: .smd, side: .front, realPartID: "smd-r-0805-1k")
+        ]
+        pcb.traces = [
+            PCBTrace(id: "TR1", netID: "VCC", layer: .frontCopper, widthMM: 0.4, points: [
+                PCBPointMM(x: 20.95, y: 20),
+                PCBPointMM(x: 35, y: 20),
+                PCBPointMM(x: 42, y: 27)
+            ])
+        ]
+        pcb.vias = [PCBVia(id: "V1", netID: "VCC", xMM: 42, yMM: 27, drillMM: 0.3, outerMM: 0.65)]
+        pcb.testPoints = [
+            PCBTestPoint(id: "TP1", label: "TP1 VCC", netID: "VCC", xMM: 52, yMM: 14, side: .front, style: .smdPad),
+            PCBTestPoint(id: "TP2", label: "GND", netID: "GND", xMM: 66, yMM: 14, side: .front, style: .thtLoop)
+        ]
+        pcb.silkTexts = [
+            PCBSilkText(id: "TXT1", text: "MACELAB REV 1.0", xMM: 40, yMM: 6, side: .front, fontSizeMM: 1.8, rotationDeg: 0),
+            PCBSilkText(id: "TXT2", text: "BACK NOTE", xMM: 40, yMM: 49, side: .back, fontSizeMM: 1.4, rotationDeg: 90)
+        ]
+        pcb.boardCutouts = [
+            PCBBoardCutout(id: "CUT1", label: "Cable Slot", kind: .slot, xMM: 40, yMM: 38, widthMM: 12, heightMM: 4, cornerRadiusMM: 1.0)
+        ]
+
+        let encoded = try JSONEncoder().encode(pcb)
+        let decoded = try JSONDecoder().decode(PCBLayout.self, from: encoded)
+        XCTAssertEqual(decoded.testPoints, pcb.testPoints)
+        XCTAssertEqual(decoded.silkTexts, pcb.silkTexts)
+        XCTAssertEqual(decoded.boardCutouts, pcb.boardCutouts)
+
+        let legacyJSON = Data("{\"widthMM\":70,\"heightMM\":50}".utf8)
+        let legacyDecoded = try JSONDecoder().decode(PCBLayout.self, from: legacyJSON)
+        XCTAssertTrue(legacyDecoded.testPoints.isEmpty)
+        XCTAssertTrue(legacyDecoded.silkTexts.isEmpty)
+        XCTAssertTrue(legacyDecoded.boardCutouts.isEmpty)
+
+        // 2. WorkbenchStore hand-finishing mutations + trace reshaping + Undo/Redo
+        let store = WorkbenchStore(persistCookie: false)
+        store.pcbLayout = pcb
+        let rev0 = store.pcbLayoutRevision
+        store.updatePCBTrace(id: "TR1", layer: .backCopper, widthMM: 0.6, points: [
+            PCBPointMM(x: 20.95, y: 20),
+            PCBPointMM(x: 36, y: 20),
+            PCBPointMM(x: 42, y: 27)
+        ])
+        XCTAssertGreaterThan(store.pcbLayoutRevision, rev0)
+        XCTAssertEqual(store.pcbLayout.traces.first?.layer, .backCopper)
+        XCTAssertEqual(store.pcbLayout.traces.first?.widthMM ?? 0, 0.6, accuracy: 0.001)
+        store.movePCBVia(id: "V1", to: PCBPointMM(x: 44, y: 27))
+        XCTAssertEqual(store.pcbLayout.vias.first?.xMM ?? 0, 44, accuracy: 0.001)
+
+        let addedTP = store.addPCBTestPoint(netID: "VCC", label: "TP3", at: PCBPointMM(x: 56, y: 22), side: .front, style: .thtLoop)
+        XCTAssertEqual(store.pcbLayout.testPoints.count, 3)
+        store.updatePCBTestPoint(id: addedTP.id, label: "TP3_V", style: .smdPad)
+        XCTAssertEqual(store.pcbLayout.testPoints.last?.drillMM, 0.0)
+        store.removePCBTestPoint(id: addedTP.id)
+        XCTAssertEqual(store.pcbLayout.testPoints.count, 2)
+
+        let addedTxt = store.addPCBSilkText(text: "TEST", at: PCBPointMM(x: 30, y: 10), side: .front, fontSizeMM: 2.0, rotationDeg: 90)
+        XCTAssertEqual(store.pcbLayout.silkTexts.count, 3)
+        store.updatePCBSilkText(id: addedTxt.id, text: "UPDATED", side: .back, rotationDeg: 180)
+        XCTAssertEqual(store.pcbLayout.silkTexts.last?.side, .back)
+        store.removePCBSilkText(id: addedTxt.id)
+        XCTAssertEqual(store.pcbLayout.silkTexts.count, 2)
+
+        let addedCut = store.addPCBBoardCutout(label: "Notch", kind: .edgeNotch, at: PCBPointMM(x: 25, y: 40), widthMM: 8, heightMM: 3, cornerRadiusMM: 0.5)
+        XCTAssertEqual(store.pcbLayout.boardCutouts.count, 2)
+        store.updatePCBBoardCutout(id: addedCut.id, widthMM: 10, heightMM: 4)
+        XCTAssertEqual(store.pcbLayout.boardCutouts.last?.widthMM ?? 0, 10, accuracy: 0.001)
+        store.removePCBBoardCutout(id: addedCut.id)
+        XCTAssertEqual(store.pcbLayout.boardCutouts.count, 1)
+
+        XCTAssertTrue(store.canUndoPCB)
+        store.undoPCB()
+        XCTAssertEqual(store.pcbLayout.boardCutouts.count, 2, "Undo must restore deleted cutout")
+        store.redoPCB()
+        XCTAssertEqual(store.pcbLayout.boardCutouts.count, 1, "Redo must re-apply cutout deletion")
+
+        // 3. DRC catches cutout collision and clears once moved away
+        let cleanDRC = PCBDrcEngine.runDRC(layout: pcb, snapshot: snap)
+        XCTAssertFalse(cleanDRC.contains(where: { $0.code == "cutout-collision" }), "Clean layout must have no cutout collisions")
+
+        var collidingPCB = pcb
+        collidingPCB.boardCutouts[0].xMM = 35
+        collidingPCB.boardCutouts[0].yMM = 20 // directly on top of trace TR1
+        let badDRC = PCBDrcEngine.runDRC(layout: collidingPCB, snapshot: snap)
+        XCTAssertTrue(badDRC.contains(where: { $0.code == "cutout-collision" && $0.severity == "error" }), "DRC must flag trace crossing a milled board cutout")
+
+        // 4. Gerber + Excellon drill output includes cutouts, THT test point drill, and silkscreen text strokes
+        let gerbers = ManufacturingExporter.generateGerbers(title: "HandFinish", layout: pcb, snapshot: snap)
+        func gerberText(_ name: String) throws -> String {
+            let entry = try XCTUnwrap(gerbers.files.first(where: { $0.name == name }))
+            return try XCTUnwrap(String(data: entry.data, encoding: .utf8))
+        }
+        let edgeFile = try gerberText("Edge_Cuts.gbr")
+        let drlFile = try gerberText("drill.drl")
+        let fSilkFile = try gerberText("F_SilkS.gbr")
+        let bSilkFile = try gerberText("B_SilkS.gbr")
+        XCTAssertTrue(edgeFile.contains("Board cutout Cable Slot"), "Edge_Cuts.gbr must include custom board cutout path")
+        XCTAssertTrue(drlFile.contains("C1.000"), "Excellon drill must include 1.0 mm THT test point loop drill")
+        XCTAssertTrue(fSilkFile.contains("Silkscreen text MACELAB REV 1.0"), "Front silkscreen Gerber must include front text strokes")
+        XCTAssertTrue(bSilkFile.contains("Silkscreen text BACK NOTE"), "Back silkscreen Gerber must include mirrored back text strokes")
+
+        // 5. KiCad 7+ export includes balanced S-expressions, TestPoint footprints, gr_text (front & mirrored back), and cutout Edge.Cuts
+        let kicadData = KiCadExporter.exportKiCadPCB(title: "HandFinish", layout: pcb, snapshot: snap)
+        let kicadText = try XCTUnwrap(String(data: kicadData, encoding: .utf8))
+        XCTAssertTrue(kicadText.contains("(version 20221018)"))
+        XCTAssertTrue(kicadText.contains("TestPoint:TestPoint_Pad_D1.8mm"))
+        XCTAssertTrue(kicadText.contains("TestPoint:TestPoint_THTPad_D2.2mm_Drill1.0mm"))
+        XCTAssertTrue(kicadText.contains("(gr_text \"MACELAB REV 1.0\""))
+        XCTAssertTrue(kicadText.contains("(gr_text \"BACK NOTE\""))
+        XCTAssertTrue(kicadText.contains("(justify mirror)"))
+        XCTAssertFalse(kicadText.contains("(uuid "), "KiCad 7.0.11 compatibility requires tstamp, never uuid")
+        let openParens = kicadText.filter { $0 == "(" }.count
+        let closeParens = kicadText.filter { $0 == ")" }.count
+        XCTAssertEqual(openParens, closeParens, "KiCad S-expression parentheses must be balanced")
+
+        // 5b. Live KiCad CLI parser & DRC verification when KiCad is installed locally
+        let kicadCLI = "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"
+        if FileManager.default.isExecutableFile(atPath: kicadCLI) {
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("macelab-handfinish-kicad-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+            let pcbURL = tmpDir.appendingPathComponent("handfinish.kicad_pcb")
+            let drcURL = tmpDir.appendingPathComponent("drc.json")
+            try kicadData.write(to: pcbURL)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: kicadCLI)
+            proc.arguments = ["pcb", "drc", "--format", "json", "--output", drcURL.path, pcbURL.path]
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0, "KiCad CLI must parse hand-finished .kicad_pcb (test points, gr_text, cutouts) with exit code 0")
+            let drcJSON = try String(contentsOf: drcURL, encoding: .utf8)
+            XCTAssertFalse(drcJSON.contains("malformed_outline"), "Board outline + interior cutout must form valid closed Edge.Cuts loops in KiCad")
+        }
+
+        // 6. 3D geometry diff signature reacts to test points, silkscreen text, and cutouts
+        let sig1 = PCB3DGeometryDiff.signature(layout: pcb, components: snap.components, xRayMode: false)
+        var pcb2 = pcb
+        pcb2.silkTexts[0].text = "REV 2.0"
+        let sig2 = PCB3DGeometryDiff.signature(layout: pcb2, components: snap.components, xRayMode: false)
+        XCTAssertNotEqual(sig1, sig2, "3D geometry diff signature must detect silkscreen/testpoint/cutout edits")
+
+        // 7. Shop Drawing Studio includes THT test-point drill entry + renders cleanly
+        let drillTable = PCBShopDrawingEngine.buildDrillTable(layout: pcb, snapshot: snap)
+        XCTAssertTrue(drillTable.contains(where: { $0.role == "Test Point" && abs($0.diameterMM - 1.0) < 0.05 }))
+        let report = PCBPhysicsAnalyzer.analyze(layout: pcb, snapshot: snap)
+        let drawing = PCBShopDrawingEngine.render(
+            options: PCBDrawingOptions(),
+            sheets: [.fabrication, .assembly],
+            documentTitle: "HandFinish",
+            layout: pcb,
+            snapshot: snap,
+            physics: report,
+            assignedRealParts: [:]
+        )
+        XCTAssertGreaterThan(drawing.pdfData.count, 4000)
+        XCTAssertEqual(drawing.vectorPages.count, 2)
+    }
 }

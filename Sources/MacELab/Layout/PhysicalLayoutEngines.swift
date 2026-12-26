@@ -1827,6 +1827,197 @@ enum PCBDrcEngine {
             }
         }
 
+        // 3d. Test Point Clearance & Edge Checks
+        var tpClearHits = 0
+        for (tpIdx, tp) in layout.testPoints.enumerated() {
+            let tpPt = PCBPointMM(x: tp.xMM, y: tp.yMM)
+            let tpR = max(0.4, tp.padDiameterMM * 0.5)
+            let reqEdge = traceEdgeLimit + tpR
+            if tp.xMM < reqEdge || tp.xMM > layout.widthMM - reqEdge || tp.yMM < reqEdge || tp.yMM > layout.heightMM - reqEdge {
+                violations.append(PCBDrcViolation(
+                    code: "testpoint-edge",
+                    severity: "error",
+                    title: "Test point \(tp.label) violates board-edge clearance",
+                    action: "Move test point \(tp.label) away from the board edge.",
+                    locationMM: tpPt,
+                    componentID: nil
+                ))
+            }
+            for mh in mountCorners {
+                if hypot(tpPt.x - mh.x, tpPt.y - mh.y) < 1.6 + tpR + minClearanceMM {
+                    violations.append(PCBDrcViolation(
+                        code: "testpoint-mounting-keepout",
+                        severity: "error",
+                        title: "Test point \(tp.label) collides with M3 mounting hole",
+                        action: "Move test point \(tp.label) outside the corner M3 mounting hole keepout.",
+                        locationMM: tpPt,
+                        componentID: nil
+                    ))
+                    break
+                }
+            }
+            let isTHT = tp.style == .thtLoop
+            for (tIdx, tr) in layout.traces.enumerated() where tr.netID != tp.netID && tr.points.count >= 2 {
+                let sharesLayer = isTHT || (tp.side == .front ? tr.layer == .frontCopper : tr.layer == .backCopper)
+                guard sharesLayer else { continue }
+                let req = tpR + tr.widthMM * 0.5 + minClearanceMM
+                let boxT = traceAABBs[tIdx]
+                if boxT.maxX + req < tpPt.x || boxT.minX - req > tpPt.x || boxT.maxY + req < tpPt.y || boxT.minY - req > tpPt.y {
+                    continue
+                }
+                for k in 0..<(tr.points.count - 1) {
+                    if PCBAutoLayoutEngine.distToSegment(p: tpPt, a: tr.points[k], b: tr.points[k + 1]) < req {
+                        tpClearHits += 1
+                        if tpClearHits <= 4 {
+                            violations.append(PCBDrcViolation(
+                                code: "testpoint-clearance",
+                                severity: "error",
+                                title: "Test point \(tp.label) (\(tp.netID)) violates clearance to trace \(tr.id) (\(tr.netID))",
+                                action: "Move test point \(tp.label) or reroute trace \(tr.id) to maintain ≥ \(String(format: "%.2f", minClearanceMM)) mm clearance.",
+                                locationMM: tpPt,
+                                componentID: nil
+                            ))
+                        }
+                        break
+                    }
+                }
+            }
+            for pad in placedPads where pad.netID != tp.netID {
+                let sharesLayer = isTHT || !pad.isSMD || pad.side == tp.side
+                guard sharesLayer else { continue }
+                let req = tpR + minClearanceMM
+                if abs(pad.pt.x - tpPt.x) > pad.hw + req || abs(pad.pt.y - tpPt.y) > pad.hh + req { continue }
+                if PhysicalNetlistHelper.segmentToPadEdgeDistance(
+                    a: tpPt, b: tpPt, padPt: pad.pt, hw: pad.hw, hh: pad.hh, isSMD: pad.isSMD
+                ) < req {
+                    tpClearHits += 1
+                    if tpClearHits <= 4 {
+                        violations.append(PCBDrcViolation(
+                            code: "testpoint-clearance",
+                            severity: "error",
+                            title: "Test point \(tp.label) (\(tp.netID)) violates clearance near \(pad.compID).\(pad.term)",
+                            action: "Move test point \(tp.label) away from foreign-net pad \(pad.compID).\(pad.term).",
+                            locationMM: tpPt,
+                            componentID: pad.compID
+                        ))
+                    }
+                    break
+                }
+            }
+            for otherIdx in (tpIdx + 1)..<layout.testPoints.count {
+                let other = layout.testPoints[otherIdx]
+                guard other.netID != tp.netID else { continue }
+                let sharesLayer = isTHT || other.style == .thtLoop || other.side == tp.side
+                guard sharesLayer else { continue }
+                let req = tpR + max(0.4, other.padDiameterMM * 0.5) + minClearanceMM
+                if hypot(tp.xMM - other.xMM, tp.yMM - other.yMM) < req {
+                    tpClearHits += 1
+                    if tpClearHits <= 4 {
+                        violations.append(PCBDrcViolation(
+                            code: "testpoint-clearance",
+                            severity: "error",
+                            title: "Test points \(tp.label) and \(other.label) violate copper clearance",
+                            action: "Separate test points \(tp.label) and \(other.label) by at least \(String(format: "%.2f", minClearanceMM)) mm.",
+                            locationMM: tpPt,
+                            componentID: nil
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 3e. Custom Board Cutout / Slot Collision Checks (parts, traces, vias, and test points)
+        if !layout.boardCutouts.isEmpty {
+            let cutoutClear = max(0.30, minClearanceMM)
+            var cutoutHits = 0
+            for cut in layout.boardCutouts {
+                let cutRect = cut.rectMM
+                let expandedRect = cutRect.insetBy(dx: -cutoutClear, dy: -cutoutClear)
+                let cutCenter = PCBPointMM(x: cut.xMM, y: cut.yMM)
+                let cutHW = cut.widthMM * 0.5
+                let cutHH = cut.heightMM * 0.5
+
+                for rec in rects where rec.rect.intersects(expandedRect) {
+                    cutoutHits += 1
+                    if cutoutHits <= 6 {
+                        violations.append(PCBDrcViolation(
+                            code: "cutout-collision",
+                            severity: "error",
+                            title: "\(rec.id) collides with board cutout \"\(cut.label)\"",
+                            action: "Move \(rec.id) or resize cutout \"\(cut.label)\" so parts clear milled slots by ≥ \(String(format: "%.2f", cutoutClear)) mm.",
+                            locationMM: rec.center,
+                            componentID: rec.id
+                        ))
+                    }
+                }
+
+                for (tIdx, tr) in layout.traces.enumerated() where tr.points.count >= 2 {
+                    let req = tr.widthMM * 0.5 + cutoutClear
+                    let boxT = traceAABBs[tIdx]
+                    if boxT.maxX + req < Double(cutRect.minX) || boxT.minX - req > Double(cutRect.maxX)
+                        || boxT.maxY + req < Double(cutRect.minY) || boxT.minY - req > Double(cutRect.maxY) {
+                        continue
+                    }
+                    var hit = false
+                    for k in 0..<(tr.points.count - 1) {
+                        if PhysicalNetlistHelper.segmentToPadEdgeDistance(
+                            a: tr.points[k], b: tr.points[k + 1],
+                            padPt: cutCenter, hw: cutHW, hh: cutHH, isSMD: true
+                        ) < req {
+                            hit = true; break
+                        }
+                    }
+                    if hit {
+                        cutoutHits += 1
+                        if cutoutHits <= 6 {
+                            violations.append(PCBDrcViolation(
+                                code: "cutout-collision",
+                                severity: "error",
+                                title: "Trace \(tr.id) (\(tr.netID)) crosses board cutout \"\(cut.label)\"",
+                                action: "Reroute trace \(tr.id) around milled cutout \"\(cut.label)\".",
+                                locationMM: cutCenter,
+                                componentID: nil
+                            ))
+                        }
+                    }
+                }
+
+                for via in layout.vias {
+                    let vPt = PCBPointMM(x: via.xMM, y: via.yMM)
+                    if cut.distanceToPoint(vPt) < via.outerMM * 0.5 + cutoutClear {
+                        cutoutHits += 1
+                        if cutoutHits <= 6 {
+                            violations.append(PCBDrcViolation(
+                                code: "cutout-collision",
+                                severity: "error",
+                                title: "Via \(via.id) collides with board cutout \"\(cut.label)\"",
+                                action: "Move via \(via.id) outside milled cutout \"\(cut.label)\".",
+                                locationMM: vPt,
+                                componentID: nil
+                            ))
+                        }
+                    }
+                }
+
+                for tp in layout.testPoints {
+                    let tpPt = PCBPointMM(x: tp.xMM, y: tp.yMM)
+                    if cut.distanceToPoint(tpPt) < tp.padDiameterMM * 0.5 + cutoutClear {
+                        cutoutHits += 1
+                        if cutoutHits <= 6 {
+                            violations.append(PCBDrcViolation(
+                                code: "cutout-collision",
+                                severity: "error",
+                                title: "Test point \(tp.label) collides with board cutout \"\(cut.label)\"",
+                                action: "Move test point \(tp.label) outside milled cutout \"\(cut.label)\".",
+                                locationMM: tpPt,
+                                componentID: nil
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
         // 4. Simulation-Aware IPC-2221 Current-Capacity Check!
         for trace in layout.traces {
             guard let peakI = netInfo.netPeakCurrentA[trace.netID], peakI > 0.25 else { continue }
@@ -2171,6 +2362,42 @@ enum ManufacturingExporter {
         edgeBody += "\(fmtXY(0, layout.heightMM))D01*\n"
         edgeBody += "\(fmtXY(0, 0))D01*\n"
 
+        // Custom Milled Board Cutouts on Edge.Cuts
+        for cut in layout.boardCutouts {
+            let r = cut.rectMM
+            let cr = min(max(0.0, cut.cornerRadiusMM), min(cut.widthMM, cut.heightMM) * 0.45)
+            var pts: [PCBPointMM] = []
+            if cr >= 0.2 {
+                let segs = 6
+                let corners: [(cx: Double, cy: Double, start: Double, end: Double)] = [
+                    (Double(r.maxX) - cr, Double(r.minY) + cr, -.pi / 2, 0),
+                    (Double(r.maxX) - cr, Double(r.maxY) - cr, 0, .pi / 2),
+                    (Double(r.minX) + cr, Double(r.maxY) - cr, .pi / 2, .pi),
+                    (Double(r.minX) + cr, Double(r.minY) + cr, .pi, 1.5 * .pi)
+                ]
+                for c in corners {
+                    for i in 0...segs {
+                        let a = c.start + (c.end - c.start) * Double(i) / Double(segs)
+                        pts.append(PCBPointMM(x: c.cx + cr * cos(a), y: c.cy + cr * sin(a)))
+                    }
+                }
+            } else {
+                pts = [
+                    PCBPointMM(x: Double(r.minX), y: Double(r.minY)),
+                    PCBPointMM(x: Double(r.maxX), y: Double(r.minY)),
+                    PCBPointMM(x: Double(r.maxX), y: Double(r.maxY)),
+                    PCBPointMM(x: Double(r.minX), y: Double(r.maxY))
+                ]
+            }
+            if let first = pts.first {
+                edgeBody += "G04 Board cutout \(cut.label)*\n\(outlineAp)\n\(fmtXY(first.x, first.y))D02*\n"
+                for p in pts.dropFirst() {
+                    edgeBody += "\(fmtXY(p.x, p.y))D01*\n"
+                }
+                edgeBody += "\(fmtXY(first.x, first.y))D01*\n"
+            }
+        }
+
         // Mounting Holes
         let mountCorners = layout.mountingHoleCenters
         for corner in mountCorners {
@@ -2247,6 +2474,21 @@ enum ManufacturingExporter {
             }
             for via in layout.vias where via.netID != gndNet {
                 clearPass += "\(circleAp(via.outerMM + 2 * clearMM))\n\(fmtXY(via.xMM, via.yMM))D03*\n"
+            }
+            for tp in layout.testPoints where tp.netID != gndNet {
+                let touchesPour = tp.style == .thtLoop || (pLayer == .backCopper && tp.side == .back)
+                guard touchesPour else { continue }
+                clearPass += "\(circleAp(tp.padDiameterMM + 2 * clearMM))\n\(fmtXY(tp.xMM, tp.yMM))D03*\n"
+            }
+            for cut in layout.boardCutouts {
+                let cr = cut.rectMM.insetBy(dx: -max(0.4, clearMM), dy: -max(0.4, clearMM))
+                clearPass += "G04 Board cutout pour keepout \(cut.label)*\nG36*\n"
+                clearPass += "\(fmtXY(Double(cr.minX), Double(cr.minY)))D02*\n"
+                clearPass += "\(fmtXY(Double(cr.maxX), Double(cr.minY)))D01*\n"
+                clearPass += "\(fmtXY(Double(cr.maxX), Double(cr.maxY)))D01*\n"
+                clearPass += "\(fmtXY(Double(cr.minX), Double(cr.maxY)))D01*\n"
+                clearPass += "\(fmtXY(Double(cr.minX), Double(cr.minY)))D01*\n"
+                clearPass += "G37*\n"
             }
             clearPass += "%LPD*%\n"
 
@@ -2388,6 +2630,82 @@ enum ManufacturingExporter {
                 in4CuBody += flash
             }
             addDrill(diaMM: max(0.20, via.drillMM), at: pt)
+        }
+
+        // User-Placed Bench Test Points (Copper pads, Solder Mask openings, THT drills & Silkscreen rings)
+        for tp in layout.testPoints {
+            let pt = PCBPointMM(x: tp.xMM, y: tp.yMM)
+            let padDia = max(0.8, tp.padDiameterMM)
+            let ap = circleAp(padDia)
+            let maskAp = circleAp(padDia + 0.12)
+            let flash = "\(ap)\n\(fmtXY(pt.x, pt.y))D03*\n"
+            let maskFlash = "\(maskAp)\n\(fmtXY(pt.x, pt.y))D03*\n"
+            if tp.style == .thtLoop {
+                fCuBody += flash
+                bCuBody += flash
+                fMaskBody += maskFlash
+                bMaskBody += maskFlash
+                if layout.stackup.hasDedicatedGroundPlane {
+                    if tp.netID == gndNet || !layout.groundPourEnabled {
+                        in1CuBody += flash
+                    }
+                    in2CuBody += flash
+                }
+                if layout.stackup == .sixLayer {
+                    in3CuBody += flash
+                    in4CuBody += flash
+                }
+                addDrill(diaMM: max(0.5, min(padDia - 0.3, tp.drillMM)), at: pt)
+            } else if tp.side == .front {
+                fCuBody += flash
+                fMaskBody += maskFlash
+            } else {
+                bCuBody += flash
+                bMaskBody += maskFlash
+            }
+
+            // Silkscreen ring + label around test point
+            let ringR = padDia * 0.5 + 0.35
+            var ringStr = "\(silkAp)\n"
+            let steps = 16
+            for i in 0...steps {
+                let a = Double(i) * 2.0 * .pi / Double(steps)
+                let rx = pt.x + ringR * cos(a)
+                let ry = pt.y + ringR * sin(a)
+                ringStr += "\(fmtXY(rx, ry))\(i == 0 ? "D02*" : "D01*")\n"
+            }
+            let lblSegs = EnclosureVectorFont.strokeSegments(
+                text: tp.label,
+                centerXMM: pt.x,
+                centerYMM: pt.y - (ringR + 0.9),
+                letterHeightMM: 1.0,
+                rotationDeg: 0,
+                mirrorX: tp.side == .back
+            )
+            for (a, b) in lblSegs {
+                ringStr += "\(fmtXY(a.x, a.y))D02*\n\(fmtXY(b.x, b.y))D01*\n"
+            }
+            if tp.side == .front { fSilkBody += ringStr } else { bSilkBody += ringStr }
+        }
+
+        // Custom Silkscreen Vector Text (F.SilkS / B.SilkS)
+        for st in layout.silkTexts where !st.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let strokeW = max(0.12, min(0.32, st.fontSizeMM * 0.11))
+            let txtAp = circleAp(strokeW)
+            let segs = EnclosureVectorFont.strokeSegments(
+                text: st.text,
+                centerXMM: st.xMM,
+                centerYMM: st.yMM,
+                letterHeightMM: max(0.8, st.fontSizeMM),
+                rotationDeg: st.rotationDeg,
+                mirrorX: st.side == .back
+            )
+            guard !segs.isEmpty else { continue }
+            var block = "G04 Silkscreen text \(st.text)*\n\(txtAp)\n"
+            for (a, b) in segs {
+                block += "\(fmtXY(a.x, a.y))D02*\n\(fmtXY(b.x, b.y))D01*\n"
+            }
+            if st.side == .front { fSilkBody += block } else { bSilkBody += block }
         }
 
         func wrapGerber(_ layerDesc: String, body: String) -> String {
@@ -2537,6 +2855,16 @@ enum ManufacturingExporter {
         ctx.setLineWidth(1.2)
         ctx.stroke(boardRect)
 
+        // Custom milled board cutouts
+        for cut in layout.boardCutouts {
+            let r = cut.rectMM
+            let tl = map(PCBPointMM(x: Double(r.minX), y: Double(r.maxY)))
+            let cutRect = CGRect(x: tl.x, y: tl.y, width: CGFloat(cut.widthMM) * ptPerMM, height: CGFloat(cut.heightMM) * ptPerMM)
+            ctx.setStrokeColor(CGColor(red: 0.15, green: 0.15, blue: 0.15, alpha: 1))
+            ctx.setLineWidth(1.0)
+            ctx.stroke(cutRect)
+        }
+
         // Traces
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
@@ -2596,6 +2924,19 @@ enum ManufacturingExporter {
             ctx.fillEllipse(in: CGRect(x: pt.x - outer * 0.5, y: pt.y - outer * 0.5, width: outer, height: outer))
             ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
             ctx.fillEllipse(in: CGRect(x: pt.x - drill * 0.5, y: pt.y - drill * 0.5, width: drill, height: drill))
+        }
+
+        // Test points
+        for tp in layout.testPoints {
+            let pt = map(PCBPointMM(x: tp.xMM, y: tp.yMM))
+            let outer = CGFloat(tp.padDiameterMM) * ptPerMM
+            ctx.setFillColor(CGColor(red: 0.85, green: 0.68, blue: 0.22, alpha: 1))
+            ctx.fillEllipse(in: CGRect(x: pt.x - outer * 0.5, y: pt.y - outer * 0.5, width: outer, height: outer))
+            if tp.style == .thtLoop && tp.drillMM > 0 {
+                let dr = CGFloat(tp.drillMM) * ptPerMM
+                ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                ctx.fillEllipse(in: CGRect(x: pt.x - dr * 0.5, y: pt.y - dr * 0.5, width: dr, height: dr))
+            }
         }
 
         // 10 mm calibration scale bar below board

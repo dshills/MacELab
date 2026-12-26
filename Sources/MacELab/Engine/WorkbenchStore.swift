@@ -3228,11 +3228,23 @@ final class WorkbenchStore: ObservableObject {
         savePhysicalLayouts()
     }
 
-    func addPCBTrace(netID: String, layer: PCBLayer, points: [PCBPointMM]) {
+    func addPCBTrace(netID: String, layer: PCBLayer, points: [PCBPointMM], widthMM: Double? = nil) {
         guard points.count >= 2 else { return }
         pushPCBUndo()
         let id = "T\(pcbLayout.traces.count + 1)-\(UUID().uuidString.prefix(3))"
-        pcbLayout.traces.append(PCBTrace(id: id, netID: netID, layer: layer, widthMM: pcbLayout.defaultTraceWidthMM, points: points))
+        let resolvedW = max(pcbLayout.designRules.minTraceWidthMM, widthMM ?? pcbLayout.defaultTraceWidthMM)
+        pcbLayout.traces.append(PCBTrace(id: id, netID: netID, layer: layer, widthMM: resolvedW, points: points))
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+    }
+
+    func updatePCBTrace(id: String, layer: PCBLayer? = nil, widthMM: Double? = nil, points: [PCBPointMM]? = nil) {
+        guard let idx = pcbLayout.traces.firstIndex(where: { $0.id == id }) else { return }
+        pushPCBUndo()
+        if let layer { pcbLayout.traces[idx].layer = layer }
+        if let widthMM { pcbLayout.traces[idx].widthMM = max(pcbLayout.designRules.minTraceWidthMM, widthMM) }
+        if let points, points.count >= 2 { pcbLayout.traces[idx].points = points }
         pcbLayout.isUserCustomized = true
         pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
@@ -3258,10 +3270,211 @@ final class WorkbenchStore: ObservableObject {
         savePhysicalLayouts()
     }
 
+    func movePCBVia(id: String, to point: PCBPointMM) {
+        guard let idx = pcbLayout.vias.firstIndex(where: { $0.id == id }) else { return }
+        pushPCBUndo()
+        pcbLayout.vias[idx].xMM = point.x
+        pcbLayout.vias[idx].yMM = point.y
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+    }
+
     func removePCBVia(id: String) {
         guard pcbLayout.vias.contains(where: { $0.id == id }) else { return }
         pushPCBUndo()
         pcbLayout.vias.removeAll { $0.id == id }
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+    }
+
+    // MARK: - Interactive PCB Hand-Finishing (Test Points, Custom Silkscreen Text & Board Cutouts)
+
+    @discardableResult
+    func addPCBTestPoint(
+        netID: String,
+        label: String? = nil,
+        at point: PCBPointMM,
+        side: PCBBoardSide = .front,
+        style: PCBTestPointStyle = .smdPad
+    ) -> PCBTestPoint {
+        pushPCBUndo()
+        let nextNum = (pcbLayout.testPoints.compactMap { tp -> Int? in
+            tp.id.hasPrefix("TP") ? Int(tp.id.dropFirst(2)) : nil
+        }.max() ?? pcbLayout.testPoints.count) + 1
+        let tpID = "TP\(nextNum)"
+        let resolvedLabel = (label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? label!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : (netID == netInfo.groundNetID ? "\(tpID) GND" : "\(tpID) \(netID)")
+        let tp = PCBTestPoint(id: tpID, label: resolvedLabel, netID: netID, xMM: point.x, yMM: point.y, side: side, style: style)
+        pcbLayout.testPoints.append(tp)
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+        notify("Placed \(tp.label) (\(style.rawValue))")
+        return tp
+    }
+
+    func updatePCBTestPoint(
+        id: String,
+        label: String? = nil,
+        netID: String? = nil,
+        point: PCBPointMM? = nil,
+        side: PCBBoardSide? = nil,
+        style: PCBTestPointStyle? = nil
+    ) {
+        guard let idx = pcbLayout.testPoints.firstIndex(where: { $0.id == id }) else { return }
+        pushPCBUndo()
+        if let label { pcbLayout.testPoints[idx].label = label }
+        if let netID { pcbLayout.testPoints[idx].netID = netID }
+        if let point {
+            pcbLayout.testPoints[idx].xMM = point.x
+            pcbLayout.testPoints[idx].yMM = point.y
+        }
+        if let side { pcbLayout.testPoints[idx].side = side }
+        if let style {
+            pcbLayout.testPoints[idx].style = style
+            pcbLayout.testPoints[idx].padDiameterMM = style == .thtLoop ? 2.2 : 1.8
+            pcbLayout.testPoints[idx].drillMM = style == .thtLoop ? 1.0 : 0.0
+        }
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+    }
+
+    func removePCBTestPoint(id: String) {
+        guard pcbLayout.testPoints.contains(where: { $0.id == id }) else { return }
+        pushPCBUndo()
+        pcbLayout.testPoints.removeAll { $0.id == id }
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+    }
+
+    @discardableResult
+    func addPCBSilkText(
+        text: String,
+        at point: PCBPointMM,
+        side: PCBBoardSide = .front,
+        fontSizeMM: Double = 1.6,
+        rotationDeg: Int = 0
+    ) -> PCBSilkText {
+        pushPCBUndo()
+        let id = "TXT-\(UUID().uuidString.prefix(5))"
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let item = PCBSilkText(
+            id: id,
+            text: clean.isEmpty ? documentTitle : clean,
+            xMM: point.x,
+            yMM: point.y,
+            side: side,
+            fontSizeMM: max(0.8, min(6.0, fontSizeMM)),
+            rotationDeg: ((rotationDeg % 360) + 360) % 360
+        )
+        pcbLayout.silkTexts.append(item)
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+        notify("Added silkscreen text “\(item.text)”")
+        return item
+    }
+
+    func updatePCBSilkText(
+        id: String,
+        text: String? = nil,
+        point: PCBPointMM? = nil,
+        side: PCBBoardSide? = nil,
+        fontSizeMM: Double? = nil,
+        rotationDeg: Int? = nil
+    ) {
+        guard let idx = pcbLayout.silkTexts.firstIndex(where: { $0.id == id }) else { return }
+        pushPCBUndo()
+        if let text { pcbLayout.silkTexts[idx].text = text }
+        if let point {
+            pcbLayout.silkTexts[idx].xMM = point.x
+            pcbLayout.silkTexts[idx].yMM = point.y
+        }
+        if let side { pcbLayout.silkTexts[idx].side = side }
+        if let fontSizeMM { pcbLayout.silkTexts[idx].fontSizeMM = max(0.8, min(6.0, fontSizeMM)) }
+        if let rotationDeg { pcbLayout.silkTexts[idx].rotationDeg = ((rotationDeg % 360) + 360) % 360 }
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+    }
+
+    func removePCBSilkText(id: String) {
+        guard pcbLayout.silkTexts.contains(where: { $0.id == id }) else { return }
+        pushPCBUndo()
+        pcbLayout.silkTexts.removeAll { $0.id == id }
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+    }
+
+    @discardableResult
+    func addPCBBoardCutout(
+        label: String = "Slot",
+        kind: PCBBoardCutoutKind = .slot,
+        at point: PCBPointMM,
+        widthMM: Double = 10.0,
+        heightMM: Double = 4.0,
+        cornerRadiusMM: Double = 1.0
+    ) -> PCBBoardCutout {
+        pushPCBUndo()
+        let nextNum = pcbLayout.boardCutouts.count + 1
+        let item = PCBBoardCutout(
+            id: "CUT-\(UUID().uuidString.prefix(5))",
+            label: label.isEmpty ? "Cutout \(nextNum)" : label,
+            kind: kind,
+            xMM: point.x,
+            yMM: point.y,
+            widthMM: max(1.5, min(pcbLayout.widthMM - 4.0, widthMM)),
+            heightMM: max(1.5, min(pcbLayout.heightMM - 4.0, heightMM)),
+            cornerRadiusMM: max(0.0, min(min(widthMM, heightMM) * 0.45, cornerRadiusMM))
+        )
+        pcbLayout.boardCutouts.append(item)
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+        notify("Added \(kind.rawValue) (\(String(format: "%.1f×%.1f mm", item.widthMM, item.heightMM)))")
+        return item
+    }
+
+    func updatePCBBoardCutout(
+        id: String,
+        label: String? = nil,
+        kind: PCBBoardCutoutKind? = nil,
+        point: PCBPointMM? = nil,
+        widthMM: Double? = nil,
+        heightMM: Double? = nil,
+        cornerRadiusMM: Double? = nil
+    ) {
+        guard let idx = pcbLayout.boardCutouts.firstIndex(where: { $0.id == id }) else { return }
+        pushPCBUndo()
+        if let label { pcbLayout.boardCutouts[idx].label = label }
+        if let kind { pcbLayout.boardCutouts[idx].kind = kind }
+        if let point {
+            pcbLayout.boardCutouts[idx].xMM = point.x
+            pcbLayout.boardCutouts[idx].yMM = point.y
+        }
+        if let widthMM { pcbLayout.boardCutouts[idx].widthMM = max(1.5, min(pcbLayout.widthMM - 2.0, widthMM)) }
+        if let heightMM { pcbLayout.boardCutouts[idx].heightMM = max(1.5, min(pcbLayout.heightMM - 2.0, heightMM)) }
+        if let cornerRadiusMM {
+            let maxR = min(pcbLayout.boardCutouts[idx].widthMM, pcbLayout.boardCutouts[idx].heightMM) * 0.45
+            pcbLayout.boardCutouts[idx].cornerRadiusMM = max(0.0, min(maxR, cornerRadiusMM))
+        }
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
+        savePhysicalLayouts()
+    }
+
+    func removePCBBoardCutout(id: String) {
+        guard pcbLayout.boardCutouts.contains(where: { $0.id == id }) else { return }
+        pushPCBUndo()
+        pcbLayout.boardCutouts.removeAll { $0.id == id }
+        pcbLayout.isUserCustomized = true
+        pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()
     }
 

@@ -610,6 +610,28 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             SCNTransaction.commit()
         }
 
+        private static func makeSilkTextTexture(_ text: String) -> NSImage? {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let font = NSFont.monospacedSystemFont(ofSize: 44, weight: .bold)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor(white: 0.96, alpha: 0.96)
+            ]
+            let ns = trimmed as NSString
+            let size = ns.size(withAttributes: attrs)
+            let pad: CGFloat = 10
+            let w = max(16, ceil(size.width + pad * 2))
+            let h = max(16, ceil(size.height + pad * 2))
+            let img = NSImage(size: NSSize(width: w, height: h))
+            img.lockFocus()
+            NSColor.clear.setFill()
+            NSRect(x: 0, y: 0, width: w, height: h).fill()
+            ns.draw(at: NSPoint(x: pad, y: pad), withAttributes: attrs)
+            img.unlockFocus()
+            return img
+        }
+
         private func makeThermalTexture(grid: PCBThermalGrid) -> NSImage? {
             guard grid.cols >= 2 && grid.rows >= 2 else { return nil }
             let w = grid.cols * 4
@@ -838,6 +860,68 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             for via in layout.vias {
                 _ = add(SCNCylinder(radius: CGFloat(via.outerMM) * 0.5 * s, height: thickness + 0.016), mat: via.purpose == .thermal ? thermalViaMat : goldMat, at: pos(via.xMM, via.yMM, z: 0), to: staticCopperAndPadsGroup)
                 _ = add(SCNCylinder(radius: CGFloat(via.drillMM) * 0.5 * s, height: thickness + 0.020), mat: darkHoleMat, at: pos(via.xMM, via.yMM, z: 0), to: staticCopperAndPadsGroup)
+            }
+
+            // Custom Milled Board Cutouts & Edge Notches (dark milled pocket + FR-4 edge wall)
+            for cut in layout.boardCutouts {
+                let cw = max(0.12, CGFloat(cut.widthMM) * s)
+                let ch = max(0.12, CGFloat(cut.heightMM) * s)
+                let cr = min(CGFloat(cut.cornerRadiusMM) * s, min(cw, ch) * 0.45)
+                let rim = SCNBox(width: cw + 0.022, height: thickness + 0.012, length: ch + 0.022, chamferRadius: cr)
+                _ = add(rim, mat: edgeMat, at: pos(cut.xMM, cut.yMM, z: 0), to: staticCopperAndPadsGroup)
+                let pocket = SCNBox(width: cw, height: thickness + 0.024, length: ch, chamferRadius: cr)
+                _ = add(pocket, mat: darkHoleMat, at: pos(cut.xMM, cut.yMM, z: 0), to: staticCopperAndPadsGroup)
+            }
+
+            // User-Placed Bench Test Points (Gold SMD pad or THT pad + brass/silver scope probe loop)
+            for tp in layout.testPoints {
+                let r = max(0.05, CGFloat(tp.padDiameterMM) * 0.5 * s)
+                if tp.style == .thtLoop {
+                    _ = add(SCNCylinder(radius: r, height: thickness + 0.018), mat: goldMat, at: pos(tp.xMM, tp.yMM, z: 0), to: staticCopperAndPadsGroup)
+                    let dr = max(0.025, CGFloat(max(0.5, tp.drillMM)) * 0.5 * s)
+                    _ = add(SCNCylinder(radius: dr, height: thickness + 0.022), mat: darkHoleMat, at: pos(tp.xMM, tp.yMM, z: 0), to: staticCopperAndPadsGroup)
+                    // Standing scope-clip wire loop on the chosen board side
+                    let loopSign: CGFloat = tp.side == .back ? -1.0 : 1.0
+                    let loopR = max(0.08, r * 0.85)
+                    let loopTorus = SCNTorus(ringRadius: loopR, pipeRadius: 0.022)
+                    _ = add(
+                        loopTorus,
+                        mat: silverMat,
+                        at: pos(tp.xMM, tp.yMM, z: loopSign * (thickness * 0.5 + loopR * 0.9)),
+                        to: staticCopperAndPadsGroup,
+                        euler: SCNVector3(Float.pi * 0.5, 0, 0)
+                    )
+                } else {
+                    let padZ: CGFloat = tp.side == .back ? -(thickness * 0.5 + 0.008) : (thickness * 0.5 + 0.008)
+                    _ = add(SCNCylinder(radius: r, height: 0.014), mat: goldMat, at: pos(tp.xMM, tp.yMM, z: padZ), to: staticCopperAndPadsGroup)
+                }
+            }
+
+            // Custom Silkscreen Text Labels on Top/Bottom Board Face
+            for st in layout.silkTexts where !st.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let tex = Self.makeSilkTextTexture(st.text) {
+                    let textH = max(0.10, CGFloat(st.fontSizeMM) * s * 1.15)
+                    let aspect = tex.size.width / max(1, tex.size.height)
+                    let plane = SCNPlane(width: textH * aspect, height: textH)
+                    let mat = SCNMaterial()
+                    mat.diffuse.contents = tex
+                    mat.emission.contents = NSColor(white: 0.95, alpha: 0.22)
+                    mat.isDoubleSided = false
+                    mat.writesToDepthBuffer = false
+                    plane.materials = [mat]
+                    let n = SCNNode(geometry: plane)
+                    let rad = Float(Double(st.rotationDeg) * .pi / 180.0)
+                    if st.side == .back {
+                        n.position = pos(st.xMM, st.yMM, z: -(thickness * 0.5 + 0.011))
+                        n.simdOrientation = simd_quatf(angle: rad, axis: SIMD3<Float>(0, 1, 0))
+                            * simd_quatf(angle: Float.pi * 0.5, axis: SIMD3<Float>(1, 0, 0))
+                    } else {
+                        n.position = pos(st.xMM, st.yMM, z: thickness * 0.5 + 0.011)
+                        n.simdOrientation = simd_quatf(angle: -rad, axis: SIMD3<Float>(0, 1, 0))
+                            * simd_quatf(angle: -Float.pi * 0.5, axis: SIMD3<Float>(1, 0, 0))
+                    }
+                    boardRoot.addChildNode(n)
+                }
             }
 
             // Populated 3D Physical Components
@@ -1363,7 +1447,16 @@ enum PCB3DGeometryDiff {
         let zoneList = layout.powerZones.map {
             "\($0.id):\($0.label):\(Int(($0.xMM * 10).rounded())):\(Int(($0.yMM * 10).rounded())):\(Int(($0.widthMM * 10).rounded()))x\(Int(($0.heightMM * 10).rounded()))"
         }.joined(separator: ",")
-        let trSig = "\(Int((layout.widthMM * 10).rounded()))-\(Int((layout.heightMM * 10).rounded()))-\(layout.stackup.rawValue)-\(xRayMode)-\(layout.mountingHoles)-\(layout.groundPourEnabled)-\(trList)-\(viaList)-\(zoneList)"
+        let tpList = layout.testPoints.map {
+            "\($0.id):\($0.label):\($0.side.rawValue):\($0.style.rawValue):\(Int(($0.xMM * 20).rounded())):\(Int(($0.yMM * 20).rounded())):\(Int(($0.padDiameterMM * 20).rounded()))"
+        }.joined(separator: ",")
+        let silkList = layout.silkTexts.map {
+            "\($0.id):\($0.text):\($0.side.rawValue):\($0.rotationDeg):\(Int(($0.xMM * 20).rounded())):\(Int(($0.yMM * 20).rounded())):\(Int(($0.fontSizeMM * 20).rounded()))"
+        }.joined(separator: ",")
+        let cutList = layout.boardCutouts.map {
+            "\($0.id):\($0.kind.rawValue):\(Int(($0.xMM * 20).rounded())):\(Int(($0.yMM * 20).rounded())):\(Int(($0.widthMM * 20).rounded()))x\(Int(($0.heightMM * 20).rounded())):\(Int(($0.cornerRadiusMM * 20).rounded()))"
+        }.joined(separator: ",")
+        let trSig = "\(Int((layout.widthMM * 10).rounded()))-\(Int((layout.heightMM * 10).rounded()))-\(layout.stackup.rawValue)-\(xRayMode)-\(layout.mountingHoles)-\(layout.groundPourEnabled)-\(trList)-\(viaList)-\(zoneList)-\(tpList)-\(silkList)-\(cutList)"
         let compSig = components.map { "\($0.id):\($0.kind):\($0.value ?? 0)" }.joined(separator: ",")
         return "\(trSig)|\(plSig)|\(compSig)"
     }

@@ -28,7 +28,13 @@ enum KiCadExporter {
         for n in netInfo.terminalToNet.values where !n.isEmpty { netNameSet.insert(n) }
         for tr in layout.traces where !tr.netID.isEmpty { netNameSet.insert(tr.netID) }
         for v in layout.vias where !v.netID.isEmpty { netNameSet.insert(v.netID) }
+        for tp in layout.testPoints where !tp.netID.isEmpty { netNameSet.insert(tp.netID) }
         if let g = netInfo.groundNetID, !g.isEmpty { netNameSet.insert(g) }
+
+        let posix = Locale(identifier: "en_US_POSIX")
+        func fmt(_ format: String, _ args: CVarArg...) -> String {
+            String(format: format, locale: posix, arguments: args)
+        }
 
         let sortedNets = netNameSet.sorted()
         var netIndexByName: [String: Int] = ["": 0]
@@ -184,7 +190,95 @@ enum KiCadExporter {
         } else {
             out += "  (gr_rect (start \(String(format: "%.4f %.4f", kx(0), ky(0)))) (end \(String(format: "%.4f %.4f", kx(bw), ky(bh)))) (stroke (width 0.15) (type default)) (fill none) (layer \"Edge.Cuts\") (tstamp \"\(nextTstamp())\"))\n"
         }
+
+        // Custom Milled Board Cutouts & Edge Notches
+        for cut in layout.boardCutouts {
+            let rect = cut.rectMM
+            let strictlyInterior = rect.minX > 0.25 && rect.minY > 0.25 && rect.maxX < bw - 0.25 && rect.maxY < bh - 0.25
+            let cutLayer = strictlyInterior ? "Edge.Cuts" : "Dwgs.User"
+            let cr = min(max(0.0, cut.cornerRadiusMM), min(cut.widthMM, cut.heightMM) * 0.45)
+            let x0 = Double(rect.minX), y0 = Double(rect.minY), x1 = Double(rect.maxX), y1 = Double(rect.maxY)
+            if cr >= 0.2 {
+                let cSegs: [(Double, Double, Double, Double)] = [
+                    (x0 + cr, y0, x1 - cr, y0),
+                    (x1, y0 + cr, x1, y1 - cr),
+                    (x1 - cr, y1, x0 + cr, y1),
+                    (x0, y1 - cr, x0, y0 + cr)
+                ]
+                for s in cSegs {
+                    if hypot(s.2 - s.0, s.3 - s.1) < 1e-4 { continue }
+                    out += "  (gr_line (start \(fmt("%.4f %.4f", kx(s.0), ky(s.1)))) (end \(fmt("%.4f %.4f", kx(s.2), ky(s.3)))) (stroke (width 0.15) (type default)) (layer \"\(cutLayer)\") (tstamp \"\(nextTstamp())\"))\n"
+                }
+                let d45 = cr * (1.0 - sqrt(0.5))
+                let cArcs: [(Double, Double, Double, Double, Double, Double)] = [
+                    (x1 - cr, y0,      x1 - d45, y0 + d45, x1, y0 + cr),
+                    (x1, y1 - cr,      x1 - d45, y1 - d45, x1 - cr, y1),
+                    (x0 + cr, y1,      x0 + d45, y1 - d45, x0, y1 - cr),
+                    (x0, y0 + cr,      x0 + d45, y0 + d45, x0 + cr, y0)
+                ]
+                for a in cArcs {
+                    out += "  (gr_arc (start \(fmt("%.4f %.4f", kx(a.0), ky(a.1)))) (mid \(fmt("%.4f %.4f", kx(a.2), ky(a.3)))) (end \(fmt("%.4f %.4f", kx(a.4), ky(a.5)))) (stroke (width 0.15) (type default)) (layer \"\(cutLayer)\") (tstamp \"\(nextTstamp())\"))\n"
+                }
+            } else {
+                out += "  (gr_rect (start \(fmt("%.4f %.4f", kx(x0), ky(y0)))) (end \(fmt("%.4f %.4f", kx(x1), ky(y1)))) (stroke (width 0.15) (type default)) (fill none) (layer \"\(cutLayer)\") (tstamp \"\(nextTstamp())\"))\n"
+            }
+        }
         out += "\n"
+
+        // Custom Silkscreen Text & Board Legends
+        for st in layout.silkTexts where !st.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let isBack = st.side == .back
+            let silkLayer = isBack ? "B.SilkS" : "F.SilkS"
+            let kicadAngle = (-st.rotationDeg % 360 + 360) % 360
+            let sz = max(0.8, min(10.0, st.fontSizeMM))
+            let thick = max(0.12, min(0.35, sz * 0.14))
+            let mirror = isBack ? " (justify mirror)" : ""
+            out += """
+              (gr_text "\(esc(st.text))" (at \(fmt("%.4f %.4f %d", kx(st.xMM), ky(st.yMM), kicadAngle))) (layer "\(silkLayer)") (tstamp "\(nextTstamp())")
+                (effects (font (size \(fmt("%.3f %.3f", sz, sz))) (thickness \(fmt("%.3f", thick))))\(mirror))
+              )
+
+            """
+        }
+
+        // User-Placed Bench Test Points (SMD Pad or THT Scope Loop)
+        for tp in layout.testPoints {
+            let isBack = tp.side == .back
+            let cuLayer = isBack ? "B.Cu" : "F.Cu"
+            let silkLayer = isBack ? "B.SilkS" : "F.SilkS"
+            let maskLayer = isBack ? "B.Mask" : "F.Mask"
+            let fabLayer = isBack ? "B.Fab" : "F.Fab"
+            let netIdx = netIndexByName[tp.netID] ?? 0
+            let padDia = max(0.8, tp.padDiameterMM)
+            let ringR = padDia * 0.5 + 0.35
+            let mirror = isBack ? " (justify mirror)" : ""
+            let fpName = tp.style == .thtLoop
+                ? "TestPoint:TestPoint_THTPad_D\(fmt("%.1f", padDia))mm_Drill\(fmt("%.1f", max(0.5, tp.drillMM)))mm"
+                : "TestPoint:TestPoint_Pad_D\(fmt("%.1f", padDia))mm"
+
+            out += """
+              (footprint "\(fpName)" (layer "\(cuLayer)")
+                (tstamp "\(nextTstamp())")
+                (at \(fmt("%.4f %.4f", kx(tp.xMM), ky(tp.yMM))))
+                (fp_text reference "\(esc(tp.label))" (at 0 \(fmt("%.3f", -(ringR + 1.0))) 0) (layer "\(silkLayer)")
+                  (effects (font (size 1 1) (thickness 0.15))\(mirror))
+                  (tstamp "\(nextTstamp())")
+                )
+                (fp_text value "\(esc(tp.netID))" (at 0 \(fmt("%.3f", ringR + 1.0)) 0) (layer "\(fabLayer)") hide
+                  (effects (font (size 1 1) (thickness 0.15))\(mirror))
+                  (tstamp "\(nextTstamp())")
+                )
+                (fp_circle (center 0 0) (end \(fmt("%.4f", ringR)) 0) (stroke (width 0.12) (type default)) (fill none) (layer "\(silkLayer)") (tstamp "\(nextTstamp())"))
+
+            """
+            if tp.style == .thtLoop {
+                let drill = max(0.5, min(padDia - 0.35, tp.drillMM))
+                out += "    (pad \"1\" thru_hole circle (at 0 0) (size \(fmt("%.4f %.4f", padDia, padDia))) (drill \(fmt("%.4f", drill))) (layers \"*.Cu\" \"*.Mask\") (net \(netIdx) \"\(esc(tp.netID))\") (tstamp \"\(nextTstamp())\"))\n"
+            } else {
+                out += "    (pad \"1\" smd circle (at 0 0) (size \(fmt("%.4f %.4f", padDia, padDia))) (layers \"\(cuLayer)\" \"\(maskLayer)\") (net \(netIdx) \"\(esc(tp.netID))\") (tstamp \"\(nextTstamp())\"))\n"
+            }
+            out += "  )\n\n"
+        }
 
         // M3 Mounting Holes
         for (idx, hole) in layout.mountingHoleCenters.enumerated() {
