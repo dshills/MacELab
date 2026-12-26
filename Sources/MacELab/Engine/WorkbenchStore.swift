@@ -263,7 +263,17 @@ final class WorkbenchStore: ObservableObject {
     @Published var isBusy = false
     @Published var isOptimizingPCB = false
     @Published var isViewingLocalIndustrialPCB = false
-    @Published var isActiveTab = true
+    @Published var isActiveTab = true {
+        didSet {
+            guard oldValue != isActiveTab else { return }
+            if !isActiveTab {
+                pollTask?.cancel()
+                pollTask = nil
+            } else if isConnected && !isDetached {
+                startPollingLoop()
+            }
+        }
+    }
     private var optimizingIndustrialSignature: String?
     private var forceAcceptNextBackendEnvelope = false
 
@@ -310,6 +320,7 @@ final class WorkbenchStore: ObservableObject {
     private var lastSyncedLayoutStamp: (generation: UInt64, commandRev: UInt64)?
     private var lastPCBPhysicsRefreshTime: TimeInterval = 0
     private var cachedLightweightNetInfo: (key: String, value: PhysicalNetInfo)?
+    private var cachedComponentsByID: (key: String, value: [String: ComponentModel])?
     private static let layoutSaveQueue = DispatchQueue(label: "com.dshills.macelab.layout-save", qos: .utility)
     private var consecutivePollFailures: Int = 0
     private var inFlightBootstrap: Task<Void, Never>?
@@ -349,6 +360,13 @@ final class WorkbenchStore: ObservableObject {
                 self.isApplyingExternalAppearance = false
             }
         }
+    }
+
+    func applySyncedAppearance(_ next: AppAppearance) {
+        guard appearance != next else { return }
+        isApplyingExternalAppearance = true
+        appearance = next
+        isApplyingExternalAppearance = false
     }
 
     // MARK: - Lifecycle
@@ -461,17 +479,18 @@ final class WorkbenchStore: ObservableObject {
 
     private func startPollingLoop() {
         pollTask?.cancel()
+        guard isActiveTab && !isDetached else {
+            pollTask = nil
+            return
+        }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if !self.isActiveTab {
-                    try? await Task.sleep(nanoseconds: 750_000_000)
-                    continue
-                }
+                if !self.isActiveTab { break }
                 let delayNs = self.pollingIntervalNanoseconds()
                 try? await Task.sleep(nanoseconds: delayNs)
-                if Task.isCancelled { break }
-                if !self.isBusy && self.isActiveTab {
+                if Task.isCancelled || !self.isActiveTab { break }
+                if !self.isBusy {
                     await self.pollOnce()
                 }
             }
@@ -516,6 +535,9 @@ final class WorkbenchStore: ObservableObject {
             consecutivePollFailures += 1
             // Detect both owned child exits and dead external shared hosts after consecutive connection failures
             if !engineManager.isRunning || consecutivePollFailures >= 4 {
+                if consecutivePollFailures >= 4 {
+                    engineManager.invalidateUnreachableHost(url: engineManager.baseURL)
+                }
                 isConnected = false
                 startupError = engineManager.lastError ?? error.localizedDescription
             }
@@ -618,7 +640,7 @@ final class WorkbenchStore: ObservableObject {
             if selectedIDs.count <= 1 && selectedIDs.first != backendSel {
                 selectedIDs = [backendSel]
             }
-        } else if generationChanged {
+        } else if generationChanged || sheetChanged {
             selectedIDs.removeAll()
         }
 
@@ -773,8 +795,20 @@ final class WorkbenchStore: ObservableObject {
         let report = PCBPhysicsAnalyzer.analyze(layout: pcbLayout, snapshot: snap, precomputedNetInfo: netInfo, precomputedDRC: drc)
         let bundle = PCBAnalysisSnapshot(componentsByID: compsByID, netInfo: netInfo, ratsnest: ratsnest, drcViolations: drc, physicsReport: report)
         cachedPCBAnalysis = (topoKey, bundle)
-        lastPCBPhysicsRefreshTime = now
+        lastPCBPhysicsRefreshTime = ProcessInfo.processInfo.systemUptime
         return bundle
+    }
+
+    /// Lightweight cached component lookup table (avoids invoking full PCB DRC/physics in Breadboard or Schematic views).
+    var componentsByID: [String: ComponentModel] {
+        let snap = snapshot
+        let key = "\(snap?.document.generation ?? 0)|\(snap?.commandRevision ?? 0)|\(snap?.components.count ?? 0)"
+        if let cached = cachedComponentsByID, cached.key == key {
+            return cached.value
+        }
+        let map = Dictionary((snap?.components ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        cachedComponentsByID = (key, map)
+        return map
     }
 
     var breadboardIssues: [BreadboardIssue] {
@@ -817,7 +851,7 @@ final class WorkbenchStore: ObservableObject {
     }
 
     var totalExampleCount: Int {
-        allExamples.count
+        (catalog?.examples.count ?? 0) + IndustrialPCBExamples.industrialExamples.count
     }
 
     var activeScope: ScopeState? {
@@ -1364,7 +1398,7 @@ final class WorkbenchStore: ObservableObject {
                 Task {
                     let res = await runCommand("selection.move", params: [
                         "ids": .array(ids.map { .string($0) }),
-                        "delta": .object(["x": .number(dx), "y": .number(dy)])
+                        "offset": .object(["x": .number(dx), "y": .number(dy)])
                     ], silentError: true)
                     if res == nil {
                         for move in moves {
@@ -1669,12 +1703,12 @@ final class WorkbenchStore: ObservableObject {
 
     func connectWire(from: String, to: String) {
         guard from != to else { return }
+        wireStartPin = nil
         Task {
             await runCommand("wire.connect", params: [
                 "from": .string(from),
                 "to": .string(to)
             ])
-            wireStartPin = nil
         }
     }
 
@@ -2378,7 +2412,7 @@ final class WorkbenchStore: ObservableObject {
                     self.loadedAudioID = audioID
                     self.audioWaveformPeaks = Self.extractWAVPeaks(from: wavData, buckets: 72)
                 }
-                guard !self.isDetached && !Task.isCancelled else { return }
+                guard !self.isDetached && !Task.isCancelled && self.isActiveTab else { return }
                 let player = try AVAudioPlayer(data: wavData)
                 player.prepareToPlay()
                 self.audioPlayer = player
@@ -2408,6 +2442,8 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func stopAudioPlayback() {
+        audioLoadTask?.cancel()
+        audioLoadTask = nil
         audioPlayheadTask?.cancel()
         audioPlayheadTask = nil
         audioPlayer?.stop()
@@ -3178,6 +3214,15 @@ final class WorkbenchStore: ObservableObject {
         guard let idx = pcbLayout.placements.firstIndex(where: { $0.componentID == componentID }) else { return }
         pushPCBUndo()
         pcbLayout.placements[idx].footprintStyle = style
+        // Clear any assigned real part whose mount technology conflicts with the requested footprint style
+        if let rpID = assignedRealParts[componentID] ?? pcbLayout.placements[idx].realPartID,
+           let rp = PartsBinStore.shared.part(id: rpID) {
+            let conflictsWithRealPart = (style == .tht && rp.isSMD) || (style == .smd && !rp.isSMD)
+            if conflictsWithRealPart {
+                assignedRealParts.removeValue(forKey: componentID)
+                pcbLayout.placements[idx].realPartID = nil
+            }
+        }
         pcbLayout.isUserCustomized = true
         pcbLayout.engineVersion = PCBLayout.currentEngineVersion
         savePhysicalLayouts()

@@ -6,9 +6,11 @@ struct TroubleshootSheet: View {
 
     @State private var redProbe = ""
     @State private var blackProbe = ""
+    @State private var measuredPair: (red: String, black: String)?
     @State private var response: TroubleshootResponse?
     @State private var errorMessage: String?
     @State private var isLoading = false
+    @State private var requestTask: Task<Void, Never>?
 
     private var allTerminals: [String] {
         (store.snapshot?.components ?? []).flatMap { comp in
@@ -143,11 +145,12 @@ struct TroubleshootSheet: View {
                                     Text("DC VOLTS (STARTUP)")
                                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                         .foregroundStyle(.green.opacity(0.75))
-                                    if let v = response?.voltage {
+                                    let pairMatches = measuredPair?.red == redProbe && measuredPair?.black == blackProbe
+                                    if pairMatches, let v = response?.voltage {
                                         Text(EngineeringFormat.value(v, unit: "V", digits: 4))
                                             .font(.system(size: 28, weight: .bold, design: .monospaced))
                                             .foregroundStyle(Color(red: 0.48, green: 0.96, blue: 0.68))
-                                    } else if let reason = response?.reason, !reason.isEmpty {
+                                    } else if pairMatches, let reason = response?.reason, !reason.isEmpty {
                                         Text(reason)
                                             .font(.system(size: 12))
                                             .foregroundStyle(.orange)
@@ -187,23 +190,34 @@ struct TroubleshootSheet: View {
             }
             runTroubleshoot(trial: false)
         }
+        .onDisappear {
+            requestTask?.cancel()
+            requestTask = nil
+        }
     }
 
     private func runTroubleshoot(trial: Bool) {
         guard let client = store.client, let guards = store.currentGuards else { return }
+        let reqRed = redProbe
+        let reqBlack = blackProbe
+        requestTask?.cancel()
         isLoading = true
         errorMessage = nil
-        Task {
+        requestTask = Task {
             defer { isLoading = false }
             do {
-                response = try await client.troubleshoot(
-                    red: redProbe,
-                    black: blackProbe,
+                let res = try await client.troubleshoot(
+                    red: reqRed,
+                    black: reqBlack,
                     trial: trial,
                     revision: guards.revision,
                     generation: guards.generation
                 )
+                guard !Task.isCancelled else { return }
+                response = res
+                measuredPair = (reqRed, reqBlack)
             } catch {
+                guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
             }
         }

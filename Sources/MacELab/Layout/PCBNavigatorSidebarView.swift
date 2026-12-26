@@ -27,17 +27,6 @@ struct PCBNavigatorSidebarView: View {
     @State private var partFilter: PartFilter = .all
     @State private var searchText = ""
 
-    private var netInfo: PhysicalNetInfo { store.pcbAnalysis.netInfo }
-    private var physicsReport: PCBPhysicsReport { store.pcbAnalysis.physicsReport }
-
-    private var ratsnestByNet: [String: Int] {
-        var counts: [String: Int] = [:]
-        for line in store.pcbAnalysis.ratsnest {
-            counts[line.netID, default: 0] += 1
-        }
-        return counts
-    }
-
     private var traceLengthByNet: [String: Double] {
         var lengths: [String: Double] = [:]
         for tr in store.pcbLayout.traces {
@@ -46,14 +35,18 @@ struct PCBNavigatorSidebarView: View {
         return lengths
     }
 
-    private var componentsByID: [String: ComponentModel] {
-        store.pcbAnalysis.componentsByID
-    }
-
     var body: some View {
-        let report = physicsReport
-        let info = netInfo
-        let compsMap = componentsByID
+        let analysis = store.pcbAnalysis
+        let report = analysis.physicsReport
+        let info = analysis.netInfo
+        let compsMap = analysis.componentsByID
+        let unroutedByNet: [String: Int] = {
+            var counts: [String: Int] = [:]
+            for line in analysis.ratsnest {
+                counts[line.netID, default: 0] += 1
+            }
+            return counts
+        }()
 
         VStack(spacing: 0) {
             // Header + Board Summary
@@ -151,7 +144,7 @@ struct PCBNavigatorSidebarView: View {
                     case .parts:
                         partsListContent(compsMap: compsMap, report: report)
                     case .nets:
-                        netsListContent(info: info, report: report)
+                        netsListContent(info: info, report: report, unrouted: unroutedByNet)
                     case .rooms:
                         roomsListContent(report: report)
                     }
@@ -307,10 +300,9 @@ struct PCBNavigatorSidebarView: View {
     // MARK: - Nets Tab
 
     @ViewBuilder
-    private func netsListContent(info: PhysicalNetInfo, report: PCBPhysicsReport) -> some View {
+    private func netsListContent(info: PhysicalNetInfo, report: PCBPhysicsReport, unrouted: [String: Int]) -> some View {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lengths = traceLengthByNet
-        let unrouted = ratsnestByNet
 
         let sortedNets = info.netToTerminals.keys.sorted { a, b in
             let aGnd = a == info.groundNetID

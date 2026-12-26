@@ -126,8 +126,32 @@ enum OrderCSVImporter {
 
         // Claim LCSC column first so "LCSC Part Number" is never stolen by the generic "part number" MPN fallback
         let lcscIdx = claimCol(["lcsc part #", "lcsc part number", "lcsc part", "lcsc"])
-        let mpnIdx = claimCol(["manufacture part number", "manufacturer part number", "mfr.part", "mfr. no", "mfr part #", "mfr part", "mpn", "part number"])
-        let qtyIdx = claimCol(["order qty", "quantity", "qty", "in bin"])
+        let mpnIdx = claimCol([
+            "manufacture part number", "manufacturer part number",
+            "mfr. part number", "mfr. part #", "mfr.part", "mfr. no",
+            "mfr part #", "mfr part number", "mfr part", "mpn", "part number"
+        ])
+        // Avoid DigiKey/Mouser catalog stock columns like "Quantity Available" / "In Stock"
+        let qtyIdx: Int? = {
+            let candidates = ["order qty", "order quantity", "qty ordered", "quantity ordered", "quantity", "qty", "in bin"]
+            for cand in candidates {
+                if let idx = headers.enumerated().first(where: { !usedCols.contains($0.offset) && $0.element == cand })?.offset {
+                    usedCols.insert(idx); return idx
+                }
+            }
+            for cand in candidates {
+                if let idx = headers.enumerated().first(where: {
+                    !usedCols.contains($0.offset)
+                    && $0.element.contains(cand)
+                    && !$0.element.contains("available")
+                    && !$0.element.contains("stock")
+                })?.offset {
+                    usedCols.insert(idx); return idx
+                }
+            }
+            return nil
+        }()
+        let catIdx = claimCol(["category"])
         let pkgIdx = claimCol(["package", "footprint", "case"])
         let mfgIdx = claimCol(["manufacturer", "mfr", "brand"])
         let descIdx = claimCol(["description", "comment", "notes"])
@@ -147,7 +171,10 @@ enum OrderCSVImporter {
         for dataRow in rows.dropFirst() {
             let mpn = mpnIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let lcsc = lcscIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let qtyRaw = qtyIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil } ?? "1"
+            let qtyRaw: String = {
+                guard let qIdx = qtyIdx else { return "1" } // CSV has no qty column -> default 1 per listed part
+                return qIdx < dataRow.count ? dataRow[qIdx] : "" // Truncated footer/subtotal row -> blank, skip!
+            }()
             let qtyCleaned = qtyRaw.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
             let parsedQty: Int? = {
                 if let direct = Int(qtyCleaned) { return direct }
@@ -213,8 +240,9 @@ enum OrderCSVImporter {
                 let pkgRaw = pkgIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil } ?? ""
                 let mfgRaw = mfgIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil } ?? ""
                 let descRaw = descIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil } ?? ""
+                let catRaw = catIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil } ?? ""
                 let pkg = inferPackage(from: pkgRaw) ?? inferPackage(from: descRaw + " " + mpn) ?? .r0805
-                let (cat, kinds) = inferCategoryAndKinds(from: descRaw + " " + mpn)
+                let (cat, kinds) = inferCategoryAndKinds(from: descRaw + " " + mpn, explicitCategory: catRaw)
                 let slug = mpn.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
                 let baseID = "custom-ord-\(slug.isEmpty ? UUID().uuidString.prefix(8).lowercased() : slug)"
                 let resolvedID: String = {
@@ -292,8 +320,31 @@ enum OrderCSVImporter {
         return nil
     }
 
-    private static func inferCategoryAndKinds(from text: String) -> (RealPartCategory, [String]) {
+    private static func inferCategoryAndKinds(from text: String, explicitCategory: String = "") -> (RealPartCategory, [String]) {
+        let trimmedCat = explicitCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCat.isEmpty,
+           let matchedCat = RealPartCategory.allCases.first(where: { $0.rawValue.caseInsensitiveCompare(trimmedCat) == .orderedSame }) {
+            let l = text.lowercased()
+            switch matchedCat {
+            case .resistor: return (.resistor, ["resistor"])
+            case .capacitor: return (.capacitor, ["capacitor"])
+            case .inductor: return (.inductor, ["inductor"])
+            case .diode:
+                if l.contains("schottky") { return (.diode, ["schottky", "diode"]) }
+                if l.contains("zener") { return (.diode, ["zener"]) }
+                return (.diode, ["diode"])
+            case .led: return (.led, ["led"])
+            case .bjt: return (.bjt, matchesWord(#"\bpnp\b"#, in: l) ? ["pnp"] : ["npn"])
+            case .mosfetJfet:
+                if l.contains("jfet") { return (.mosfetJfet, (l.contains("p-ch") || l.contains("p-channel")) ? ["pjfet"] : ["njfet"]) }
+                return (.mosfetJfet, (l.contains("p-ch") || l.contains("p-channel") || l.contains("pmos")) ? ["pmos"] : ["nmos"])
+            case .opampAnalog: return (.opampAnalog, l.contains("comparator") ? ["comparator"] : ["opamp"])
+            case .regulator: return (.regulator, ["ldo-regulator", "linear-regulator"])
+            case .logicTimer: return (.logicTimer, matchesWord(#"\b(?:ne|lm|tlc|sa|na)?555\b"#, in: l) || l.contains("timer") ? ["timer555"] : ["logic-nand", "logic-and", "logic-or", "logic-nor", "logic-xor", "logic-xnor", "logic-not"])
+            }
+        }
         let l = text.lowercased()
+        if l.contains("jfet") { return (.mosfetJfet, (l.contains("p-ch") || l.contains("p-channel")) ? ["pjfet"] : ["njfet"]) }
         if l.contains("p-channel") || l.contains("pmos") || l.contains("p-ch mosfet") { return (.mosfetJfet, ["pmos"]) }
         if l.contains("mosfet") || l.contains("nmos") || l.contains("n-channel") { return (.mosfetJfet, ["nmos"]) }
         if matchesWord(#"\bpnp\b"#, in: l) { return (.bjt, ["pnp"]) }
@@ -305,7 +356,7 @@ enum OrderCSVImporter {
         if l.contains("zener") { return (.diode, ["zener"]) }
         if l.contains("diode") || l.contains("rectifier") { return (.diode, ["diode"]) }
         if matchesWord(#"\bled\b"#, in: l) || l.contains("light emitting") { return (.led, ["led"]) }
-        if l.contains("555") || l.contains("timer") { return (.logicTimer, ["timer555"]) }
+        if matchesWord(#"\b(?:ne|lm|tlc|sa|na)?555\b"#, in: l) || l.contains("timer") { return (.logicTimer, ["timer555"]) }
         if l.contains("inductor") || l.contains("choke") { return (.inductor, ["inductor"]) }
         if matchesWord(#"\bcap(?:acitor)?s?\b"#, in: l) || l.contains("mlcc") || l.contains("x7r") || l.contains("c0g") { return (.capacitor, ["capacitor"]) }
         return (.resistor, ["resistor"])

@@ -182,17 +182,41 @@ enum BenchMultimeterEngine {
         let deltaV: Double? = (vRed != nil && vBlk != nil) ? (vRed! - vBlk!) : nil
         let redBranch = resolvedBranchCurrent(red)
         let blkBranch = resolvedBranchCurrent(effectiveBlack)
-        let iBranchInfo: (value: Double, label: String, isNetFallback: Bool)? = {
-            if let r = redBranch { return (r.value, red.label, r.isNetFallback) }
-            if let b = blkBranch { return (b.value, effectiveBlack.label, b.isNetFallback) }
+        let iBranchInfo: (value: Double, label: String, netID: String?, isNetFallback: Bool)? = {
+            if let r = redBranch { return (r.value, red.label, redNet, r.isNetFallback) }
+            if let b = blkBranch { return (b.value, effectiveBlack.label, blkNet, b.isNetFallback) }
             return nil
         }()
         let iBranch = iBranchInfo?.value
 
-        // Continuity: when both probes are on the physical breadboard, test actual breadboard wiring (never fall through to schematic net!)
+        // Helper: checks if a physical breadboard strip is electrically wired to a grounded strip/rail on the breadboard
+        func isBreadboardStripPhysicallyGrounded(_ stripID: String) -> Bool {
+            let root = bbFind(stripID)
+            if stripID.hasPrefix("rail-top-neg") || stripID.hasPrefix("rail-bot-neg") { return true }
+            if let gndNet = netInfo.groundNetID {
+                // Check if any jumper ties this strip to a negative power rail or to a terminal on GND
+                for j in breadboard.jumpers {
+                    if bbFind(j.from.stripID) == root {
+                        if j.from.stripID.contains("-neg") || j.to.stripID.contains("-neg") { return true }
+                    }
+                }
+                for ref in stripToTerms[root] ?? [] {
+                    if netInfo.terminalToNet[ref] == gndNet { return true }
+                }
+            }
+            return false
+        }
+
+        // Continuity: when probing on the physical breadboard, test actual breadboard wiring (never fall through to schematic net!)
         let continuous: Bool = {
             if let rSid = red.breadboardStripID, let bSid = effectiveBlack.breadboardStripID {
                 return bbFind(rSid) == bbFind(bSid)
+            }
+            if let rSid = red.breadboardStripID, effectiveBlack.isGround {
+                return isBreadboardStripPhysicallyGrounded(rSid)
+            }
+            if let bSid = effectiveBlack.breadboardStripID, red.isGround {
+                return isBreadboardStripPhysicallyGrounded(bSid)
             }
             if red.isGround && effectiveBlack.isGround { return true }
             if let rt = red.terminalRef, !rt.isEmpty, rt == effectiveBlack.terminalRef { return true }
@@ -213,34 +237,43 @@ enum BenchMultimeterEngine {
         var scopeRMS: Double?
         var scopePkPk: Double?
         let needsACStats = (mode == .voltsAC)
+
+        // Match differential voltage scope trace across ANY two probed nodes (same component, cross-component, or breadboard!)
+        if needsACStats, !continuous, let rn = redNet, let bn = blkNet, rn != bn {
+            if let tr = snapshot?.scope?.traces?.first(where: { tr in
+                guard tr.probe.unit == "V" else { return false }
+                let pPos = tr.probe.positive
+                let pRef = tr.probe.reference
+                if let rRef = red.terminalRef, let bRef = effectiveBlack.terminalRef,
+                   (pPos == rRef && pRef == bRef) || (pPos == bRef && pRef == rRef) {
+                    return true
+                }
+                let posNet = pPos.flatMap { netInfo.terminalToNet[$0] }
+                let refNet: String? = {
+                    if let pRef {
+                        if pRef == "GND" || pRef == "ground" { return netInfo.groundNetID }
+                        return netInfo.terminalToNet[pRef]
+                    }
+                    return netInfo.groundNetID
+                }()
+                guard let posNet, let refNet else { return false }
+                return (posNet == rn && refNet == bn) || (posNet == bn && refNet == rn)
+            }), let stats = acStats(from: tr.points) {
+                scopePkPk = stats.pkPk
+                scopeRMS = stats.rms
+            }
+        }
+
         if let rRef = red.terminalRef, let bRef = effectiveBlack.terminalRef, rRef != bRef {
             let rComp = String(rRef.split(separator: ".").first ?? "")
             let bComp = String(bRef.split(separator: ".").first ?? "")
-            if !rComp.isEmpty && rComp == bComp {
-                // Only accept a voltage scope trace whose (positive, reference) terminals or nets match the two probed pins
-                if needsACStats, let tr = snapshot?.scope?.traces?.first(where: { tr in
-                    guard tr.probe.unit == "V" else { return false }
-                    let pPos = tr.probe.positive
-                    let pRef = tr.probe.reference
-                    let exactPair = (pPos == rRef && pRef == bRef) || (pPos == bRef && pRef == rRef)
-                    let netPair: Bool = {
-                        guard let rn = redNet, let bn = blkNet,
-                              let posNet = pPos.flatMap({ netInfo.terminalToNet[$0] }),
-                              let refNet = pRef.flatMap({ netInfo.terminalToNet[$0] }) else { return false }
-                        return (posNet == rn && refNet == bn) || (posNet == bn && refNet == rn)
-                    }()
-                    return exactPair || netPair
-                }), let stats = acStats(from: tr.points) {
-                    scopePkPk = stats.pkPk
-                    scopeRMS = stats.rms
+            if !rComp.isEmpty && rComp == bComp, let dv = deltaV {
+                var summary = "Across \(rComp): ΔV = \(EngineeringFormat.value(dv, unit: "V", digits: 4))"
+                // Only multiply by true branch current (never shared-rail net peak current!)
+                if let info = iBranchInfo, !info.isNetFallback {
+                    summary += " · \(EngineeringFormat.value(info.value, unit: "A", digits: 3)) · \(EngineeringFormat.value(abs(dv * info.value), unit: "W", digits: 3))"
                 }
-                if let dv = deltaV {
-                    var summary = "Across \(rComp): ΔV = \(EngineeringFormat.value(dv, unit: "V", digits: 4))"
-                    if let ib = iBranch {
-                        summary += " · \(EngineeringFormat.value(ib, unit: "A", digits: 3)) · \(EngineeringFormat.value(abs(dv * ib), unit: "W", digits: 3))"
-                    }
-                    compSummary = summary
-                }
+                compSummary = summary
             }
         }
         // Fallback AC RMS/Pk-Pk only in V AC mode when Black is on GND and Red matches a voltage node-to-ground trace
@@ -297,7 +330,7 @@ enum BenchMultimeterEngine {
                 let sign = info.value > 0 ? "+" : ""
                 primary = "\(sign)\(EngineeringFormat.value(info.value, unit: "A", digits: 4))"
                 let kindLabel = info.isNetFallback ? "Net peak current" : "Branch current"
-                secondary = "\(kindLabel) at \(info.label)\(redNet.map { " (\($0))" } ?? "")"
+                secondary = "\(kindLabel) at \(info.label)\(info.netID.map { " (\($0))" } ?? "")"
             } else {
                 primary = "0.000 A"
                 secondary = "No conducting current on \(red.label)"
@@ -338,7 +371,7 @@ struct BenchMultimeterHUD: View {
             black: store.dmmBlackProbe,
             snapshot: store.snapshot,
             breadboard: store.breadboardLayout,
-            netInfo: store.pcbAnalysis.netInfo
+            netInfo: store.netInfo
         )
         let lcdBg = palette.isDark
             ? Color(red: 0.05, green: 0.09, blue: 0.08)

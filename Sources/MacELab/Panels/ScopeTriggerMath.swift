@@ -65,14 +65,14 @@ enum ScopeTriggerEngine {
         // Fast-path exact index-aligned subtraction (preserves duplicate-timestamp step edges without spikes)
         let indexAligned: Bool = {
             guard ptsA.count == ptsB.count else { return false }
-            let n = ptsA.count
-            return abs(ptsA[0].timeS - ptsB[0].timeS) <= 1e-12
-                && abs(ptsA[n / 2].timeS - ptsB[n / 2].timeS) <= 1e-12
-                && abs(ptsA[n - 1].timeS - ptsB[n - 1].timeS) <= 1e-12
+            for i in 0..<ptsA.count {
+                if abs(ptsA[i].timeS - ptsB[i].timeS) > 1e-12 { return false }
+            }
+            return true
         }()
 
         if indexAligned {
-            for i in 0..<ptsA.count where abs(ptsA[i].timeS - ptsB[i].timeS) <= 1e-12 {
+            for i in 0..<ptsA.count {
                 let diff = ptsA[i].value - ptsB[i].value
                 if diff.isFinite {
                     diffPts.append(ScopePoint(timeS: ptsA[i].timeS, value: diff))
@@ -89,7 +89,8 @@ enum ScopeTriggerEngine {
                     bIdx += 1
                 }
                 let valB: Double
-                if bIdx + 1 < ptsB.count && !isPostEdgeDuplicate {
+                let exactAtB = abs(ptsB[bIdx].timeS - t) <= 1e-12
+                if bIdx + 1 < ptsB.count && !(isPostEdgeDuplicate && exactAtB) {
                     let p0 = ptsB[bIdx], p1 = ptsB[bIdx + 1]
                     let dt = p1.timeS - p0.timeS
                     let frac = dt > 1e-15 ? max(0, min(1, (t - p0.timeS) / dt)) : 0
@@ -187,7 +188,9 @@ enum ScopeTriggerEngine {
         }
         let span = hi - lo
         guard span.isFinite && span > 0 else { return [] }
-        let hyst = max(span * 0.015, Double.leastNormalMagnitude)
+        let baseHyst = max(span * 0.015, Double.leastNormalMagnitude)
+        let risingArmThresh = max(lo, level - min(baseHyst, max(0.0, (level - lo) * 0.5)))
+        let fallingArmThresh = min(hi, level + min(baseHyst, max(0.0, (hi - level) * 0.5)))
 
         var crossings: [Double] = []
         var armed = false
@@ -196,7 +199,7 @@ enum ScopeTriggerEngine {
             let p0 = finite[i], p1 = finite[i + 1]
             switch slope {
             case .rising:
-                if p0.value <= level - hyst { armed = true }
+                if p0.value <= risingArmThresh { armed = true }
                 if armed && p0.value <= level && p1.value > level {
                     let dv = p1.value - p0.value
                     let frac = dv > 0 ? max(0, min(1, (level - p0.value) / dv)) : 0
@@ -204,7 +207,7 @@ enum ScopeTriggerEngine {
                     armed = false
                 }
             case .falling:
-                if p0.value >= level + hyst { armed = true }
+                if p0.value >= fallingArmThresh { armed = true }
                 if armed && p0.value >= level && p1.value < level {
                     let dv = p0.value - p1.value
                     let frac = dv > 0 ? max(0, min(1, (p0.value - level) / dv)) : 0
@@ -299,10 +302,39 @@ enum ScopeTriggerEngine {
         let relMax = postSpan
 
         func shiftAndClip(_ trace: ScopeTrace) -> ScopeTrace {
-            let shifted = trace.points.compactMap { pt -> ScopePoint? in
-                let rt = pt.timeS - tTrig
-                guard rt >= relMin - windowSpan * 0.05 && rt <= relMax + windowSpan * 0.05 else { return nil }
-                return ScopePoint(timeS: rt, value: pt.value)
+            let pts = trace.points
+            guard !pts.isEmpty else { return ScopeTrace(probe: trace.probe, points: []) }
+            let loBound = relMin - windowSpan * 0.05
+            let hiBound = relMax + windowSpan * 0.05
+            var firstIn = pts.count
+            var lastIn = -1
+            for i in pts.indices {
+                let rt = pts[i].timeS - tTrig
+                if rt >= loBound && rt <= hiBound {
+                    if i < firstIn { firstIn = i }
+                    lastIn = i
+                }
+            }
+            if lastIn < firstIn {
+                // Sparse trace may bracket the entire window without an interior sample; retain nearest left & right
+                var leftIdx: Int?
+                var rightIdx: Int?
+                for i in pts.indices {
+                    let rt = pts[i].timeS - tTrig
+                    if rt < loBound { leftIdx = i }
+                    else if rt > hiBound { rightIdx = i; break }
+                }
+                var boundary: [ScopePoint] = []
+                if let li = leftIdx { boundary.append(ScopePoint(timeS: pts[li].timeS - tTrig, value: pts[li].value)) }
+                if let ri = rightIdx { boundary.append(ScopePoint(timeS: pts[ri].timeS - tTrig, value: pts[ri].value)) }
+                return ScopeTrace(probe: trace.probe, points: boundary)
+            }
+            let startIdx = max(0, firstIn - 1)
+            let endIdx = min(pts.count - 1, lastIn + 1)
+            var shifted: [ScopePoint] = []
+            shifted.reserveCapacity(endIdx - startIdx + 1)
+            for i in startIdx...endIdx {
+                shifted.append(ScopePoint(timeS: pts[i].timeS - tTrig, value: pts[i].value))
             }
             return ScopeTrace(probe: trace.probe, points: shifted)
         }

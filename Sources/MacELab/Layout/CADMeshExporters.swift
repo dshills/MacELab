@@ -66,13 +66,17 @@ enum CADMeshExporters {
         struct QuantVert: Hashable {
             let x: Int32, y: Int32, z: Int32
             init(_ v: SIMD3<Float>) {
-                x = Int32((v.x * 1000.0).rounded())
-                y = Int32((v.y * 1000.0).rounded())
-                z = Int32((v.z * 1000.0).rounded())
+                func q(_ f: Float) -> Int32 {
+                    guard f.isFinite else { return 0 }
+                    let clamped = min(max(f, -2_000_000), 2_000_000)
+                    return Int32((clamped * 1000.0).rounded())
+                }
+                x = q(v.x); y = q(v.y); z = q(v.z)
             }
         }
 
         var vertIndexMap: [QuantVert: Int] = [:]
+        var normIndexMap: [QuantVert: Int] = [:]
         var nextVertIdx = 1
         var nextNormIdx = 1
 
@@ -82,7 +86,17 @@ enum CADMeshExporters {
             let idx = nextVertIdx
             nextVertIdx += 1
             vertIndexMap[key] = idx
-            buf += String(format: "v %.4f %.4f %.4f\n", v.x, v.y, v.z)
+            buf += String(format: "v %.4f %.4f %.4f\n", v.x.isFinite ? v.x : 0, v.y.isFinite ? v.y : 0, v.z.isFinite ? v.z : 0)
+            return idx
+        }
+
+        func emitNormal(_ n: SIMD3<Float>, into buf: inout String) -> Int {
+            let key = QuantVert(n * 100.0)
+            if let existing = normIndexMap[key] { return existing }
+            let idx = nextNormIdx
+            nextNormIdx += 1
+            normIndexMap[key] = idx
+            buf += String(format: "vn %.5f %.5f %.5f\n", n.x.isFinite ? n.x : 0, n.y.isFinite ? n.y : 0, n.z.isFinite ? n.z : 1)
             return idx
         }
 
@@ -98,9 +112,7 @@ enum CADMeshExporters {
                 let i0 = emitVertex(tri.v0, into: &obj)
                 let i1 = emitVertex(tri.v1, into: &obj)
                 let i2 = emitVertex(tri.v2, into: &obj)
-                let nIdx = nextNormIdx
-                nextNormIdx += 1
-                obj += String(format: "vn %.5f %.5f %.5f\n", tri.normal.x, tri.normal.y, tri.normal.z)
+                let nIdx = emitNormal(tri.normal, into: &obj)
                 faceLines += "f \(i0)//\(nIdx) \(i1)//\(nIdx) \(i2)//\(nIdx)\n"
             }
             obj += faceLines
@@ -211,20 +223,32 @@ enum CADMeshExporters {
 
         struct QuantPt: Hashable {
             let x: Int32, y: Int32, z: Int32
-            init(_ p: SIMD3<Float>) {
-                x = Int32((p.x * 1000.0).rounded())
-                y = Int32((p.y * 1000.0).rounded())
-                z = Int32((p.z * 1000.0).rounded())
+            init(_ p: SIMD3<Float>, scale: Float = 1000.0) {
+                func q(_ f: Float) -> Int32 {
+                    guard f.isFinite else { return 0 }
+                    let clamped = min(max(f * scale, -2_000_000_000), 2_000_000_000)
+                    return Int32(clamped.rounded())
+                }
+                x = q(p.x); y = q(p.y); z = q(p.z)
             }
         }
 
         var pointMap: [QuantPt: Int] = [:]
+        var dirMap: [QuantPt: Int] = [:]
         func pointID(_ p: SIMD3<Float>) -> Int {
-            let key = QuantPt(p)
+            let key = QuantPt(p, scale: 1000.0)
             if let existing = pointMap[key] { return existing }
             let id = allocID()
             pointMap[key] = id
-            out += String(format: "#%d=CARTESIAN_POINT('',(%.4f,%.4f,%.4f));\n", id, p.x, p.y, p.z)
+            out += String(format: "#%d=CARTESIAN_POINT('',(%.4f,%.4f,%.4f));\n", id, p.x.isFinite ? p.x : 0, p.y.isFinite ? p.y : 0, p.z.isFinite ? p.z : 0)
+            return id
+        }
+        func directionID(_ d: SIMD3<Float>) -> Int {
+            let key = QuantPt(d, scale: 100_000.0)
+            if let existing = dirMap[key] { return existing }
+            let id = allocID()
+            dirMap[key] = id
+            out += String(format: "#%d=DIRECTION('',(%.6f,%.6f,%.6f));\n", id, d.x.isFinite ? d.x : 0, d.y.isFinite ? d.y : 0, d.z.isFinite ? d.z : 1)
             return id
         }
 
@@ -245,14 +269,12 @@ enum CADMeshExporters {
                 let boundID = allocID()
                 out += "#\(boundID)=FACE_OUTER_BOUND('',#\(loopID),.T.);\n"
 
-                let normDirID = allocID()
-                out += String(format: "#%d=DIRECTION('',(%.6f,%.6f,%.6f));\n", normDirID, tri.normal.x, tri.normal.y, tri.normal.z)
+                let normDirID = directionID(tri.normal)
 
                 let e1 = tri.v1 - tri.v0
                 let eLen = simd_length(e1)
                 let refVec = eLen > 1e-6 ? (e1 / eLen) : SIMD3<Float>(1, 0, 0)
-                let refDirID = allocID()
-                out += String(format: "#%d=DIRECTION('',(%.6f,%.6f,%.6f));\n", refDirID, refVec.x, refVec.y, refVec.z)
+                let refDirID = directionID(refVec)
 
                 let axisID = allocID()
                 out += "#\(axisID)=AXIS2_PLACEMENT_3D('',#\(p0),#\(normDirID),#\(refDirID));\n"
@@ -315,7 +337,8 @@ enum CADMeshExporters {
         title: String,
         layout: PCBLayout,
         snapshot: WorkbenchSnapshot?,
-        assembly: PCBEnclosureAssembly
+        assembly: PCBEnclosureAssembly,
+        assignedRealParts: [String: RealPartSpec] = [:]
     ) -> Data {
         let baseName = safeFileStem(title)
         var entries: [(name: String, data: Data)] = []
@@ -378,7 +401,7 @@ enum CADMeshExporters {
         entries.append(("\(baseName)_Assembly.step", stepData))
 
         // 4. Native KiCad 7+ (format 20221018) PCB file
-        let kicadData = KiCadExporter.exportKiCadPCB(title: title, layout: layout, snapshot: snapshot)
+        let kicadData = KiCadExporter.exportKiCadPCB(title: title, layout: layout, snapshot: snapshot, assignedRealParts: assignedRealParts)
         entries.append(("\(baseName).kicad_pcb", kicadData))
 
         // 5. Human-readable Mechanical & Hardware Spec Sheet

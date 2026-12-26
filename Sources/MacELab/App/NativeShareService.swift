@@ -29,17 +29,22 @@ enum NativeShareService {
         if safeName.isEmpty || safeName == "." || safeName == ".." {
             safeName = "MacELab-Export"
         }
-        // Truncate to <= 200 UTF-8 bytes while preserving extension
+        // Truncate to <= 200 UTF-8 bytes while preserving a bounded extension and preventing dotfiles
         if safeName.utf8.count > 200 {
-            let ext = (safeName as NSString).pathExtension
+            var ext = (safeName as NSString).pathExtension
             var base = (safeName as NSString).deletingPathExtension
-            let budget = max(16, 200 - (ext.isEmpty ? 0 : ext.utf8.count + 1))
+            while ext.utf8.count > 16 && !ext.isEmpty { ext.removeLast() }
+            if base.isEmpty { base = "MacELab-Export" }
+            let extReserve = ext.isEmpty ? 0 : ext.utf8.count + 1
+            let budget = max(16, 200 - extReserve)
             while base.utf8.count > budget && !base.isEmpty { base.removeLast() }
+            while base.hasPrefix(".") { base.removeFirst() }
+            if base.isEmpty { base = "MacELab-Export" }
             safeName = ext.isEmpty ? base : "\(base).\(ext)"
         }
 
         let shareRoot = fm.temporaryDirectory
-            .appendingPathComponent("MacELab-Share-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            .appendingPathComponent("MacELab-Share-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: shareRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let fileURL = shareRoot.appendingPathComponent(safeName)
         try data.write(to: fileURL, options: .atomic)

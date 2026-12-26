@@ -22,10 +22,6 @@ struct PCBInspectorView: View {
     @State private var showDFMSection = false
     @State private var showPISection = false
 
-    private var netInfo: PhysicalNetInfo { store.pcbAnalysis.netInfo }
-    private var physicsReport: PCBPhysicsReport { store.pcbAnalysis.physicsReport }
-    private var drcViolations: [PCBDrcViolation] { store.pcbAnalysis.drcViolations }
-
     private var selectedPlacement: PCBPlacement? {
         guard let id = store.snapshot?.selected, !id.isEmpty else { return nil }
         return store.pcbLayout.placements.first(where: { $0.componentID == id })
@@ -37,9 +33,10 @@ struct PCBInspectorView: View {
     }
 
     var body: some View {
-        let report = physicsReport
-        let info = netInfo
-        let violations = drcViolations
+        let analysis = store.pcbAnalysis
+        let report = analysis.physicsReport
+        let info = analysis.netInfo
+        let violations = analysis.drcViolations
 
         VStack(spacing: 0) {
             // Segmented Tab Switcher (matching InspectorView solid-accent studio style)
@@ -92,7 +89,7 @@ struct PCBInspectorView: View {
             if newSel != nil && selectedTab != .part && selectedTab != .audit {
                 selectedTab = .part
             }
-            if let id = newSel, let t = physicsReport.thermalEstimates[id] {
+            if let id = newSel, let t = report.thermalEstimates[id] {
                 showThermalSection = t.estimatedTempC >= 55
             } else {
                 showThermalSection = false
@@ -832,8 +829,8 @@ struct PCBBoardRulesFormView: View {
                     Text("Width (mm)").font(.system(size: 11)).foregroundStyle(.secondary)
                     Stepper(value: Binding(
                         get: { store.pcbLayout.widthMM },
-                        set: { v in store.mutatePCBLayout { $0.widthMM = max(30, min(300, v)) } }
-                    ), in: 30...300, step: 5) {
+                        set: { v in store.mutatePCBLayout { $0.widthMM = max(30, min(320, v)) } }
+                    ), in: 30...320, step: 5) {
                         Text("\(Int(store.pcbLayout.widthMM)) mm").font(.system(size: 11.5, design: .monospaced))
                     }
                 }

@@ -276,9 +276,14 @@ struct CADMesh: Equatable, Sendable {
         counts.reserveCapacity(triangles.count * 2)
         var nonFinite = 0
         for tri in triangles {
+            var triFinite = true
             for v in [tri.v0, tri.v1, tri.v2] {
-                if !v.x.isFinite || !v.y.isFinite || !v.z.isFinite { nonFinite += 1 }
+                if !v.x.isFinite || !v.y.isFinite || !v.z.isFinite || abs(v.x) > 1e5 || abs(v.y) > 1e5 || abs(v.z) > 1e5 {
+                    nonFinite += 1
+                    triFinite = false
+                }
             }
+            guard triFinite else { continue }
             counts[QuantEdge(tri.v0, tri.v1), default: 0] += 1
             counts[QuantEdge(tri.v1, tri.v2), default: 0] += 1
             counts[QuantEdge(tri.v2, tri.v0), default: 0] += 1
@@ -394,14 +399,17 @@ enum PCBEnclosureEngine {
         boardTitle: String = ""
     ) -> PCBEnclosureAssembly {
         var opt = rawOptions
-        opt.wallThicknessMM = min(max(opt.wallThicknessMM, 1.4), 5.0)
-        opt.pcbClearanceMM = min(max(opt.pcbClearanceMM, 0.3), 4.0)
-        opt.standoffHeightMM = min(max(opt.standoffHeightMM, 2.5), 14.0)
-        opt.topClearanceMM = min(max(opt.topClearanceMM, 1.5), 20.0)
-        opt.labelSizeMM = min(max(opt.labelSizeMM, 2.2), 6.0)
+        func safe(_ v: Double, fallback: Double) -> Double { v.isFinite ? v : fallback }
+        opt.wallThicknessMM = min(max(safe(opt.wallThicknessMM, fallback: 2.4), 1.4), 5.0)
+        opt.pcbClearanceMM = min(max(safe(opt.pcbClearanceMM, fallback: 0.8), 0.3), 4.0)
+        opt.standoffHeightMM = min(max(safe(opt.standoffHeightMM, fallback: 5.0), 2.5), 14.0)
+        opt.topClearanceMM = min(max(safe(opt.topClearanceMM, fallback: 3.5), 1.5), 20.0)
+        opt.cornerChamferMM = min(max(safe(opt.cornerChamferMM, fallback: 3.5), 0.0), 12.0)
+        opt.labelHeightMM = min(max(safe(opt.labelHeightMM, fallback: 0.8), 0.35), 1.6)
+        opt.labelSizeMM = min(max(safe(opt.labelSizeMM, fallback: 3.2), 2.2), 6.0)
 
-        let boardW = max(20.0, layout.widthMM)
-        let boardH = max(20.0, layout.heightMM)
+        let boardW = min(max(safe(layout.widthMM, fallback: 80.0), 20.0), 500.0)
+        let boardH = min(max(safe(layout.heightMM, fallback: 55.0), 20.0), 500.0)
 
         // 1. Compute 3D component envelopes
         let envelopes = computeComponentEnvelopes(layout: layout, components: components, physics: physics)
@@ -411,11 +419,15 @@ enum PCBEnclosureEngine {
         let tallestBottomMM = envelopes.filter { $0.side == .back }.map(\.heightMM).max() ?? 0.0
 
         // 2. Compute parametric enclosure dimensions
-        let innerW = boardW + 2.0 * opt.pcbClearanceMM
-        let innerD = boardH + 2.0 * opt.pcbClearanceMM
+        // For M3 Screw Case, expand cavity around the PCB so 4 corner M3 lid bosses clear both the PCB edges & M3 standoffs!
+        let screwBossMargin = (opt.style == .screwMount && opt.effectiveIncludeLid) ? 5.8 : 0.0
+        let effectiveClearance = opt.pcbClearanceMM + screwBossMargin
+        let innerW = boardW + 2.0 * effectiveClearance
+        let innerD = boardH + 2.0 * effectiveClearance
         let outerW = innerW + 2.0 * opt.wallThicknessMM
         let outerD = innerD + 2.0 * opt.wallThicknessMM
-        let chamfer = min(max(opt.cornerChamferMM, 0.0), min(outerW, outerD) * 0.16)
+        let maxSafeChamfer = min(min(outerW, outerD) * 0.16, opt.wallThicknessMM + effectiveClearance * 1.4 + min(layout.cornerRadiusMM, 3.0))
+        let chamfer = min(max(opt.cornerChamferMM, 0.0), max(0.0, maxSafeChamfer))
 
         let floorT = opt.wallThicknessMM
         let effectiveStandoffH = max(opt.standoffHeightMM, tallestBottomMM + 1.4)
@@ -429,7 +441,7 @@ enum PCBEnclosureEngine {
             : lidInnerZ
         let lidOuterTopZ = opt.effectiveIncludeLid ? (lidInnerZ + opt.wallThicknessMM) : wallTopZ
 
-        // 3. Detect automatic lid cutouts + apply per-cutout user overrides + custom lid cutouts
+        // 3. Detect automatic lid cutouts + apply per-cutout user overrides + custom lid cutouts (clamped safely inside lid!)
         let autoCutouts = detectCutouts(
             envelopes: envelopes,
             innerW: innerW,
@@ -439,17 +451,26 @@ enum PCBEnclosureEngine {
             options: opt
         )
         let allCandidateCutouts = autoCutouts + opt.customLidCutouts
+        let lidMargin = opt.wallThicknessMM + max(2.2, chamfer + 0.6)
+        let lidSafeHalfW = max(3.0, outerW * 0.5 - lidMargin)
+        let lidSafeHalfD = max(3.0, outerD * 0.5 - lidMargin)
         let activeCutouts: [EnclosureCutout] = opt.effectiveIncludeLid
             ? allCandidateCutouts.compactMap { raw in
                 let ov = opt.cutoutOverrides[raw.id]
                 if ov?.enabled == false { return nil }
                 var c = raw
                 if let ov {
-                    c.centerXMM += ov.offsetXMM
-                    c.centerYMM += ov.offsetYMM
-                    if let w = ov.widthMM { c.widthMM = min(max(w, 1.4), innerW - 4.0) }
-                    if let d = ov.depthMM { c.depthMM = min(max(d, 1.4), innerD - 4.0) }
+                    c.centerXMM += safe(ov.offsetXMM, fallback: 0)
+                    c.centerYMM += safe(ov.offsetYMM, fallback: 0)
+                    if let w = ov.widthMM, w.isFinite { c.widthMM = w }
+                    if let d = ov.depthMM, d.isFinite { c.depthMM = d }
                 }
+                c.widthMM = min(max(safe(c.widthMM, fallback: 5.0), 1.4), max(1.4, lidSafeHalfW * 1.8))
+                c.depthMM = min(max(safe(c.depthMM, fallback: 5.0), 1.4), max(1.4, lidSafeHalfD * 1.8))
+                let maxCX = max(0.0, lidSafeHalfW - c.widthMM * 0.5)
+                let maxCY = max(0.0, lidSafeHalfD - c.depthMM * 0.5)
+                c.centerXMM = min(max(safe(c.centerXMM, fallback: 0), -maxCX), maxCX)
+                c.centerYMM = min(max(safe(c.centerYMM, fallback: 0), -maxCY), maxCY)
                 return c
             }
             : []
@@ -470,43 +491,38 @@ enum PCBEnclosureEngine {
         let allCandidateSidePorts = autoSidePorts + opt.customSidePorts
         let activeSidePorts = allCandidateSidePorts.filter { !opt.disabledSidePortIDs.contains($0.id) }
 
-        // 5. Build Base Shell (watertight chamfered floor + solid or port-punched perimeter walls + ears)
+        // 5. Build Base Shell (watertight chamfered floor + seamless perimeter walls + optional bosses & ears)
         var baseTris: [CADTriangle] = []
         baseTris.reserveCapacity(1200)
 
         let outerPoly = chamferedRectPolygon(width: outerW, depth: outerD, chamfer: chamfer)
-        let innerChamfer = max(0.0, chamfer - opt.wallThicknessMM * 0.65)
-        let innerPoly = chamferedRectPolygon(width: innerW, depth: innerD, chamfer: innerChamfer)
+        let innerChamfer = max(0.0, chamfer - opt.wallThicknessMM)
 
         // Solid floor: z in [0, floorT]
         appendClosedPrism(&baseTris, polygon: outerPoly, z0: 0, z1: floorT)
 
-        if activeSidePorts.isEmpty {
-            // Fast, minimal hollow perimeter wall ring when no side ports are punched
-            appendHollowPrism(&baseTris, outer: outerPoly, inner: innerPoly, z0: floorT, z1: wallTopZ)
-        } else {
-            // Exact watertight punched side walls + 4 convex beveled corner posts!
-            appendPunchedBaseWalls(
-                &baseTris,
-                outerW: outerW,
-                outerD: outerD,
-                wallThickness: opt.wallThicknessMM,
-                chamfer: chamfer,
-                z0: floorT,
-                z1: wallTopZ,
-                pcbTopZ: pcbTopZ,
-                ports: activeSidePorts
-            )
-        }
+        // Always use the seamless corner-welded perimeter wall builder: handles c > t, 0 < c <= t, c == 0,
+        // AND arbitrary side-wall ports with zero 8-vs-4 polygon mismatches and zero internal seams!
+        appendPunchedBaseWalls(
+            &baseTris,
+            outerW: outerW,
+            outerD: outerD,
+            wallThickness: opt.wallThicknessMM,
+            chamfer: chamfer,
+            z0: floorT,
+            z1: wallTopZ,
+            pcbTopZ: pcbTopZ,
+            ports: activeSidePorts
+        )
 
-        // Optional corner M3 lid-mounting bosses inside the cavity (for Screw-Mount style)
+        // Optional corner M3 lid-mounting bosses inside the expanded cavity (clears PCB & M3 standoffs!)
+        let screwBossR = 2.9
+        let screwBossX = innerW * 0.5 - screwBossR - 0.1
+        let screwBossY = innerD * 0.5 - screwBossR - 0.1
         if opt.style == .screwMount && opt.effectiveIncludeLid {
-            let bossR = 3.2
             let boreR = opt.heatSetInserts ? 2.0 : 1.45
-            let bx = innerW * 0.5 - bossR + 0.4
-            let by = innerD * 0.5 - bossR + 0.4
             for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                appendHollowCylinder(&baseTris, cx: sx * bx, cy: sy * by, rInner: boreR, rOuter: bossR, z0: floorT, z1: wallTopZ, segments: 18)
+                appendHollowCylinder(&baseTris, cx: sx * screwBossX, cy: sy * screwBossY, rInner: boreR, rOuter: screwBossR, z0: floorT, z1: wallTopZ, segments: 18)
             }
         }
 
@@ -568,14 +584,11 @@ enum PCBEnclosureEngine {
                  c.centerYMM - c.depthMM * 0.5, c.centerYMM + c.depthMM * 0.5)
             }
 
-            // Add 4 corner M3 screw clearance holes in lid for Screw-Mount style
+            // Add 4 corner M3 screw clearance holes in lid for Screw-Mount style (aligned to expanded corner bosses)
             if opt.style == .screwMount {
-                let bossR = 3.2
-                let bx = innerW * 0.5 - bossR + 0.4
-                let by = innerD * 0.5 - bossR + 0.4
                 let screwHalf = 1.65 // 3.3 mm M3 clearance
                 for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                    lidCutoutRects.append((sx * bx - screwHalf, sx * bx + screwHalf, sy * by - screwHalf, sy * by + screwHalf))
+                    lidCutoutRects.append((sx * screwBossX - screwHalf, sx * screwBossX + screwHalf, sy * screwBossY - screwHalf, sy * screwBossY + screwHalf))
                 }
             }
 
@@ -590,17 +603,25 @@ enum PCBEnclosureEngine {
             )
 
             // Recessed Snap-Fit alignment flange underneath the lid (with 0.28 mm 3D-printer tolerance gap)
+            // Always match outer/inner vertex counts so lip never silently vanishes!
             if opt.style == .snapFit {
                 let tol = 0.28
                 let lipOuterW = max(8.0, innerW - 2.0 * tol)
                 let lipOuterD = max(8.0, innerD - 2.0 * tol)
                 let lipThick = min(1.8, opt.wallThicknessMM * 0.75)
-                let lipInnerW = max(4.0, lipOuterW - 2.0 * lipThick)
-                let lipInnerD = max(4.0, lipOuterD - 2.0 * lipThick)
                 let lipH = min(2.4, max(1.4, opt.topClearanceMM * 0.65))
-                let lipOuterPoly = chamferedRectPolygon(width: lipOuterW, depth: lipOuterD, chamfer: max(0.0, innerChamfer - tol))
-                let lipInnerPoly = chamferedRectPolygon(width: lipInnerW, depth: lipInnerD, chamfer: max(0.0, innerChamfer - tol - lipThick * 0.6))
-                appendHollowPrism(&lidTris, outer: lipOuterPoly, inner: lipInnerPoly, z0: lidInnerZ - lipH, z1: lidInnerZ)
+                let lipOuterChamfer = max(0.0, innerChamfer - tol)
+                appendPunchedBaseWalls(
+                    &lidTris,
+                    outerW: lipOuterW,
+                    outerD: lipOuterD,
+                    wallThickness: lipThick,
+                    chamfer: lipOuterChamfer,
+                    z0: lidInnerZ - lipH,
+                    z1: lidInnerZ,
+                    pcbTopZ: lidInnerZ,
+                    ports: []
+                )
             }
 
             lidMesh = CADMesh(name: "Enclosure_Lid", materialName: "Lid_Accent", triangles: lidTris)
@@ -1241,7 +1262,7 @@ enum PCBEnclosureEngine {
         }
 
         // Build all 4 corners in strict CCW perimeter order: BR -> TR -> TL -> BL
-        if c > t + 0.05 {
+        if c > t + 1e-4 {
             // Chamfer > wall thickness (s = c): 1 outer bevel segment + 1 inner bevel segment
             emitCornerConnector(
                 outerPts: [( hw - c, -hd), ( hw, -hd + c)],
@@ -1258,6 +1279,24 @@ enum PCBEnclosureEngine {
             emitCornerConnector(
                 outerPts: [(-hw, -hd + c), (-hw + c, -hd)],
                 innerPts: [(-hw + t, -hd + c), (-hw + c, -hd + t)]
+            )
+        } else if abs(c - t) <= 1e-4 && c >= 0.05 {
+            // Exact c == t (s = t): single 2-point outer bevel fanning to 1 inner corner vertex (zero degenerate triangles!)
+            emitCornerConnector(
+                outerPts: [( hw - t, -hd), ( hw, -hd + t)],
+                innerPts: [( hw - t, -hd + t)]
+            )
+            emitCornerConnector(
+                outerPts: [( hw,  hd - t), ( hw - t,  hd)],
+                innerPts: [( hw - t,  hd - t)]
+            )
+            emitCornerConnector(
+                outerPts: [(-hw + t,  hd), (-hw,  hd - t)],
+                innerPts: [(-hw + t,  hd - t)]
+            )
+            emitCornerConnector(
+                outerPts: [(-hw, -hd + t), (-hw + t, -hd)],
+                innerPts: [(-hw + t, -hd + t)]
             )
         } else if c >= 0.05 {
             // 0 < chamfer <= wall thickness (s = t): 3 outer segments fanning to 1 inner corner vertex
@@ -1746,13 +1785,19 @@ enum EnclosureVectorFont {
                 return occ[ix][iy]
             }
 
+            // Precompute shared exact grid coordinates to avoid 1-ULP gaps between adjacent cells
+            var gxs = [Double](repeating: 0, count: 6)
+            for ix in 0...5 { gxs[ix] = gx + Double(ix) * cell }
+            var gys = [Double](repeating: 0, count: 8)
+            for iy in 0...7 { gys[iy] = baseY + Double(iy) * cell }
+
             for ix in 0..<5 {
-                let x0 = gx + Double(ix) * cell
-                let x1 = x0 + cell
+                let x0 = gxs[ix]
+                let x1 = gxs[ix + 1]
                 for iy in 0..<7 {
                     guard occ[ix][iy] else { continue }
-                    let y0 = baseY + Double(iy) * cell
-                    let y1 = y0 + cell
+                    let y0 = gys[iy]
+                    let y1 = gys[iy + 1]
 
                     let b00 = PCBEnclosureEngine.v(x0, y0, z0), b10 = PCBEnclosureEngine.v(x1, y0, z0)
                     let b11 = PCBEnclosureEngine.v(x1, y1, z0), b01 = PCBEnclosureEngine.v(x0, y1, z0)

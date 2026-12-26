@@ -30,7 +30,10 @@ struct PCBEnclosureStudioSheet: View {
 
     @State private var options = PCBEnclosureOptions()
     @State private var assembly: PCBEnclosureAssembly?
+    @State private var assemblyVersion: UInt64 = 0
     @State private var rebuildTask: Task<Void, Never>?
+    @State private var exportTask: Task<Void, Never>?
+    @State private var isExporting: Bool = false
     @State private var rebuildGen: UInt64 = 0
 
     @State private var inspectorTab: InspectorTab = .caseSetup
@@ -144,6 +147,7 @@ struct PCBEnclosureStudioSheet: View {
             }.value
             guard !Task.isCancelled, rebuildGen == gen else { return }
             assembly = built
+            assemblyVersion &+= 1
         }
     }
 
@@ -173,6 +177,7 @@ struct PCBEnclosureStudioSheet: View {
         }
         .onDisappear {
             rebuildTask?.cancel()
+            exportTask?.cancel()
         }
         .onChange(of: optionsFingerprint) { _, _ in
             scheduleRebuild(debounceMs: 45)
@@ -222,6 +227,7 @@ struct PCBEnclosureStudioSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(palette.accent)
                 .controlSize(.small)
+                .disabled(assembly == nil || isExporting)
                 .help("Export named STEP AP214 assembly and open directly in MacCad")
             }
 
@@ -306,6 +312,7 @@ struct PCBEnclosureStudioSheet: View {
                 if let assembly {
                     EnclosureSceneKitViewport(
                         assembly: assembly,
+                        assemblyVersion: assemblyVersion,
                         solderMask: store.pcbLayout.solderMask,
                         explodeAmount: showPrintBedLayout ? 0 : explodeAmount,
                         translucentLid: showPrintBedLayout ? false : translucentLid,
@@ -891,7 +898,7 @@ struct PCBEnclosureStudioSheet: View {
             .buttonStyle(.borderedProminent)
             .tint(palette.accent)
             .controlSize(.small)
-            .disabled(assembly == nil)
+            .disabled(assembly == nil || isExporting)
 
             HStack(spacing: 6) {
                 Menu {
@@ -914,7 +921,7 @@ struct PCBEnclosureStudioSheet: View {
                 }
                 .menuStyle(.borderedButton)
                 .controlSize(.small)
-                .disabled(assembly == nil)
+                .disabled(assembly == nil || isExporting)
 
                 Button {
                     exportSTEP()
@@ -925,7 +932,7 @@ struct PCBEnclosureStudioSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(assembly == nil)
+                .disabled(assembly == nil || isExporting)
             }
 
             HStack(spacing: 6) {
@@ -938,7 +945,7 @@ struct PCBEnclosureStudioSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(assembly == nil)
+                .disabled(assembly == nil || isExporting)
 
                 Button {
                     exportKiCad()
@@ -949,6 +956,7 @@ struct PCBEnclosureStudioSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(isExporting)
             }
         }
     }
@@ -1045,8 +1053,33 @@ struct PCBEnclosureStudioSheet: View {
         return meshes
     }
 
+    private func runBackgroundExport(
+        status: String,
+        work: @escaping @Sendable () throws -> String
+    ) {
+        guard !isExporting else { return }
+        isExporting = true
+        exportStatus = status
+        exportIsError = false
+        exportTask?.cancel()
+        exportTask = Task {
+            do {
+                let msg = try await Task.detached(priority: .userInitiated) {
+                    try work()
+                }.value
+                guard !Task.isCancelled else { return }
+                isExporting = false
+                showNotice(msg)
+            } catch {
+                guard !Task.isCancelled else { return }
+                isExporting = false
+                showNotice(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
     private func exportSTL(mode: STLExportMode) {
-        guard let asm = assembly else { return }
+        guard let asm = assembly, !isExporting else { return }
         let stem = CADMeshExporters.safeFileStem(store.documentTitle)
         let (suffix, meshes): (String, [CADMesh]) = {
             switch mode {
@@ -1066,17 +1099,15 @@ struct PCBEnclosureStudioSheet: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "stl") ?? .data]
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let data = CADMeshExporters.exportBinarySTL(meshes: meshes, headerText: "MacELab \(stem) \(suffix) (mm)")
-        do {
+        runBackgroundExport(status: "Exporting STL…") {
+            let data = CADMeshExporters.exportBinarySTL(meshes: meshes, headerText: "MacELab \(stem) \(suffix) (mm)")
             try data.write(to: url, options: .atomic)
-            showNotice("Saved \(url.lastPathComponent)")
-        } catch {
-            showNotice(error.localizedDescription, isError: true)
+            return "Saved \(url.lastPathComponent)"
         }
     }
 
     private func exportSTEP() {
-        guard let asm = assembly else { return }
+        guard let asm = assembly, !isExporting else { return }
         let stem = CADMeshExporters.safeFileStem(store.documentTitle)
         let panel = NSSavePanel()
         panel.title = "Export ISO STEP AP214 (.step)"
@@ -1084,17 +1115,16 @@ struct PCBEnclosureStudioSheet: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "step") ?? .data]
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let data = CADMeshExporters.exportSTEP(meshes: assemblyMeshesForCAD(asm), productName: "\(stem)_Assembly")
-        do {
+        let meshes = assemblyMeshesForCAD(asm)
+        runBackgroundExport(status: "Exporting STEP AP214…") {
+            let data = CADMeshExporters.exportSTEP(meshes: meshes, productName: "\(stem)_Assembly")
             try data.write(to: url, options: .atomic)
-            showNotice("Saved STEP \(url.lastPathComponent)")
-        } catch {
-            showNotice(error.localizedDescription, isError: true)
+            return "Saved STEP \(url.lastPathComponent)"
         }
     }
 
     private func exportOBJ() {
-        guard let asm = assembly else { return }
+        guard let asm = assembly, !isExporting else { return }
         let stem = CADMeshExporters.safeFileStem(store.documentTitle)
         let panel = NSSavePanel()
         panel.title = "Export Wavefront OBJ + MTL Assembly"
@@ -1103,21 +1133,22 @@ struct PCBEnclosureStudioSheet: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         let mtlURL = url.deletingPathExtension().appendingPathExtension("mtl")
-        let res = CADMeshExporters.exportOBJ(
-            meshes: assemblyMeshesForCAD(asm),
-            mtlFilename: mtlURL.lastPathComponent,
-            solderMask: store.pcbLayout.solderMask
-        )
-        do {
+        let meshes = assemblyMeshesForCAD(asm)
+        let mask = store.pcbLayout.solderMask
+        runBackgroundExport(status: "Exporting OBJ + MTL…") {
+            let res = CADMeshExporters.exportOBJ(
+                meshes: meshes,
+                mtlFilename: mtlURL.lastPathComponent,
+                solderMask: mask
+            )
             try res.objData.write(to: url, options: .atomic)
             try res.mtlData.write(to: mtlURL, options: .atomic)
-            showNotice("Saved \(url.lastPathComponent) + .mtl")
-        } catch {
-            showNotice(error.localizedDescription, isError: true)
+            return "Saved \(url.lastPathComponent) + .mtl"
         }
     }
 
     private func exportKiCad() {
+        guard !isExporting else { return }
         let stem = CADMeshExporters.safeFileStem(store.documentTitle)
         let panel = NSSavePanel()
         panel.title = "Export KiCad PCB (.kicad_pcb)"
@@ -1125,22 +1156,24 @@ struct PCBEnclosureStudioSheet: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "kicad_pcb") ?? .plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let data = KiCadExporter.exportKiCadPCB(
-            title: store.documentTitle,
-            layout: store.pcbLayout,
-            snapshot: store.snapshot,
-            assignedRealParts: assignedPartsByComponentID
-        )
-        do {
+        let title = store.documentTitle
+        let layout = store.pcbLayout
+        let snap = store.snapshot
+        let assigned = assignedPartsByComponentID
+        runBackgroundExport(status: "Exporting KiCad PCB…") {
+            let data = KiCadExporter.exportKiCadPCB(
+                title: title,
+                layout: layout,
+                snapshot: snap,
+                assignedRealParts: assigned
+            )
             try data.write(to: url, options: .atomic)
-            showNotice("Saved KiCad PCB \(url.lastPathComponent)")
-        } catch {
-            showNotice(error.localizedDescription, isError: true)
+            return "Saved KiCad PCB \(url.lastPathComponent)"
         }
     }
 
     private func exportCompleteBundleZip() {
-        guard let asm = assembly else { return }
+        guard let asm = assembly, !isExporting else { return }
         let stem = CADMeshExporters.safeFileStem(store.documentTitle)
         let panel = NSSavePanel()
         panel.title = "Export Complete 3D Enclosure + CAD + KiCad Bundle"
@@ -1148,41 +1181,58 @@ struct PCBEnclosureStudioSheet: View {
         panel.allowedContentTypes = [.zip]
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let data = CADMeshExporters.makeCompleteMechanicalAndKiCadZip(
-            title: store.documentTitle,
-            layout: store.pcbLayout,
-            snapshot: store.snapshot,
-            assembly: asm
-        )
-        do {
+        let title = store.documentTitle
+        let layout = store.pcbLayout
+        let snap = store.snapshot
+        let assigned = assignedPartsByComponentID
+        runBackgroundExport(status: "Building CAD + KiCad ZIP…") {
+            let data = CADMeshExporters.makeCompleteMechanicalAndKiCadZip(
+                title: title,
+                layout: layout,
+                snapshot: snap,
+                assembly: asm,
+                assignedRealParts: assigned
+            )
             try data.write(to: url, options: .atomic)
-            showNotice("Saved \(url.lastPathComponent)")
-        } catch {
-            showNotice(error.localizedDescription, isError: true)
+            return "Saved \(url.lastPathComponent)"
         }
     }
 
     private func openInMacCad(appURL: URL) {
-        guard let asm = assembly else { return }
+        guard let asm = assembly, !isExporting else { return }
         let stem = CADMeshExporters.safeFileStem(store.documentTitle)
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MacELab-CAD-Bridge", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let stepURL = dir.appendingPathComponent("\(stem)_Enclosure.step")
-        let data = CADMeshExporters.exportSTEP(meshes: assemblyMeshesForCAD(asm), productName: "\(stem)_Assembly")
-        do {
-            try data.write(to: stepURL, options: .atomic)
-            let config = NSWorkspace.OpenConfiguration()
-            NSWorkspace.shared.open([stepURL], withApplicationAt: appURL, configuration: config) { _, err in
-                Task { @MainActor in
-                    if let err {
-                        showNotice(err.localizedDescription, isError: true)
-                    } else {
-                        showNotice("Opened \(stepURL.lastPathComponent) in MacCad")
+        let meshes = assemblyMeshesForCAD(asm)
+        isExporting = true
+        exportStatus = "Preparing STEP for MacCad…"
+        exportIsError = false
+        exportTask?.cancel()
+        exportTask = Task {
+            do {
+                let stepURL = try await Task.detached(priority: .userInitiated) {
+                    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MacELab-CAD-Bridge", isDirectory: true)
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let url = dir.appendingPathComponent("\(stem)_Enclosure.step")
+                    let data = CADMeshExporters.exportSTEP(meshes: meshes, productName: "\(stem)_Assembly")
+                    try data.write(to: url, options: .atomic)
+                    return url
+                }.value
+                guard !Task.isCancelled else { return }
+                let config = NSWorkspace.OpenConfiguration()
+                NSWorkspace.shared.open([stepURL], withApplicationAt: appURL, configuration: config) { _, err in
+                    Task { @MainActor in
+                        isExporting = false
+                        if let err {
+                            showNotice(err.localizedDescription, isError: true)
+                        } else {
+                            showNotice("Opened \(stepURL.lastPathComponent) in MacCad")
+                        }
                     }
                 }
+            } catch {
+                guard !Task.isCancelled else { return }
+                isExporting = false
+                showNotice(error.localizedDescription, isError: true)
             }
-        } catch {
-            showNotice(error.localizedDescription, isError: true)
         }
     }
 }
@@ -1191,6 +1241,7 @@ struct PCBEnclosureStudioSheet: View {
 
 private struct EnclosureSceneKitViewport: NSViewRepresentable {
     let assembly: PCBEnclosureAssembly
+    let assemblyVersion: UInt64
     let solderMask: SolderMaskFinish
     let explodeAmount: Double
     let translucentLid: Bool
@@ -1318,11 +1369,11 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
             return geom
         }
 
-        func rebuildIfNeeded(assembly: PCBEnclosureAssembly, solderMask: SolderMaskFinish, printBedLayout: Bool) {
+        func rebuildIfNeeded(assembly: PCBEnclosureAssembly, assemblyVersion: UInt64, solderMask: SolderMaskFinish, printBedLayout: Bool) {
             let rgb = solderMask.rgb
             pcbMat.diffuse.contents = NSColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
 
-            let key = "\(assembly.report.totalTriangles)|\(assembly.cutouts.count)|\(assembly.sidePorts.count)|\(assembly.lidLabels.count)|\(assembly.options.style.rawValue)|\(printBedLayout)|\(assembly.report.outerWidthMM)|\(assembly.report.outerHeightMM)"
+            let key = "\(assemblyVersion)|\(printBedLayout)"
             guard key != lastAssemblyKey else { return }
             lastAssemblyKey = key
 
@@ -1401,7 +1452,7 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
         view.backgroundColor = stageBackground
         context.coordinator.lastStageBG = stageBackground
 
-        context.coordinator.rebuildIfNeeded(assembly: assembly, solderMask: solderMask, printBedLayout: printBedLayout)
+        context.coordinator.rebuildIfNeeded(assembly: assembly, assemblyVersion: assemblyVersion, solderMask: solderMask, printBedLayout: printBedLayout)
         context.coordinator.applyCamera(cameraPreset, animated: false, in: view)
         context.coordinator.lastCameraToken = cameraToken
         return view
@@ -1413,11 +1464,11 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
             view.backgroundColor = stageBackground
             coord.lastStageBG = stageBackground
         }
-        coord.rebuildIfNeeded(assembly: assembly, solderMask: solderMask, printBedLayout: printBedLayout)
+        coord.rebuildIfNeeded(assembly: assembly, assemblyVersion: assemblyVersion, solderMask: solderMask, printBedLayout: printBedLayout)
 
         SCNTransaction.begin()
         SCNTransaction.animationDuration = 0.14
-        coord.baseGroup.isHidden = !showBase
+        coord.baseGroup.isHidden = !printBedLayout && !showBase
         coord.lidGroup.isHidden = printBedLayout || !showLid
         coord.labelsGroup.isHidden = printBedLayout || !showLabels
         coord.pcbGroup.isHidden = printBedLayout || !showPCB

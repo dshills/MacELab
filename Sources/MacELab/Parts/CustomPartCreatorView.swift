@@ -563,7 +563,7 @@ enum DatasheetSpecExtractor {
         if lower.contains("comparator") {
             return (.opampAnalog, "comparator", "")
         }
-        if lower.contains("555") || lower.contains("timer") {
+        if firstCapture(#"\b(?:ne|lm|tlc|sa|na|icm)?555\b"#, in: lower) != nil || lower.contains("555 timer") || lower.contains("precision timer") {
             return (.logicTimer, "timer555", "")
         }
         if lower.contains("shift register") {
@@ -578,9 +578,7 @@ enum DatasheetSpecExtractor {
         if lower.contains("bcd") && lower.contains("decoder") {
             return (.logicTimer, "bcd-decoder", "")
         }
-        if lower.contains("logic") || lower.contains("nand") || lower.contains("schmitt") {
-            return (.logicTimer, "logic-gate", "")
-        }
+        // Check LDO/MOSFET/JFET BEFORE generic "logic" so "Logic-Level N-Channel MOSFET" isn't misclassified as a logic gate!
         if lower.contains("ldo") || lower.contains("voltage regulator") || lower.contains("linear regulator") || lower.contains("dropout") {
             return (.regulator, "ldo-regulator", "V")
         }
@@ -592,6 +590,9 @@ enum DatasheetSpecExtractor {
         }
         if lower.contains("n-channel") || lower.contains("nmos") || lower.contains("mosfet") || lower.contains("rds(on)") {
             return (.mosfetJfet, "nmos", "")
+        }
+        if lower.contains("logic gate") || firstCapture(#"\b(?:74hc|74ls|74ahc|cd40|sn74|nand|schmitt\s*trigger)\b"#, in: lower) != nil {
+            return (.logicTimer, "logic-gate", "")
         }
         if lower.contains("pnp") {
             return (.bjt, "pnp", "")
@@ -1726,9 +1727,16 @@ struct CustomPartCreatorSheet: View {
                 labeledField("Early Voltage VA (V)", placeholder: "80", text: $bjtEarlyVText)
             }
         case .mosfetJfet:
-            HStack(spacing: 10) {
-                labeledField("Gate Threshold Vth (V)", placeholder: "1.0", text: $mosVthText)
-                labeledField("Transconductance β (A/V²)", placeholder: "8.0", text: $mosBetaText)
+            if elabKind == "njfet" || elabKind == "pjfet" {
+                HStack(spacing: 10) {
+                    labeledField("Pinch-Off |Vp| (V)", placeholder: "2.0", text: $mosVthText)
+                    labeledField("Zero-Bias IDSS (mA)", placeholder: "5.0", text: $mosBetaText)
+                }
+            } else {
+                HStack(spacing: 10) {
+                    labeledField("Gate Threshold Vth (V)", placeholder: "1.0", text: $mosVthText)
+                    labeledField("Transconductance β (A/V²)", placeholder: "8.0", text: $mosBetaText)
+                }
             }
         case .diode, .led:
             HStack(spacing: 10) {
@@ -2012,6 +2020,9 @@ struct CustomPartCreatorSheet: View {
         if let m = part.simulation.mosfet {
             mosVthText = String(format: "%.2f", m.thresholdV)
             mosBetaText = String(format: "%.2f", m.betaAPerV2)
+        } else if let j = part.simulation.jfet {
+            mosVthText = String(format: "%.2f", abs(j.cutoffV))
+            mosBetaText = String(format: "%.2f", j.idssA * 1000.0)
         }
         if let d = part.simulation.diode {
             // Back-calculate Vf at 10 mA from Shockley equation + series resistance: Vf = n * Vt * ln(0.01 / Is) + 0.01 * Rs
@@ -2046,7 +2057,12 @@ struct CustomPartCreatorSheet: View {
         let slug = cleanMPN.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" }
         let resolvedID = partID.isEmpty ? "custom-\(slug)-\(UUID().uuidString.prefix(4).lowercased())" : partID
 
-        let rthJA = Double(rthJAText) ?? DatasheetSpecExtractor.defaultRthJAForPackage(packageCode)
+        func finiteDouble(_ s: String) -> Double? {
+            guard let v = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite else { return nil }
+            return v
+        }
+
+        let rthJA = max(0.1, finiteDouble(rthJAText) ?? DatasheetSpecExtractor.defaultRthJAForPackage(packageCode))
         var sim = RealPartSimulationProfile()
         let prevSim = preservedSimulation
         if enableSolverSync {
@@ -2057,8 +2073,8 @@ struct CustomPartCreatorSheet: View {
             )
             switch category {
             case .bjt:
-                let beta = min(1000, max(1, Double(bjtBetaText) ?? 200))
-                let va = min(1000, max(0, Double(bjtEarlyVText) ?? 80))
+                let beta = min(1000, max(1, finiteDouble(bjtBetaText) ?? 200))
+                let va = min(1000, max(0, finiteDouble(bjtEarlyVText) ?? 80))
                 let prevB = prevSim?.bipolar
                 sim.bipolar = RealBipolarPreset(
                     forwardBeta: beta,
@@ -2070,17 +2086,18 @@ struct CustomPartCreatorSheet: View {
                 )
             case .mosfetJfet:
                 if elabKind == "njfet" || elabKind == "pjfet" {
-                    if let prevJ = prevSim?.jfet {
-                        sim.jfet = prevJ
-                    } else {
-                        let vth = min(15, max(0.2, Double(mosVthText) ?? 2.0))
-                        let cutoff = elabKind == "njfet" ? -vth : vth
-                        let idss = min(5.0, max(1e-4, (Double(mosBetaText) ?? 0.005) * vth * vth))
-                        sim.jfet = RealJFETPreset(idssA: idss, cutoffV: cutoff, lambdaPerV: 0.01)
-                    }
+                    let vp = min(15, max(0.2, abs(finiteDouble(mosVthText) ?? abs(prevSim?.jfet?.cutoffV ?? 2.0))))
+                    let cutoff = elabKind == "njfet" ? -vp : vp
+                    let defaultIdssMA = (prevSim?.jfet?.idssA ?? 0.005) * 1000.0
+                    let idssMA = min(1000.0, max(0.01, finiteDouble(mosBetaText) ?? defaultIdssMA))
+                    sim.jfet = RealJFETPreset(
+                        idssA: idssMA / 1000.0,
+                        cutoffV: cutoff,
+                        lambdaPerV: prevSim?.jfet?.lambdaPerV ?? 0.01
+                    )
                 } else {
-                    let vth = min(10, max(0.2, Double(mosVthText) ?? 1.0))
-                    let beta = min(500, max(1e-4, Double(mosBetaText) ?? 8.0))
+                    let vth = min(10, max(0.2, finiteDouble(mosVthText) ?? 1.0))
+                    let beta = min(500, max(1e-4, finiteDouble(mosBetaText) ?? 8.0))
                     sim.mosfet = RealMOSFETPreset(
                         thresholdV: vth,
                         betaAPerV2: beta,
@@ -2088,8 +2105,8 @@ struct CustomPartCreatorSheet: View {
                     )
                 }
             case .diode, .led:
-                let vf = Double(diodeVfText) ?? (category == .led ? 2.0 : (elabKind == "schottky" ? 0.42 : 0.7))
-                let rs = max(0.01, Double(diodeRsText) ?? 0.2)
+                let vf = min(6.0, max(0.1, finiteDouble(diodeVfText) ?? (category == .led ? 2.0 : (elabKind == "schottky" ? 0.42 : 0.7))))
+                let rs = max(0.01, finiteDouble(diodeRsText) ?? 0.2)
                 let vt = 0.02585
                 let vJunction = max(0.05, vf - 0.01 * rs)
                 var n = category == .led ? 2.0 : (vf < 0.48 || elabKind == "schottky" ? 1.08 : 1.7)
@@ -2099,26 +2116,26 @@ struct CustomPartCreatorSheet: View {
                 let isA = min(1e-2, max(1e-30, 0.01 * exp(-vJunction / (n * vt))))
                 sim.diode = RealDiodePreset(saturationCurrentA: isA, emissionCoeff: n, seriesResistanceOhm: rs)
             case .opampAnalog:
-                let gbw = max(100, Double(opampGBWText) ?? 1_000_000)
-                let slew = max(100, (Double(opampSlewText) ?? 5.0) * 1e6)
+                let gbw = max(100, finiteDouble(opampGBWText) ?? 1_000_000)
+                let slew = max(100, (finiteDouble(opampSlewText) ?? 5.0) * 1e6)
                 sim.opamp = RealOpAmpPreset(gbwHz: gbw, slewVPerS: slew)
             case .regulator:
-                let drop = max(0.05, Double(regDropText) ?? 1.1)
-                let ilim = max(0.05, Double(regIlimText) ?? 1.0)
+                let drop = max(0.05, finiteDouble(regDropText) ?? 1.1)
+                let ilim = max(0.05, finiteDouble(regIlimText) ?? 1.0)
                 sim.regulator = RealRegulatorPreset(
                     dropoutV: drop,
                     outputResistanceOhm: prevSim?.regulator?.outputResistanceOhm ?? 0.05,
                     currentLimitA: ilim
                 )
             case .capacitor:
-                let esr = max(0, Double(passiveESRText) ?? 0.05)
+                let esr = max(0, finiteDouble(passiveESRText) ?? 0.05)
                 sim.passive = RealPassivePreset(
                     esrOhm: esr,
                     leakageOhm: prevSim?.passive?.leakageOhm ?? 1e9,
                     windingOhm: 0
                 )
             case .inductor:
-                let dcr = max(0, Double(passiveESRText) ?? 0.05)
+                let dcr = max(0, finiteDouble(passiveESRText) ?? 0.05)
                 sim.passive = RealPassivePreset(esrOhm: 0, leakageOhm: 0, windingOhm: dcr)
             default:
                 break
@@ -2139,12 +2156,12 @@ struct CustomPartCreatorSheet: View {
             fixedUnit: parsedUnit,
             pinout: pinout,
             ratings: RealPartRatings(
-                maxVoltageV: Double(maxVText),
-                maxCurrentA: Double(maxIText),
-                maxPowerW: Double(maxPText),
+                maxVoltageV: finiteDouble(maxVText).flatMap { $0 > 0 ? $0 : nil },
+                maxCurrentA: finiteDouble(maxIText).flatMap { $0 > 0 ? $0 : nil },
+                maxPowerW: finiteDouble(maxPText).flatMap { $0 > 0 ? $0 : nil },
                 rthJA: rthJA,
-                maxTjC: Double(maxTjText) ?? 150,
-                tolerancePct: Double(tolText),
+                maxTjC: finiteDouble(maxTjText).flatMap { $0 > 0 ? $0 : nil } ?? 150,
+                tolerancePct: finiteDouble(tolText).flatMap { $0 > 0 ? $0 : nil },
                 materialNote: "Custom Part · \(packageCode.rawValue)"
             ),
             simulation: sim,

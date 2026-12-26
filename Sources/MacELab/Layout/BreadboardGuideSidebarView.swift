@@ -21,7 +21,7 @@ struct BreadboardGuideSidebarView: View {
 
     private var issues: [BreadboardIssue] { store.breadboardIssues }
     private var plan: BreadboardBuildPlan { store.breadboardBuildPlan }
-    private var componentsByID: [String: ComponentModel] { store.pcbAnalysis.componentsByID }
+    private var componentsByID: [String: ComponentModel] { store.componentsByID }
 
     var body: some View {
         let currentIssues = issues
@@ -190,7 +190,7 @@ struct BreadboardGuideSidebarView: View {
         let activeStep = total > 0 ? plan.steps[safeIdx] : nil
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 9) {
+            LazyVStack(alignment: .leading, spacing: 9) {
                 // Progress & Spotlight Mode Header
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -492,7 +492,7 @@ struct BreadboardGuideSidebarView: View {
 
     private func wireKitTab(plan: BreadboardBuildPlan) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
+            LazyVStack(alignment: .leading, spacing: 8) {
                 Text("PRE-CUT JUMPER KIT SUMMARY")
                     .font(.system(size: 9.5, weight: .bold))
                     .tracking(0.6)

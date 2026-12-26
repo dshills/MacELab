@@ -13,14 +13,14 @@ enum JSONValue: Codable, Equatable, Hashable, Sendable {
         let container = try decoder.singleValueContainer()
         if container.decodeNil() {
             self = .null
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
         } else if let b = try? container.decode(Bool.self) {
             self = .bool(b)
         } else if let i = try? container.decode(Int.self) {
             self = .int(i)
         } else if let d = try? container.decode(Double.self) {
             self = .number(d)
-        } else if let s = try? container.decode(String.self) {
-            self = .string(s)
         } else if let arr = try? container.decode([JSONValue].self) {
             self = .array(arr)
         } else if let obj = try? container.decode([String: JSONValue].self) {
@@ -34,12 +34,51 @@ enum JSONValue: Codable, Equatable, Hashable, Sendable {
         var container = encoder.singleValueContainer()
         switch self {
         case .string(let s): try container.encode(s)
-        case .number(let d): try container.encode(d)
+        case .number(let d):
+            if d.isFinite {
+                try container.encode(d)
+            } else {
+                try container.encodeNil()
+            }
         case .int(let i): try container.encode(i)
         case .bool(let b): try container.encode(b)
         case .object(let o): try container.encode(o)
         case .array(let a): try container.encode(a)
         case .null: try container.encodeNil()
+        }
+    }
+
+    static func == (lhs: JSONValue, rhs: JSONValue) -> Bool {
+        switch (lhs, rhs) {
+        case (.string(let a), .string(let b)): return a == b
+        case (.bool(let a), .bool(let b)): return a == b
+        case (.int(let a), .int(let b)): return a == b
+        case (.number(let a), .number(let b)): return a == b
+        case (.int(let i), .number(let d)), (.number(let d), .int(let i)):
+            return d.isFinite && Double(i) == d && Int(exactly: d) == i
+        case (.object(let a), .object(let b)): return a == b
+        case (.array(let a), .array(let b)): return a == b
+        case (.null, .null): return true
+        default: return false
+        }
+    }
+
+    func hash(into hasher: inout Hasher) {
+        switch self {
+        case .string(let s):
+            hasher.combine(0); hasher.combine(s)
+        case .bool(let b):
+            hasher.combine(1); hasher.combine(b)
+        case .int(let i):
+            hasher.combine(2); hasher.combine(Double(i))
+        case .number(let d):
+            hasher.combine(2); hasher.combine(d.isFinite ? (d == 0 ? 0.0 : d) : 0.0)
+        case .object(let o):
+            hasher.combine(3); hasher.combine(o)
+        case .array(let a):
+            hasher.combine(4); hasher.combine(a)
+        case .null:
+            hasher.combine(5)
         }
     }
 

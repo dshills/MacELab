@@ -33,6 +33,7 @@ struct SchematicCanvasView: View {
 
     // Tactile momentary button press-and-hold state
     @State private var heldButtonID: String?
+    @State private var currentAnimStart: TimeInterval = Date().timeIntervalSinceReferenceDate
 
     // Sidebar drag-and-drop live ghost state
     @State private var dropGhostKind: String?
@@ -87,7 +88,7 @@ struct SchematicCanvasView: View {
     var body: some View {
         VStack(spacing: 0) {
             canvasToolbar
-            if (store.snapshot?.sheets?.count ?? 0) > 1 {
+            if !(store.snapshot?.sheets?.isEmpty ?? true) {
                 secondaryBar
             }
 
@@ -117,7 +118,7 @@ struct SchematicCanvasView: View {
                         if shouldAnimateCurrent {
                             // Lightweight 60Hz overlay draws ONLY batched current chevrons (2 draw calls/frame!)
                             TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
-                                let animTime = timeline.date.timeIntervalSinceReferenceDate
+                                let animTime = max(0, timeline.date.timeIntervalSinceReferenceDate - currentAnimStart)
                                 Canvas { context, size in
                                     drawCurrentMarkers(in: &context, size: size, animationTime: animTime)
                                 }
@@ -145,12 +146,12 @@ struct SchematicCanvasView: View {
                                 hoverScreenPoint = nil
                             }
                         case .ended:
-                            hoverScreenPoint = nil
-                            hoverWorldPoint = nil
-                            hoveredPartID = nil
-                            hoveredPinRef = nil
-                            hoveredWireID = nil
-                            store.hoveredCanvasObjectID = nil
+                            if hoverScreenPoint != nil { hoverScreenPoint = nil }
+                            if hoverWorldPoint != nil { hoverWorldPoint = nil }
+                            if hoveredPartID != nil { hoveredPartID = nil }
+                            if hoveredPinRef != nil { hoveredPinRef = nil }
+                            if hoveredWireID != nil { hoveredWireID = nil }
+                            if store.hoveredCanvasObjectID != nil { store.hoveredCanvasObjectID = nil }
                         }
                     }
                     .onDrop(
@@ -180,9 +181,12 @@ struct SchematicCanvasView: View {
                     )
                     .gesture(primaryDragGesture(size: geo.size))
                     .simultaneousGesture(magnificationGesture)
-                    .onTapGesture(count: 2) {
-                        handleDoubleClick()
-                    }
+                    .simultaneousGesture(
+                        SpatialTapGesture(count: 2)
+                            .onEnded { value in
+                                handleDoubleClick(atScreen: value.location, size: geo.size)
+                            }
+                    )
                     .background(
                         ScrollWheelZoomPanCatcher(
                             onScroll: { dx, dy, isMagnify, location in
@@ -283,11 +287,17 @@ struct SchematicCanvasView: View {
         }
         .onChange(of: store.snapshot?.document.generation) { _, _ in
             inlineEditorPartID = nil
-            heldButtonID = nil
+            if let btnID = heldButtonID {
+                heldButtonID = nil
+                Task { await store.runCommand("button.set", params: ["id": .string(btnID), "pressed": .bool(false)], silentError: true) }
+            }
         }
         .onChange(of: store.snapshot?.activeSheet) { _, _ in
             inlineEditorPartID = nil
-            heldButtonID = nil
+            if let btnID = heldButtonID {
+                heldButtonID = nil
+                Task { await store.runCommand("button.set", params: ["id": .string(btnID), "pressed": .bool(false)], silentError: true) }
+            }
         }
         .onDisappear {
             if let btnID = heldButtonID {
@@ -905,7 +915,8 @@ struct SchematicCanvasView: View {
 
     private func openInlineEditor(for part: ScenePart) {
         let comp = store.snapshot?.components.first(where: { $0.id == part.id })
-        let base = (comp?.value ?? part.value).flatMap { $0 > 0 ? $0 : nil } ?? 1.0
+        let rawVal = comp?.value ?? part.value
+        let base = rawVal.flatMap { ($0.isFinite && abs($0) > 0) ? abs($0) : nil } ?? 1.0
         let unit = comp?.unit ?? part.unit ?? ""
         inlineEditorBaseValue = base
         inlineEditorUnit = unit
@@ -913,7 +924,13 @@ struct SchematicCanvasView: View {
             suppressInlineSliderSync = true
             inlineEditorSliderT = 0
         }
-        inlineEditorText = part.valueText ?? InlineValueSliderMath.commandString(value: base, unit: unit)
+        if let vt = part.valueText, !vt.isEmpty {
+            inlineEditorText = vt
+        } else if let rv = rawVal, rv.isFinite {
+            inlineEditorText = InlineValueSliderMath.commandString(value: rv, unit: unit)
+        } else {
+            inlineEditorText = InlineValueSliderMath.commandString(value: base, unit: unit)
+        }
         inlineEditorPartID = part.id
         store.selectObject(part.id)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -1187,7 +1204,9 @@ struct SchematicCanvasView: View {
         if let part = contextTargetPart {
             Text("\(part.id) — \(part.name)")
             Divider()
-            Button("Rotate 90° (R)") { store.rotateSelected() }
+            Button("Rotate 90° (R)") {
+                Task { await store.runCommand("component.rotate", params: ["id": .string(part.id)]) }
+            }
             Button("Duplicate (⌘D)") { store.duplicateSelected() }
             if part.unit != nil && !(part.unit?.isEmpty ?? true) && part.block == nil {
                 Button("Compare a Change…") {
@@ -1305,25 +1324,27 @@ struct SchematicCanvasView: View {
     // MARK: - Hit Testing & Gestures
 
     private func updateHoverTargets(world: CGPoint) {
-        hoveredPinRef = hitTestPin(world: world)?.ref
-        if let pin = hoveredPinRef {
-            hoveredPartID = nil
-            hoveredWireID = nil
-            store.hoveredCanvasObjectID = String(pin.split(separator: ".").first ?? Substring(pin))
+        let nextPin = hitTestPin(world: world)?.ref
+        if hoveredPinRef != nextPin { hoveredPinRef = nextPin }
+        if let pin = nextPin {
+            if hoveredPartID != nil { hoveredPartID = nil }
+            if hoveredWireID != nil { hoveredWireID = nil }
+            let cid = String(pin.split(separator: ".").first ?? Substring(pin))
+            if store.hoveredCanvasObjectID != cid { store.hoveredCanvasObjectID = cid }
             return
         }
         if let part = hitTestPart(world: world) {
-            hoveredPartID = part.id
-            hoveredWireID = nil
-            store.hoveredCanvasObjectID = part.id
+            if hoveredPartID != part.id { hoveredPartID = part.id }
+            if hoveredWireID != nil { hoveredWireID = nil }
+            if store.hoveredCanvasObjectID != part.id { store.hoveredCanvasObjectID = part.id }
         } else if let wire = hitTestWire(world: world) {
-            hoveredPartID = nil
-            hoveredWireID = wire.id
-            store.hoveredCanvasObjectID = wire.id
+            if hoveredPartID != nil { hoveredPartID = nil }
+            if hoveredWireID != wire.id { hoveredWireID = wire.id }
+            if store.hoveredCanvasObjectID != wire.id { store.hoveredCanvasObjectID = wire.id }
         } else {
-            hoveredPartID = nil
-            hoveredWireID = nil
-            store.hoveredCanvasObjectID = nil
+            if hoveredPartID != nil { hoveredPartID = nil }
+            if hoveredWireID != nil { hoveredWireID = nil }
+            if store.hoveredCanvasObjectID != nil { store.hoveredCanvasObjectID = nil }
         }
     }
 
@@ -1358,16 +1379,18 @@ struct SchematicCanvasView: View {
     private func hitTestWire(world: CGPoint) -> SceneWire? {
         guard let wires = store.scene?.wires else { return nil }
         let threshold = max(8.0, 10.0 / Double(zoom))
+        var best: (wire: SceneWire, dist: Double)?
         for wire in wires {
             guard wire.points.count >= 2 else { continue }
             for i in 0..<(wire.points.count - 1) {
                 let a = wire.points[i], b = wire.points[i + 1]
-                if distanceToSegment(p: world, a: CGPoint(x: a.x, y: a.y), b: CGPoint(x: b.x, y: b.y)) <= threshold {
-                    return wire
+                let d = distanceToSegment(p: world, a: CGPoint(x: a.x, y: a.y), b: CGPoint(x: b.x, y: b.y))
+                if d <= threshold && (best == nil || d < best!.dist) {
+                    best = (wire, d)
                 }
             }
         }
-        return nil
+        return best?.wire
     }
 
     private func hitTestPort(world: CGPoint) -> ScenePort? {
@@ -1475,8 +1498,8 @@ struct SchematicCanvasView: View {
                             draggingPinID = pinned.id
                             dragPinOriginalPos = pinned.definition.position
                             dragStartWorld = startWorld
-                        } else if let pin = hitTestPin(world: startWorld) {
-                            // Dragging directly from a pin starts an intuitive wire!
+                        } else if !store.dmmEnabled, let pin = hitTestPin(world: startWorld) {
+                            // Dragging directly from a pin starts an intuitive wire (disabled while probing with DMM)
                             store.wireStartPin = pin.ref
                         } else if let part = hitTestPart(world: startWorld) {
                             let ids = store.selectedIDs.contains(part.id)
@@ -1634,7 +1657,7 @@ struct SchematicCanvasView: View {
                 if movedPx <= 4 {
                     if store.dmmEnabled {
                         if let pin = hitTestPin(world: endWorld) {
-                            let net = store.pcbAnalysis.netInfo.terminalToNet[pin.ref]
+                            let net = store.netInfo.terminalToNet[pin.ref]
                             store.placeDMMProbe(DMMProbeTarget(
                                 source: .schematicPin(ref: pin.ref, worldX: pin.x, worldY: pin.y),
                                 label: pin.ref,
@@ -1644,7 +1667,7 @@ struct SchematicCanvasView: View {
                             ))
                             return
                         } else if let wire = hitTestWire(world: endWorld) {
-                            let net = store.pcbAnalysis.netInfo.terminalToNet[wire.from] ?? store.pcbAnalysis.netInfo.terminalToNet[wire.to]
+                            let net = store.netInfo.terminalToNet[wire.from] ?? store.netInfo.terminalToNet[wire.to]
                             store.placeDMMProbe(DMMProbeTarget(
                                 source: .schematicPin(ref: wire.from, worldX: endWorld.x, worldY: endWorld.y),
                                 label: net ?? wire.id,
@@ -1658,6 +1681,8 @@ struct SchematicCanvasView: View {
                     if store.activeTool == .wire {
                         if let pin = hitTestPin(world: endWorld) {
                             store.wireStartPin = pin.ref
+                        } else {
+                            store.wireStartPin = nil
                         }
                         return
                     }
@@ -1709,21 +1734,8 @@ struct SchematicCanvasView: View {
             }
     }
 
-    private func handleDoubleClick() {
-        let world: CGPoint? = {
-            if let hw = hoverWorldPoint { return hw }
-            if let sp = hoverScreenPoint { return screenToWorld(sp, size: canvasSize) }
-            if let selID = store.snapshot?.selected,
-               let sp = store.scene?.parts.first(where: { $0.id == selID }) {
-                return CGPoint(x: sp.position.x, y: sp.position.y)
-            }
-            return nil
-        }()
-        guard let world else {
-            inlineEditorPartID = nil
-            fitToCircuit(size: canvasSize)
-            return
-        }
+    private func handleDoubleClick(atScreen screenPoint: CGPoint, size: CGSize) {
+        let world = screenToWorld(screenPoint, size: size)
         if let part = hitTestPart(world: world) {
             if part.kind == "switch" || part.kind == "pushbutton" || part.kind == "bouncing-pushbutton" {
                 // Single-click on selected switch/button already owns toggling; avoid double-toggle race
@@ -1733,7 +1745,7 @@ struct SchematicCanvasView: View {
             }
         } else {
             inlineEditorPartID = nil
-            fitToCircuit(size: canvasSize)
+            fitToCircuit(size: size)
         }
     }
 
@@ -1834,7 +1846,7 @@ struct SchematicCanvasView: View {
         let useVoltageColor = store.snapshot?.display?.preferences.voltageColor == true
         let diagWires = Set((store.snapshot?.diagnosticPresentation?.items ?? []).flatMap { $0.wires ?? [] })
         let mismatchNet = store.breadboardMismatchNetID
-        let termToNet = mismatchNet != nil ? store.pcbAnalysis.netInfo.terminalToNet : [:]
+        let termToNet = mismatchNet != nil ? store.netInfo.terminalToNet : [:]
 
         for wire in wires {
             guard wire.points.count >= 2 else { continue }
@@ -2026,6 +2038,9 @@ struct SchematicCanvasView: View {
         let ledsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.mixed?.leds ?? []).map { ($0.id, $0) })
         let diagObjects = Set((store.snapshot?.diagnosticPresentation?.items ?? []).flatMap { $0.objects ?? [] })
         let diagTerminals = Set((store.snapshot?.diagnosticPresentation?.items ?? []).flatMap { $0.terminals ?? [] })
+        let telemetryIndex: PartTelemetryIndex? = (store.showLiveTelemetryBadges && zoom >= 0.55)
+            ? PartTelemetryIndex(snapshot: store.snapshot)
+            : nil
 
         for part in parts {
             let isDragging = draggingPartIDs.contains(part.id)
@@ -2227,8 +2242,8 @@ struct SchematicCanvasView: View {
                 }
 
                 // Opt-in Live Telemetry Badge cleanly positioned next to part
-                if store.showLiveTelemetryBadges && zoom >= 0.55,
-                   let badge = PartTelemetryBadge.resolve(for: part, snapshot: store.snapshot) {
+                if let telemetryIndex,
+                   let badge = PartTelemetryBadge.resolve(for: part, index: telemetryIndex) {
                     let badgeCenter: CGPoint = {
                         if useSideLabels {
                             let sideX = (part.bounds.count == 4 ? part.bounds[2] : part.position.x + 24) + dx + 10

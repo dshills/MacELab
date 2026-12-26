@@ -23,12 +23,14 @@ struct FindInProjectSheet: View {
     private var matches: [MatchItem] {
         guard let snap = store.snapshot else { return [] }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var results: [MatchItem] = []
+        var partResults: [MatchItem] = []
+        var pinResults: [MatchItem] = []
+        var wireResults: [MatchItem] = []
 
         for comp in snap.components {
             let text = "\(comp.id) \(comp.name) \(comp.kind) \(comp.label ?? "")".lowercased()
             if q.isEmpty || text.contains(q) {
-                results.append(MatchItem(
+                partResults.append(MatchItem(
                     id: "part-\(comp.id)",
                     title: comp.id,
                     subtitle: comp.label.map { "\($0) · \(comp.name)" } ?? comp.name,
@@ -41,7 +43,7 @@ struct FindInProjectSheet: View {
                 for pin in comp.terminals {
                     let ref = "\(comp.id).\(pin)"
                     if ref.lowercased().contains(q) {
-                        results.append(MatchItem(
+                        pinResults.append(MatchItem(
                             id: "pin-\(ref)",
                             title: ref,
                             subtitle: "Terminal on \(comp.name)",
@@ -58,7 +60,7 @@ struct FindInProjectSheet: View {
             for wire in snap.wires {
                 let text = "\(wire.id) \(wire.from) \(wire.to) \(wire.port ?? "")".lowercased()
                 if text.contains(q) {
-                    results.append(MatchItem(
+                    wireResults.append(MatchItem(
                         id: "wire-\(wire.id)",
                         title: wire.port.map { "Port \($0) (\(wire.id))" } ?? wire.id,
                         subtitle: "\(wire.from) → \(wire.to)",
@@ -69,7 +71,8 @@ struct FindInProjectSheet: View {
                 }
             }
         }
-        return Array(results.prefix(80))
+        // Keep dedicated budgets per category so parts/pins never starve wire & port matches
+        return Array(partResults.prefix(40)) + Array(wireResults.prefix(30)) + Array(pinResults.prefix(30))
     }
 
     var body: some View {

@@ -28,6 +28,27 @@ final class EngineProcessManager: ObservableObject {
     private var isShuttingDown = false
     private var inFlightStart: Task<URL, Error>?
 
+    private static let localhostStopSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg, delegate: NoRedirectDelegate.shared, delegateQueue: nil)
+    }()
+
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        static let shared = NoRedirectDelegate()
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
     init() {
         let fm = FileManager.default
         if let override = ProcessInfo.processInfo.environment["MACELAB_DATA_DIR"], !override.isEmpty {
@@ -40,6 +61,7 @@ final class EngineProcessManager: ObservableObject {
     }
 
     func start() async throws -> URL {
+        guard !isShuttingDown else { throw CancellationError() }
         if let url = baseURL, isRunning, (launchInfo?.owned == false || childProcess?.isRunning == true) {
             return url
         }
@@ -55,8 +77,22 @@ final class EngineProcessManager: ObservableObject {
         return try await task.value
     }
 
+    /// Clears cached connection info when an unowned external shared ELab host dies,
+    /// allowing a subsequent retry/bootstrap to spawn a fresh local engine.
+    func invalidateUnreachableHost(url: URL?) {
+        guard let currentURL = baseURL else { return }
+        if let url, url != currentURL { return }
+        if launchInfo?.owned == false || childProcess?.isRunning != true {
+            childProcess = nil
+            launchInfo = nil
+            baseURL = nil
+            isRunning = false
+            statusMessage = "Engine unreachable"
+        }
+    }
+
     private func launchEngineProcess() async throws -> URL {
-        isShuttingDown = false
+        guard !isShuttingDown else { throw CancellationError() }
         lastError = nil
         statusMessage = "Locating ELab simulation engine…"
         let binaryURL = try resolveEngineBinary()
@@ -121,6 +157,7 @@ final class EngineProcessManager: ObservableObject {
                     return
                 }
                 self.childProcess = nil
+                self.launchInfo = nil
                 self.isRunning = false
                 self.baseURL = nil
                 try? self.logHandle?.close()
@@ -140,6 +177,9 @@ final class EngineProcessManager: ObservableObject {
             cleanupFailedStartup()
             throw error
         }
+        // Child has inherited the stdout/stderr file descriptor; close parent copy immediately.
+        try? logHandle?.close()
+        logHandle = nil
         childProcess = process
 
         func readLaunchInfo() -> (EngineLaunchInfo, URL)? {
@@ -150,23 +190,25 @@ final class EngineProcessManager: ObservableObject {
             return (info, url)
         }
 
+        func cleanupStartupTempDir() {
+            if let dir = self.tempDir {
+                try? FileManager.default.removeItem(at: dir)
+                self.tempDir = nil
+            }
+        }
+
         // Wait up to 12 seconds for startup JSON file
         let deadline = Date().addingTimeInterval(12)
         do {
             while Date() < deadline {
-                if let (info, url) = readLaunchInfo() {
-                    self.launchInfo = info
-                    if !info.owned {
-                        self.childProcess = nil
-                    }
-                    self.baseURL = url
-                    self.isRunning = true
-                    self.statusMessage = "Engine ready"
-                    return url
+                if isShuttingDown || Task.isCancelled {
+                    cleanupFailedStartup(process)
+                    throw CancellationError()
                 }
-                if !process.isRunning {
-                    // Check startupFile one final time in case shared host exited 0 right after writing launch.json
-                    if let (info, url) = readLaunchInfo() {
+                if let (info, url) = readLaunchInfo() {
+                    if info.owned && !process.isRunning {
+                        // Owned child exited immediately after writing launch.json — fall through to failure diagnostics.
+                    } else {
                         self.launchInfo = info
                         if !info.owned {
                             self.childProcess = nil
@@ -174,6 +216,19 @@ final class EngineProcessManager: ObservableObject {
                         self.baseURL = url
                         self.isRunning = true
                         self.statusMessage = "Engine ready"
+                        cleanupStartupTempDir()
+                        return url
+                    }
+                }
+                if !process.isRunning {
+                    // Check startupFile one final time ONLY for an unowned shared host that exited 0 right after writing launch.json
+                    if process.terminationStatus == 0, let (info, url) = readLaunchInfo(), !info.owned {
+                        self.launchInfo = info
+                        self.childProcess = nil
+                        self.baseURL = url
+                        self.isRunning = true
+                        self.statusMessage = "Engine ready"
+                        cleanupStartupTempDir()
                         return url
                     }
                     let reason = (try? String(contentsOf: logURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400) ?? ""
@@ -220,7 +275,7 @@ final class EngineProcessManager: ObservableObject {
             request.setValue(info.token, forHTTPHeaderField: "X-ELab-Host-Token")
             request.setValue(info.instance, forHTTPHeaderField: "X-ELab-Host-Instance")
             request.timeoutInterval = 3.0
-            URLSession.shared.dataTask(with: request) { _, response, _ in
+            Self.localhostStopSession.dataTask(with: request) { _, response, _ in
                 if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                     stopAccepted.set(true)
                 }

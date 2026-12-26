@@ -202,7 +202,7 @@ enum LogicAnalyzerEngine {
         // Filter out narrow bounce/glitch intervals (< 25% of median) before averaging period
         let cleanPeriods = medianPeriod.map { mp in periods.filter { $0 >= mp * 0.25 } } ?? periods
         let avgPeriod: Double? = cleanPeriods.isEmpty ? medianPeriod : (cleanPeriods.reduce(0, +) / Double(cleanPeriods.count))
-        let freqHz: Double? = (medianPeriod ?? avgPeriod).flatMap { $0 > 1e-12 ? 1.0 / $0 : nil }
+        let freqHz: Double? = (avgPeriod ?? medianPeriod).flatMap { $0 > 1e-12 ? 1.0 / $0 : nil }
 
         // Complete interior HIGH / LOW pulse durations only when complete pulses exist (>2 segments)
         let interior = rawSegments.count > 2 ? Array(rawSegments.dropFirst().dropLast()) : []
@@ -308,10 +308,17 @@ enum LogicAnalyzerEngine {
         return rawSegs
     }
 
-    /// Exports digitized channels + optional parallel bus values as a CSV table.
+    /// Exports digitized channels + optional parallel bus values as a POSIX-formatted RFC 4180 CSV table.
     static func exportCSV(channels: [LogicChannelResult], bus: [LogicBusSegment]) -> String {
         guard !channels.isEmpty else { return "" }
-        var header = ["time_s"] + channels.map { $0.label.replacingOccurrences(of: ",", with: " ") }
+        func csvEscape(_ raw: String) -> String {
+            let cleaned = raw.replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+            if cleaned.contains(",") || cleaned.contains("\"") {
+                return "\"\(cleaned.replacingOccurrences(of: "\"", with: "\"\""))\""
+            }
+            return cleaned
+        }
+        var header = ["time_s"] + channels.map { csvEscape($0.label) }
         if !bus.isEmpty {
             header.append("bus_hex")
             header.append("bus_dec")
@@ -336,9 +343,10 @@ enum LogicAnalyzerEngine {
             }
         }
 
+        let posix = Locale(identifier: "en_US_POSIX")
         var busIdx = 0
         for t in dedup {
-            var cols = [String(format: "%.9g", t)]
+            var cols = [String(format: "%.9g", locale: posix, t)]
             for ch in channels {
                 cols.append(ch.state(at: t) ? "1" : "0")
             }
@@ -549,7 +557,8 @@ struct LogicAnalyzerBenchView: View {
                             // Hover Cursor Telemetry Pill
                             if let norm = hoverNormX {
                                 let cursorT = dom.tMin + (dom.tMax - dom.tMin) * norm
-                                hoverTelemetryOverlay(timeS: cursorT, channels: chList, bus: busList)
+                                let pillChannels = !busList.isEmpty ? Array(activeBusChannels.prefix(8)) : chList
+                                hoverTelemetryOverlay(timeS: cursorT, channels: pillChannels, bus: busList)
                                     .padding(6)
                                     .allowsHitTesting(false)
                             }

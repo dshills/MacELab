@@ -76,6 +76,9 @@ struct PartsSidebarView: View {
     }
 
     var body: some View {
+        let genericItems = paletteSource == .generic ? filteredParts : []
+        let realItems = paletteSource == .realSMD ? filteredRealParts : []
+
         VStack(spacing: 0) {
             // Header + Search
             VStack(alignment: .leading, spacing: 10) {
@@ -83,7 +86,7 @@ struct PartsSidebarView: View {
                     Text("Components")
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
-                    Text("\(paletteSource == .generic ? filteredParts.count : filteredRealParts.count)")
+                    Text("\(paletteSource == .generic ? genericItems.count : realItems.count)")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
@@ -175,10 +178,10 @@ struct PartsSidebarView: View {
             ScrollView {
                 Group {
                     if paletteSource == .realSMD {
-                        realPartsListBody
+                        realPartsListBody(items: realItems)
                     } else {
                         LazyVStack(spacing: 4) {
-                    ForEach(filteredParts) { part in
+                    ForEach(genericItems) { part in
                         let isArmed: Bool = {
                             if store.armedRealPart != nil { return false }
                             if case .place(let kind) = store.activeTool { return kind == part.kind }
@@ -344,8 +347,7 @@ struct PartsSidebarView: View {
     }
 
     @ViewBuilder
-    private var realPartsListBody: some View {
-        let items = filteredRealParts
+    private func realPartsListBody(items: [RealPartSpec]) -> some View {
         if items.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "shippingbox")

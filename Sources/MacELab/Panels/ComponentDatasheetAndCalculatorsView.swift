@@ -155,7 +155,8 @@ enum ComponentSafetyAdvisor {
                     ratio: i / iMax
                 ))
             }
-            if let vMax = rp.ratings.maxVoltageV, vMax > 0 {
+            // Zener diodes intentionally regulate AT their nominal Vz (stored in maxVoltageV), so don't flag Vz as an overload!
+            if comp.kind != "zener", let vMax = rp.ratings.maxVoltageV, vMax > 0 {
                 metrics.append(SafetyGaugeMetric(
                     id: "voltage",
                     label: "Max Voltage",

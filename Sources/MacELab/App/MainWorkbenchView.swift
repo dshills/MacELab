@@ -165,13 +165,14 @@ struct MainWorkbenchView: View {
                             }
                         }
                         .onDisappear {
+                            dragBaseInstrumentHeight = nil
                             if isHoveringInstrumentSplitter {
                                 isHoveringInstrumentSplitter = false
                                 NSCursor.arrow.set()
                             }
                         }
                         .gesture(
-                            DragGesture(minimumDistance: 1)
+                            DragGesture(minimumDistance: 1, coordinateSpace: .global)
                                 .onChanged { value in
                                     if dragBaseInstrumentHeight == nil {
                                         dragBaseInstrumentHeight = store.instrumentHeight
@@ -266,6 +267,7 @@ struct MainWorkbenchView: View {
                         }
                     }
                     .onDisappear {
+                        dragBaseSplitRatio = nil
                         if isHoveringSplitDivider {
                             isHoveringSplitDivider = false
                             NSCursor.arrow.set()
@@ -277,7 +279,7 @@ struct MainWorkbenchView: View {
                         }
                     }
                     .gesture(
-                        DragGesture(minimumDistance: 1)
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
                             .onChanged { value in
                                 if dragBaseSplitRatio == nil {
                                     dragBaseSplitRatio = store.splitPaneRatio
@@ -986,40 +988,7 @@ struct MainWorkbenchView: View {
     // MARK: - Startup / Error State
 
     private var startupOverlay: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 18)
-                    .fill(palette.accent.opacity(0.16))
-                    .frame(width: 68, height: 68)
-                Image(systemName: "bolt.horizontal.fill")
-                    .font(.system(size: 32, weight: .bold))
-                    .foregroundStyle(palette.accent)
-            }
-
-            Text("MacELab")
-                .font(.system(size: 24, weight: .bold, design: .rounded))
-
-            if let err = store.startupError {
-                Text(err)
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.danger)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 440)
-
-                Button("Retry Engine Startup") {
-                    Task { await store.bootstrap() }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(palette.accent)
-            } else {
-                ProgressView()
-                Text(store.engineManager.statusMessage)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.windowBackground)
+        StartupStatusOverlayView(store: store, engineManager: store.engineManager, palette: palette)
     }
 
     // MARK: - Sheet Modal Router
@@ -1209,8 +1178,9 @@ private struct KeyboardShortcutCatcher: NSViewRepresentable {
             if window != nil && monitor == nil {
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                     guard let self, let store = self.store, let win = self.window, event.window === win else { return event }
-                    // Never hijack text editing
-                    if win.firstResponder is NSTextView || win.firstResponder is NSTextField {
+                    guard store.isConnected else { return event }
+                    // Never hijack text editing or focused AppKit controls (buttons, sliders, popups, steppers)
+                    if win.firstResponder is NSTextView || win.firstResponder is NSTextField || win.firstResponder is NSControl {
                         return event
                     }
                     // Ignore when modal sheet is open
@@ -1222,6 +1192,7 @@ private struct KeyboardShortcutCatcher: NSViewRepresentable {
                     let isSchematicEditable = store.canvasMode == .schematic && !store.isViewingLocalIndustrialPCB
                     switch event.keyCode {
                     case 53: // Escape
+                        guard isSchematicEditable else { return event }
                         store.activeTool = .select
                         store.wireStartPin = nil
                         store.armedRealPart = nil
@@ -1304,5 +1275,48 @@ private struct KeyboardShortcutCatcher: NSViewRepresentable {
         deinit {
             if let m = monitor { NSEvent.removeMonitor(m) }
         }
+    }
+}
+
+private struct StartupStatusOverlayView: View {
+    @ObservedObject var store: WorkbenchStore
+    @ObservedObject var engineManager: EngineProcessManager
+    let palette: StudioPalette
+
+    var body: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 18)
+                    .fill(palette.accent.opacity(0.16))
+                    .frame(width: 68, height: 68)
+                Image(systemName: "bolt.horizontal.fill")
+                    .font(.system(size: 32, weight: .bold))
+                    .foregroundStyle(palette.accent)
+            }
+
+            Text("MacELab")
+                .font(.system(size: 24, weight: .bold, design: .rounded))
+
+            if let err = store.startupError {
+                Text(err)
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.danger)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 440)
+
+                Button("Retry Engine Startup") {
+                    Task { await store.bootstrap() }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+            } else {
+                ProgressView()
+                Text(engineManager.statusMessage)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.windowBackground)
     }
 }

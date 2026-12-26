@@ -103,10 +103,10 @@ enum CircuitExplainerEngine {
         "junction", "net-label", "circuit-block"
     ]
 
-    static func analyze(snapshot: WorkbenchSnapshot?) -> CircuitExplanationReport {
+    static func analyze(snapshot: WorkbenchSnapshot?, precomputedNetInfo: PhysicalNetInfo? = nil) -> CircuitExplanationReport {
         guard let snap = snapshot, !snap.components.isEmpty else { return .empty }
 
-        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        let netInfo = precomputedNetInfo ?? PhysicalNetlistHelper.buildNetInfo(from: snap)
         let topo = PCBSignalFlowAnalyzer.analyze(snapshot: snap, netInfo: netInfo)
         let compsByID = Dictionary(snap.components.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
 
@@ -792,12 +792,13 @@ struct CircuitExplainerPopover: View {
     // What-If execution state
     @State private var activeExperimentID: String?
     @State private var isRunningWhatIf = false
+    @State private var whatIfTask: Task<Void, Never>?
     @State private var whatIfResult: CompareChangeResponse?
     @State private var whatIfSummary: WhatIfComparisonSummary?
     @State private var whatIfError: String?
 
     private var report: CircuitExplanationReport {
-        CircuitExplainerEngine.analyze(snapshot: store.snapshot)
+        CircuitExplainerEngine.analyze(snapshot: store.snapshot, precomputedNetInfo: store.netInfo)
     }
 
     var body: some View {
@@ -922,10 +923,18 @@ struct CircuitExplainerPopover: View {
         }
         .frame(width: 530, height: 610)
         .onChange(of: store.snapshot?.document.generation) { _, _ in
+            whatIfTask?.cancel()
+            whatIfTask = nil
+            isRunningWhatIf = false
             whatIfResult = nil
             whatIfSummary = nil
             whatIfError = nil
             activeExperimentID = nil
+        }
+        .onDisappear {
+            whatIfTask?.cancel()
+            whatIfTask = nil
+            isRunningWhatIf = false
         }
     }
 
@@ -1341,7 +1350,8 @@ struct CircuitExplainerPopover: View {
 
         let targetGen = guards.generation
         let targetExpID = exp.id
-        Task {
+        whatIfTask?.cancel()
+        whatIfTask = Task {
             defer {
                 if activeExperimentID == targetExpID {
                     isRunningWhatIf = false
@@ -1356,11 +1366,11 @@ struct CircuitExplainerPopover: View {
                     revision: guards.revision,
                     generation: targetGen
                 )
-                guard store.snapshot?.document.generation == targetGen, activeExperimentID == targetExpID else { return }
+                guard !Task.isCancelled, store.snapshot?.document.generation == targetGen, activeExperimentID == targetExpID else { return }
                 whatIfResult = res
                 whatIfSummary = CircuitExplainerEngine.summarizeComparison(res)
             } catch {
-                guard store.snapshot?.document.generation == targetGen, activeExperimentID == targetExpID else { return }
+                guard !Task.isCancelled, store.snapshot?.document.generation == targetGen, activeExperimentID == targetExpID else { return }
                 whatIfError = error.localizedDescription
             }
         }

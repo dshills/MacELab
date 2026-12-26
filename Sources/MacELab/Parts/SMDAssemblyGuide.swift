@@ -139,7 +139,7 @@ enum SMDTopMarkingDecoder {
         if ohms < 1.0 {
             let centi = Int((ohms * 100.0).rounded())
             if centi >= 100 { return "1R0" }
-            return String(format: "R%02d", centi)
+            return String(format: "R%02d", max(1, centi))
         }
         if ohms < 10.0 {
             let tenths = Int((ohms * 10.0).rounded())
@@ -385,6 +385,7 @@ enum SMDAssemblyHTMLExporter {
                 .replacingOccurrences(of: "'", with: "&#39;")
         }
 
+        let posix = Locale(identifier: "en_US_POSIX")
         // Build SVG elements for every footprint
         var svgParts = ""
         for pl in pcb.placements {
@@ -406,16 +407,17 @@ enum SMDAssemblyHTMLExporter {
                 let isPin1OrCathode = pad.isSquare || pad.pinNumber == 1 || pad.terminalName.lowercased() == "cathode"
                 let padClass = isPin1OrCathode ? "pad pin1" : "pad"
                 if pad.isSMD || pad.isSquare {
-                    padSVG += String(format: "<rect x=\"%.2f\" y=\"%.2f\" width=\"%.2f\" height=\"%.2f\" rx=\"0.15\" class=\"%@\"/>", p.x - pw / 2, p.y - ph / 2, pw, ph, padClass)
+                    padSVG += String(format: "<rect x=\"%.2f\" y=\"%.2f\" width=\"%.2f\" height=\"%.2f\" rx=\"0.15\" class=\"%@\"/>", locale: posix, p.x - pw / 2, p.y - ph / 2, pw, ph, padClass)
                 } else {
-                    padSVG += String(format: "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" class=\"%@\"/>", p.x, p.y, max(pw, ph) / 2, padClass)
+                    padSVG += String(format: "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" class=\"%@\"/>", locale: posix, p.x, p.y, max(pw, ph) / 2, padClass)
                 }
                 if isPin1OrCathode && fp.pads.count >= 2 {
-                    padSVG += String(format: "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"0.28\" class=\"pin1dot\"/>", p.x, p.y)
+                    padSVG += String(format: "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"0.28\" class=\"pin1dot\"/>", locale: posix, p.x, p.y)
                 }
             }
             svgParts += String(
                 format: "<g class=\"fp\" data-id=\"%@\" data-side=\"%@\"><rect x=\"%.2f\" y=\"%.2f\" width=\"%.2f\" height=\"%.2f\" rx=\"0.3\" class=\"body\"/>%@<text x=\"%.2f\" y=\"%.2f\" class=\"ref\">%@</text></g>\n",
+                locale: posix,
                 escHTML(pl.componentID), sideAttr,
                 pl.xMM - bw / 2, pl.yMM - bh / 2, bw, bh,
                 padSVG,
@@ -499,8 +501,8 @@ enum SMDAssemblyHTMLExporter {
             <div id="list">\(rowsHTML)</div>
           </aside>
           <div class="board-wrap">
-            <svg id="board" viewBox="-2 -2 \(String(format: "%.1f", pcb.widthMM + 4)) \(String(format: "%.1f", pcb.heightMM + 4))" width="900">
-              <rect x="0" y="0" width="\(String(format: "%.2f", pcb.widthMM))" height="\(String(format: "%.2f", pcb.heightMM))" rx="\(String(format: "%.2f", pcb.cornerRadiusMM))" fill="#0d3a36" stroke="#f59e0b" stroke-width="0.35"/>
+            <svg id="board" viewBox="-2 -2 \(String(format: "%.1f", locale: posix, pcb.widthMM + 4)) \(String(format: "%.1f", locale: posix, pcb.heightMM + 4))" width="900">
+              <rect x="0" y="0" width="\(String(format: "%.2f", locale: posix, pcb.widthMM))" height="\(String(format: "%.2f", locale: posix, pcb.heightMM))" rx="\(String(format: "%.2f", locale: posix, pcb.cornerRadiusMM))" fill="#0d3a36" stroke="#f59e0b" stroke-width="0.35"/>
               \(svgParts)
             </svg>
           </div>
@@ -741,6 +743,9 @@ struct SMDAssemblyGuideDrawer: View {
         .frame(width: 288)
         .overlay(alignment: .trailing) {
             Rectangle().fill(palette.borderStrong).frame(width: 1)
+        }
+        .onDisappear {
+            store.smdAssemblyHighlightedIDs.removeAll()
         }
     }
 

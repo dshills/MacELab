@@ -182,7 +182,11 @@ final class WorkbenchTabManager: ObservableObject {
         let tab = openNewTab(blank: false)
         let priorTask = tab.bootstrapTask
         tab.bootstrapTask = Task { @MainActor [weak tab] in
-            await priorTask?.value
+            await withTaskCancellationHandler {
+                await priorTask?.value
+            } onCancel: {
+                priorTask?.cancel()
+            }
             guard !Task.isCancelled, let tab, tab.store.isConnected else { return }
             _ = await tab.store.buildCircuitFromBlueprint(
                 blueprint,
@@ -268,18 +272,9 @@ final class WorkbenchTabManager: ObservableObject {
         }
     }
 
-    /// Duplicates the specified tab (reopening the same example, saved project, or blank workspace in a new tab).
+    /// Duplicates the specified tab (reopening the same saved project, example, or blank workspace in a new tab).
     func duplicateTab(_ id: UUID) {
         guard let tab = tabs.first(where: { $0.id == id }) else { return }
-        if let exID = tab.store.snapshot?.example?.info.id, !exID.isEmpty {
-            openNewTab(
-                blank: false,
-                exampleID: exID,
-                exampleTitle: tab.store.snapshot?.example?.info.title,
-                afterTabID: id
-            )
-            return
-        }
         if let pid = tab.store.workspace.projectID, !pid.isEmpty {
             let entry = tab.store.projectsList.first(where: { $0.id == pid }) ?? ProjectEntry(
                 id: pid,
@@ -291,6 +286,15 @@ final class WorkbenchTabManager: ObservableObject {
                 checkpoint: false
             )
             openNewTab(blank: false, projectEntry: entry, afterTabID: id)
+            return
+        }
+        if let exID = tab.store.snapshot?.example?.info.id, !exID.isEmpty {
+            openNewTab(
+                blank: false,
+                exampleID: exID,
+                exampleTitle: tab.store.snapshot?.example?.info.title,
+                afterTabID: id
+            )
             return
         }
         // Fallback: open a fresh blank tab if unsaved custom circuit
@@ -372,7 +376,7 @@ final class WorkbenchTabManager: ObservableObject {
 
     func syncAppearanceAcrossTabs(_ appearance: AppAppearance) {
         for tab in tabs where tab.store.appearance != appearance {
-            tab.store.appearance = appearance
+            tab.store.applySyncedAppearance(appearance)
         }
     }
 

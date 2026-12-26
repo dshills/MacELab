@@ -53,17 +53,30 @@ enum KiCadExporter {
         func esc(_ s: String) -> String {
             s.replacingOccurrences(of: "\\", with: "\\\\")
              .replacingOccurrences(of: "\"", with: "\\\"")
+             .replacingOccurrences(of: "\r", with: "")
              .replacingOccurrences(of: "\n", with: " ")
         }
 
         func kicadLayerName(_ layer: PCBLayer) -> String {
-            switch layer {
-            case .frontCopper:  return "F.Cu"
-            case .innerGround:  return "In1.Cu"
-            case .innerPower:   return "In2.Cu"
-            case .innerSignal3: return "In3.Cu"
-            case .innerPower4:  return "In4.Cu"
-            case .backCopper:   return "B.Cu"
+            switch layout.stackup {
+            case .twoLayer:
+                return layer == .backCopper ? "B.Cu" : "F.Cu"
+            case .fourLayer:
+                switch layer {
+                case .frontCopper:  return "F.Cu"
+                case .innerGround:  return "In1.Cu"
+                case .innerPower, .innerSignal3, .innerPower4: return "In2.Cu"
+                case .backCopper:   return "B.Cu"
+                }
+            case .sixLayer:
+                switch layer {
+                case .frontCopper:  return "F.Cu"
+                case .innerGround:  return "In1.Cu"
+                case .innerPower:   return "In2.Cu"
+                case .innerSignal3: return "In3.Cu"
+                case .innerPower4:  return "In4.Cu"
+                case .backCopper:   return "B.Cu"
+                }
             }
         }
 
@@ -208,14 +221,21 @@ enum KiCadExporter {
             // KiCad rotation is CCW (+deg); MacELab PCB canvas rotationDeg is CW in screen Y-down
             let kicadAngle = (-pl.rotationDeg % 360 + 360) % 360
             let refDes = comp.name.isEmpty ? comp.id : comp.name
-            let realPart = pl.realPartID.flatMap { assignedRealParts[$0] ?? CuratedRealPartLibrary.partByID[$0] }
+            let realPart = assignedRealParts[pl.componentID]
+                ?? pl.realPartID.flatMap { assignedRealParts[$0] ?? CuratedRealPartLibrary.partByID[$0] }
             let formattedVal: String? = comp.value.map { EngineeringFormat.value($0, unit: comp.unit ?? "") }
             let valueStr = realPart?.mpn ?? formattedVal ?? comp.kind
 
             let halfBW = fp.bodyWidthMM * 0.5
             let halfBH = fp.bodyHeightMM * 0.5
-            let refOffX = pl.silkscreenOffsetMM?.x ?? 0.0
-            let refOffY = pl.silkscreenOffsetMM?.y ?? -(halfBH + 1.4)
+            // silkscreenOffsetMM is stored in board-world coordinates; inverse-rotate by -rotationDeg into footprint-local frame
+            let (refOffX, refOffY): (Double, Double) = {
+                guard let off = pl.silkscreenOffsetMM else { return (0.0, -(halfBH + 1.4)) }
+                let rad = -Double(pl.rotationDeg) * .pi / 180.0
+                let ca = cos(rad), sa = sin(rad)
+                return (off.x * ca - off.y * sa, off.x * sa + off.y * ca)
+            }()
+            let textJustify = isBack ? " (justify mirror)" : ""
 
             out += """
               (footprint "MacELab:\(esc(fp.id))" (layer "\(cuLayer)")
@@ -231,11 +251,11 @@ enum KiCadExporter {
             }
             out += """
                 (fp_text reference "\(esc(refDes))" (at \(String(format: "%.3f %.3f", refOffX, refOffY)) 0) (layer "\(silkLayer)")
-                  (effects (font (size 1 1) (thickness 0.15)))
+                  (effects (font (size 1 1) (thickness 0.15))\(textJustify))
                   (tstamp "\(nextTstamp())")
                 )
                 (fp_text value "\(esc(valueStr))" (at 0 \(String(format: "%.3f", halfBH + 1.4)) 0) (layer "\(fabLayer)")
-                  (effects (font (size 1 1) (thickness 0.15)))
+                  (effects (font (size 1 1) (thickness 0.15))\(textJustify))
                   (tstamp "\(nextTstamp())")
                 )
 

@@ -462,21 +462,48 @@ struct StudioKeycap: View {
 }
 
 enum EngineeringFormat {
+    private static let nonSIUnits: Set<String> = ["dB", "°", "%", "ratio", "°C", "lux", "RPM"]
+    private static let siPrefixes: [(exp: Int, prefix: String)] = [
+        (-15, "f"), (-12, "p"), (-9, "n"), (-6, "µ"), (-3, "m"),
+        (0, ""), (3, "k"), (6, "M"), (9, "G"), (12, "T")
+    ]
+
     static func value(_ v: Double?, unit: String = "", digits: Int = 3) -> String {
         guard let v, v.isFinite else { return "—" }
-        if ["dB", "°", "%", "ratio", "°C", "lux", "RPM"].contains(unit) {
-            return "\(formatSig(v, digits: digits)) \(unit)".trimmingCharacters(in: .whitespaces)
+        let safeDigits = max(1, digits)
+        if nonSIUnits.contains(unit) {
+            return "\(formatSig(v, digits: safeDigits)) \(unit)".trimmingCharacters(in: .whitespaces)
         }
         let absV = abs(v)
-        var scaled = v
-        var prefix = ""
-        if absV > 0 && absV < 1e-9      { scaled *= 1e12; prefix = "p" }
-        else if absV > 0 && absV < 1e-6 { scaled *= 1e9;  prefix = "n" }
-        else if absV > 0 && absV < 1e-3 { scaled *= 1e6;  prefix = "µ" }
-        else if absV > 0 && absV < 1    { scaled *= 1e3;  prefix = "m" }
-        else if absV >= 1e6             { scaled /= 1e6;  prefix = "M" }
-        else if absV >= 1e3             { scaled /= 1e3;  prefix = "k" }
-        return "\(formatSig(scaled, digits: digits)) \(prefix)\(unit)".trimmingCharacters(in: .whitespaces)
+        // Treat sub-atto numerical solver residuals as clean zero rather than 20-char decimal strings
+        if absV == 0 || absV < 1e-18 {
+            return "0 \(unit)".trimmingCharacters(in: .whitespaces)
+        }
+
+        // Choose engineering exponent (multiple of 3) in [-15, 12]
+        let rawExp = Int(floor(log10(absV) / 3.0)) * 3
+        var idx = max(0, min(siPrefixes.count - 1, (rawExp - (-15)) / 3))
+        var scale = pow(10.0, Double(siPrefixes[idx].exp))
+        var scaled = v / scale
+
+        // If rounding to `safeDigits` significant figures carries across 1000 (e.g. 0.9999 -> 1000 mV), step up one prefix
+        if idx + 1 < siPrefixes.count {
+            let roundedMag = roundToSigFigs(abs(scaled), digits: safeDigits)
+            if roundedMag >= 1000.0 - 1e-9 {
+                idx += 1
+                scale = pow(10.0, Double(siPrefixes[idx].exp))
+                scaled = v / scale
+            }
+        }
+        let prefix = siPrefixes[idx].prefix
+        return "\(formatSig(scaled, digits: safeDigits)) \(prefix)\(unit)".trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func roundToSigFigs(_ x: Double, digits: Int) -> Double {
+        guard x > 0, x.isFinite else { return 0 }
+        let order = floor(log10(x))
+        let factor = pow(10.0, Double(digits - 1) - order)
+        return (x * factor).rounded() / factor
     }
 
     static func time(_ seconds: Double?, digits: Int = 3) -> String { value(seconds, unit: "s", digits: digits) }

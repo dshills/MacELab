@@ -10,6 +10,7 @@ struct SmartBOMSheet: View {
     @ObservedObject var store: WorkbenchStore
     @ObservedObject private var binStore = PartsBinStore.shared
     @Environment(\.dismiss) private var dismiss
+    @State private var isAssigning = false
 
     private var rows: [SmartBOMRow] {
         SmartBOMGenerator.rows(
@@ -39,13 +40,19 @@ struct SmartBOMSheet: View {
                 }
                 Spacer()
                 Button {
-                    Task { _ = await store.autoAssignRealParts(preferSMD: true, binStore: binStore) }
+                    guard !isAssigning else { return }
+                    isAssigning = true
+                    Task {
+                        defer { isAssigning = false }
+                        _ = await store.autoAssignRealParts(preferSMD: true, binStore: binStore)
+                    }
                 } label: {
-                    Label("Auto-Assign SMD Parts", systemImage: "wand.and.stars")
+                    Label(isAssigning ? "Assigning…" : "Auto-Assign SMD Parts", systemImage: "wand.and.stars")
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(isAssigning)
 
                 Button {
                     let rec = binStore.consumePartsForBuild(rows: bomRows, boardCount: 1, projectTitle: store.documentTitle)
@@ -285,6 +292,9 @@ struct SmartBOMSheet: View {
             .padding(14)
         }
         .frame(width: 840, height: 600)
+        .onAppear {
+            store.syncPhysicalLayoutsIfNeeded()
+        }
     }
 
     private func summaryChip(title: String, value: String) -> some View {

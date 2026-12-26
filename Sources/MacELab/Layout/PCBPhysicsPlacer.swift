@@ -295,11 +295,22 @@ enum PCBPhysicsPlacer {
 
         let mountCorners = PCBLayout.mountingHoleCenters(widthMM: boardW, heightMM: boardH, enabled: layout.mountingHoles)
 
+        // Precompute copper-inclusive half-extents (body + overhanging THT pads like DIP-8 / Axial resistors)
+        let partBaseHalfSizes: [(hw: Double, hh: Double)] = parts.map { p in
+            let fp = p.fp
+            var hw = fp.bodyWidthMM * 0.5
+            var hh = fp.bodyHeightMM * 0.5
+            for pad in fp.pads {
+                hw = max(hw, abs(pad.xMM) + pad.padWidthMM * 0.5)
+                hh = max(hh, abs(pad.yMM) + pad.padHeightMM * 0.5)
+            }
+            return (hw, hh)
+        }
+
         func halfSize(_ idx: Int, rot: Int) -> (hw: Double, hh: Double) {
-            let fp = parts[idx].fp
+            let base = partBaseHalfSizes[idx]
             let isRot = (abs(rot) % 180) == 90
-            return ((isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5,
-                    (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5)
+            return isRot ? (base.hh, base.hw) : (base.hw, base.hh)
         }
 
         func clampPosition(_ x: Double, _ y: Double, idx: Int, rot: Int) -> (Double, Double) {
@@ -1289,9 +1300,15 @@ enum PCBPhysicsPlacer {
                     if hypot(cx - hole.x, cy - hole.y) < 3.6 { pen += 80.0 }
                 }
                 for pad in padList {
+                    if pad.pt.x + pad.r < rect.minX || pad.pt.x - pad.r > rect.maxX ||
+                       pad.pt.y + pad.r < rect.minY || pad.pt.y - pad.r > rect.maxY {
+                        continue
+                    }
                     let nearX = max(rect.minX, min(pad.pt.x, rect.maxX))
                     let nearY = max(rect.minY, min(pad.pt.y, rect.maxY))
-                    if hypot(pad.pt.x - nearX, pad.pt.y - nearY) < pad.r {
+                    let dx = pad.pt.x - nearX
+                    let dy = pad.pt.y - nearY
+                    if dx * dx + dy * dy < pad.r * pad.r {
                         pen += 40.0
                     }
                 }
@@ -1326,6 +1343,15 @@ enum PCBPhysicsPlacer {
         gap: Double
     ) {
         let midX = boardW * 0.5
+        // Precompute front-side body half-sizes once (avoids O(C * K * N) repeated footprint lookups)
+        var frontHalfSizes = [(hw: Double, hh: Double)](repeating: (0, 0), count: placements.count)
+        for j in 0..<placements.count {
+            let fpJ = PhysicalFootprintLibrary.footprint(for: parts[j].comp, placement: placements[j])
+            let rotJ = (abs(placements[j].rotationDeg) % 180) == 90
+            frontHalfSizes[j] = ((rotJ ? fpJ.bodyHeightMM : fpJ.bodyWidthMM) * 0.5,
+                                 (rotJ ? fpJ.bodyWidthMM : fpJ.bodyHeightMM) * 0.5)
+        }
+
         for i in 0..<placements.count {
             let p = parts[i]
             guard p.comp.kind == "capacitor", p.domain == .decoupling, let parentIdx = p.decouplingParentIdx else { continue }
@@ -1333,15 +1359,8 @@ enum PCBPhysicsPlacer {
             let curDist = hypot(placements[i].xMM - parentPl.xMM, placements[i].yMM - parentPl.yMM)
             guard curDist > 12.5 else { continue }
 
-            let fp = PhysicalFootprintLibrary.footprint(for: p.comp, placement: placements[i])
-            let isRot = (abs(placements[i].rotationDeg) % 180) == 90
-            let hw = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5
-            let hh = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5
-
-            let pFP = PhysicalFootprintLibrary.footprint(for: parts[parentIdx].comp, placement: parentPl)
-            let pRot = (abs(parentPl.rotationDeg) % 180) == 90
-            let phw = (pRot ? pFP.bodyHeightMM : pFP.bodyWidthMM) * 0.5
-            let phh = (pRot ? pFP.bodyWidthMM : pFP.bodyHeightMM) * 0.5
+            let (hw, hh) = frontHalfSizes[i]
+            let (phw, phh) = frontHalfSizes[parentIdx]
 
             let stepX = phw + hw + gap + 0.5
             let stepY = phh + hh + gap + 0.5
@@ -1357,15 +1376,12 @@ enum PCBPhysicsPlacer {
                 let candDist = hypot(cx - parentPl.xMM, cy - parentPl.yMM)
                 guard candDist < min(curDist - 0.5, 13.4) else { continue }
                 if cx - hw < marginX || cx + hw > boardW - marginX || cy - hh < marginY || cy + hh > boardH - marginY { continue }
-                if topo.hasIsolationBarrier && abs(cx - midX) < 4.5 + hw { continue }
+                if topo.hasIsolationBarrier && (abs(cx - midX) < 4.5 + hw || (cx - midX) * (parentPl.xMM - midX) <= 0) { continue }
                 if mountCorners.contains(where: { abs(cx - $0.x) < hw + 3.2 && abs(cy - $0.y) < hh + 3.2 }) { continue }
 
                 var clash = false
                 for j in 0..<placements.count where j != i && placements[j].side == .front {
-                    let ofp = PhysicalFootprintLibrary.footprint(for: parts[j].comp, placement: placements[j])
-                    let orot = (abs(placements[j].rotationDeg) % 180) == 90
-                    let ohw = (orot ? ofp.bodyHeightMM : ofp.bodyWidthMM) * 0.5
-                    let ohh = (orot ? ofp.bodyWidthMM : ofp.bodyHeightMM) * 0.5
+                    let (ohw, ohh) = frontHalfSizes[j]
                     if abs(cx - placements[j].xMM) < hw + ohw + gap && abs(cy - placements[j].yMM) < hh + ohh + gap {
                         clash = true; break
                     }
@@ -1389,12 +1405,13 @@ enum PCBPhysicsPlacer {
         marginY: Double,
         mountCorners: [PCBPointMM]
     ) {
-        // Collect all THT drill holes from front-side parts so back-side SMD pads never collide with THT leads
-        var thtDrills: [(pt: PCBPointMM, rad: Double)] = []
+        // Collect all THT drill holes tagged with owner index (so flipping cap `i` to back-side SMD ignores its own old THT drills!)
+        var thtDrills: [(ownerIdx: Int, pt: PCBPointMM, rad: Double)] = []
         for i in 0..<placements.count {
             let fp = PhysicalFootprintLibrary.footprint(for: parts[i].comp, placement: placements[i])
             for pad in fp.pads where !pad.isSMD {
                 thtDrills.append((
+                    i,
                     PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: placements[i]),
                     max(pad.padWidthMM, pad.padHeightMM) * 0.5
                 ))
@@ -1446,19 +1463,19 @@ enum PCBPhysicsPlacer {
                 if cx - hw < marginX || cx + hw > boardW - marginX || cy - hh < marginY || cy + hh > boardH - marginY {
                     continue
                 }
-                if topo.hasIsolationBarrier && abs(cx - midX) < 4.8 + hw { continue }
+                if topo.hasIsolationBarrier && (abs(cx - midX) < 4.8 + hw || (cx - midX) * (parentPl.xMM - midX) <= 0) { continue }
                 if mountCorners.contains(where: { abs(cx - $0.x) < hw + 3.0 && abs(cy - $0.y) < hh + 3.0 }) { continue }
 
                 let candRect = CGRect(x: cx - hw, y: cy - hh, width: hw * 2, height: hh * 2)
                 if backRects.contains(where: { $0.insetBy(dx: -1.2, dy: -1.2).intersects(candRect) }) { continue }
 
                 let candPl = PCBPlacement(componentID: p.id, xMM: cx, yMM: cy, rotationDeg: rot, footprintStyle: .smd, side: .back, realPartID: placements[i].realPartID)
-                // Verify both SMD pads clear every THT pad on the back side!
+                // Verify both SMD pads clear every OTHER component's THT pad on the back side!
                 var padClash = false
                 for smdPad in smdFP.pads {
                     let sPt = PhysicalNetlistHelper.padWorldPosition(pad: smdPad, placement: candPl)
                     let sR = max(smdPad.padWidthMM, smdPad.padHeightMM) * 0.5
-                    for drill in thtDrills {
+                    for drill in thtDrills where drill.ownerIdx != i {
                         if hypot(sPt.x - drill.pt.x, sPt.y - drill.pt.y) < sR + drill.rad + 0.45 {
                             padClash = true; break
                         }
@@ -1606,8 +1623,14 @@ enum PCBPhysicsPlacer {
         for i in 0..<n {
             let fp = parts[i].fp
             let isRot = (abs(rots[i]) % 180) == 90
-            hwArr[i] = (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5
-            hhArr[i] = (isRot ? fp.bodyWidthMM : fp.bodyHeightMM) * 0.5
+            var rawHW = fp.bodyWidthMM * 0.5
+            var rawHH = fp.bodyHeightMM * 0.5
+            for pad in fp.pads {
+                rawHW = max(rawHW, abs(pad.xMM) + pad.padWidthMM * 0.5)
+                rawHH = max(rawHH, abs(pad.yMM) + pad.padHeightMM * 0.5)
+            }
+            hwArr[i] = isRot ? rawHH : rawHW
+            hhArr[i] = isRot ? rawHW : rawHH
         }
 
         for _ in 0..<50 {
@@ -1649,6 +1672,15 @@ enum PCBPhysicsPlacer {
                             let cj = clampFn(xs[j] + dir * shift, ys[j], j, rots[j])
                             xs[i] = ci.0; ys[i] = ci.1
                             xs[j] = cj.0; ys[j] = cj.1
+                            // Orthogonal fallback when pinned against board edge or isolation moat
+                            if abs(xs[j] - xs[i]) < reqX && abs(ys[j] - ys[i]) < reqY {
+                                let yDir = dy >= 0 ? 1.0 : -1.0
+                                let yShift = oy * 0.55 + 0.65
+                                let fi = clampFn(xs[i], ys[i] - yDir * yShift, i, rots[i])
+                                let fj = clampFn(xs[j], ys[j] + yDir * yShift, j, rots[j])
+                                xs[i] = fi.0; ys[i] = fi.1
+                                xs[j] = fj.0; ys[j] = fj.1
+                            }
                         } else {
                             let dir = dy >= 0 ? 1.0 : -1.0
                             let shift = oy * 0.52 + 0.65
@@ -1656,6 +1688,14 @@ enum PCBPhysicsPlacer {
                             let cj = clampFn(xs[j], ys[j] + dir * shift, j, rots[j])
                             xs[i] = ci.0; ys[i] = ci.1
                             xs[j] = cj.0; ys[j] = cj.1
+                            if abs(xs[j] - xs[i]) < reqX && abs(ys[j] - ys[i]) < reqY {
+                                let xDir = dx >= 0 ? 1.0 : -1.0
+                                let xShift = ox * 0.55 + 0.65
+                                let fi = clampFn(xs[i] - xDir * xShift, ys[i], i, rots[i])
+                                let fj = clampFn(xs[j] + xDir * xShift, ys[j], j, rots[j])
+                                xs[i] = fi.0; ys[i] = fi.1
+                                xs[j] = fj.0; ys[j] = fj.1
+                            }
                         }
                     }
                 }

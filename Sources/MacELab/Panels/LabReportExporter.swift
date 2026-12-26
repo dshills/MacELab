@@ -41,7 +41,8 @@ enum LabReportExporter {
         trigger: ScopeTriggerConfig,
         math: ScopeMathConfig,
         pcbLayout: PCBLayout,
-        schematicPNGData: Data?
+        schematicPNGData: Data?,
+        physicsReport: PCBPhysicsReport? = nil
     ) -> Data {
         var mediaBox = CGRect(x: 0, y: 0, width: pageW, height: pageH)
         let pdfData = NSMutableData()
@@ -249,7 +250,7 @@ enum LabReportExporter {
 
         // 6. PCB Engineering & Thermal Summary
         if options.includePCBSummary, !pcbLayout.placements.isEmpty {
-            let report = PCBPhysicsAnalyzer.analyze(layout: pcbLayout, snapshot: snapshot)
+            let report = physicsReport ?? PCBPhysicsAnalyzer.analyze(layout: pcbLayout, snapshot: snapshot)
             let boxH: CGFloat = 68
             ensureSpace(boxH + 34)
             cursorY = drawSectionHeading("PCB Engineering, Thermal & EMI Summary", in: ctx, y: cursorY)
@@ -269,13 +270,41 @@ enum LabReportExporter {
             cursorY -= (boxH + 16)
         }
 
-        // 7. User Lab Notes & Observations (paginated by paragraph chunks so long notes never clip)
+        // 7. User Lab Notes & Observations (paginated by paragraph & word-wrapped lines so long notes never clip)
         let trimmedNotes = options.notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedNotes.isEmpty {
             let noteFont = NSFont.systemFont(ofSize: 10)
             let attrs: [NSAttributedString.Key: Any] = [.font: noteFont, .foregroundColor: NSColor(white: 0.16, alpha: 1)]
-            let paragraphs = trimmedNotes.components(separatedBy: "\n")
-            var remaining = paragraphs[...]
+            let maxTextW = contentW - 20
+
+            func measureHeight(_ text: String) -> CGFloat {
+                let b = NSAttributedString(string: text, attributes: attrs)
+                    .boundingRect(with: NSSize(width: maxTextW, height: CGFloat.greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading])
+                return ceil(b.height)
+            }
+
+            // Expand any oversized single paragraph into word-wrapped segments so one long line cannot clip.
+            var units: [String] = []
+            for para in trimmedNotes.components(separatedBy: "\n") {
+                if measureHeight(para) <= 220 {
+                    units.append(para)
+                } else {
+                    let words = para.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+                    var cur = ""
+                    for word in words {
+                        let cand = cur.isEmpty ? word : "\(cur) \(word)"
+                        if !cur.isEmpty && measureHeight(cand) > 120 {
+                            units.append(cur)
+                            cur = word
+                        } else {
+                            cur = cand
+                        }
+                    }
+                    if !cur.isEmpty { units.append(cur) }
+                }
+            }
+
+            var remaining = units[...]
             var firstChunk = true
             while !remaining.isEmpty {
                 ensureSpace(88)
@@ -285,17 +314,15 @@ enum LabReportExporter {
                 var chunkLines: [String] = []
                 while let nextLine = remaining.first {
                     let candidate = (chunkLines + [nextLine]).joined(separator: "\n")
-                    let b = NSAttributedString(string: candidate, attributes: attrs)
-                        .boundingRect(with: NSSize(width: contentW - 20, height: CGFloat.greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading])
-                    if !chunkLines.isEmpty && ceil(b.height) + 18 > maxBoxH {
+                    if !chunkLines.isEmpty && measureHeight(candidate) + 18 > maxBoxH {
                         break
                     }
                     chunkLines.append(nextLine)
                     remaining = remaining.dropFirst()
                 }
-                let attrStr = NSAttributedString(string: chunkLines.joined(separator: "\n"), attributes: attrs)
-                let bounding = attrStr.boundingRect(with: NSSize(width: contentW - 20, height: maxBoxH - 16), options: [.usesLineFragmentOrigin, .usesFontLeading])
-                let boxH = min(maxBoxH, max(44, ceil(bounding.height) + 18))
+                let textBlock = chunkLines.joined(separator: "\n")
+                let attrStr = NSAttributedString(string: textBlock, attributes: attrs)
+                let boxH = min(maxBoxH, max(44, measureHeight(textBlock) + 18))
                 let boxRect = CGRect(x: marginX, y: cursorY - boxH, width: contentW, height: boxH)
                 fillRoundedRect(ctx, rect: boxRect, radius: 6, color: NSColor(white: 0.985, alpha: 1))
                 strokeRoundedRect(ctx, rect: boxRect, radius: 6, color: NSColor(white: 0.85, alpha: 1), lineWidth: 0.8)
@@ -629,6 +656,7 @@ struct LabReportSheet: View {
     @State private var options = LabReportOptions()
     @State private var isExporting = false
     @State private var errorMessage: String?
+    @State private var exportTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -674,7 +702,8 @@ struct LabReportSheet: View {
 
             HStack {
                 Button {
-                    Task { await runExport(action: .share) }
+                    exportTask?.cancel()
+                    exportTask = Task { await runExport(action: .share) }
                 } label: {
                     Label("Share PDF…", systemImage: "square.and.arrow.up")
                 }
@@ -687,7 +716,8 @@ struct LabReportSheet: View {
                 }
 
                 Button {
-                    Task { await runExport(action: .save) }
+                    exportTask?.cancel()
+                    exportTask = Task { await runExport(action: .save) }
                 } label: {
                     Label("Save Lab Report PDF…", systemImage: "arrow.down.doc.fill")
                 }
@@ -699,9 +729,13 @@ struct LabReportSheet: View {
         .padding(18)
         .frame(width: 490, height: 520)
         .onAppear {
+            store.syncPhysicalLayoutsIfNeeded()
             if options.title == "Circuit Lab Report" {
                 options.title = "\(store.documentTitle) — Lab Report"
             }
+        }
+        .onDisappear {
+            exportTask?.cancel()
         }
     }
 
@@ -716,6 +750,7 @@ struct LabReportSheet: View {
         if options.includeSchematic, let client = store.client, let guards = store.currentGuards {
             schematicPNG = try? await client.downloadArtifact(kind: "png", revision: guards.revision, generation: guards.generation)
         }
+        guard !Task.isCancelled else { return }
 
         let pdfData = LabReportExporter.makePDF(
             options: options,
@@ -724,7 +759,8 @@ struct LabReportSheet: View {
             trigger: store.scopeTrigger,
             math: store.scopeMath,
             pcbLayout: store.pcbLayout,
-            schematicPNGData: schematicPNG
+            schematicPNGData: schematicPNG,
+            physicsReport: store.pcbAnalysis.physicsReport
         )
 
         guard pdfData.count > 100 else {

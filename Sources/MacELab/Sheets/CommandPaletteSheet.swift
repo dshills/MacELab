@@ -56,18 +56,43 @@ struct CommandPaletteSheet: View {
             }
             cur = merged
         }
-        // Unwrap nullable anyOf/oneOf (e.g. [{"type":"number"}, {"type":"null"}])
+        // Unwrap nullable anyOf/oneOf (including numeric/string const variants)
         if cur["type"] == nil, let variants = (cur["anyOf"] ?? cur["oneOf"])?.arrayValue {
+            var constStrings: [String] = []
+            var firstNonNull: [String: JSONValue]?
             for variant in variants {
                 guard let vObj = variant.objectValue else { continue }
                 let resolved = resolveRef(vObj)
-                if resolved["type"]?.stringValue != "null" {
-                    var merged = resolved
-                    if merged["description"] == nil, let desc = cur["description"] {
-                        merged["description"] = desc
+                if resolved["type"]?.stringValue == "null" { continue }
+                if let c = resolved["const"] {
+                    switch c {
+                    case .string(let s) where !s.isEmpty: constStrings.append(s)
+                    case .int(let i): constStrings.append("\(i)")
+                    case .number(let d) where d.isFinite: constStrings.append(String(format: "%g", locale: Locale(identifier: "en_US_POSIX"), d))
+                    default: break
                     }
-                    return merged
+                    if firstNonNull == nil {
+                        var synthetic = resolved
+                        switch c {
+                        case .int: synthetic["type"] = .string("integer")
+                        case .number: synthetic["type"] = .string("number")
+                        case .bool: synthetic["type"] = .string("boolean")
+                        default: synthetic["type"] = .string("string")
+                        }
+                        firstNonNull = synthetic
+                    }
+                } else if firstNonNull == nil {
+                    firstNonNull = resolved
                 }
+            }
+            if var merged = firstNonNull {
+                if merged["enum"] == nil && !constStrings.isEmpty {
+                    merged["enum"] = .array(constStrings.map { .string($0) })
+                }
+                if merged["description"] == nil, let desc = cur["description"] {
+                    merged["description"] = desc
+                }
+                return merged
             }
         }
         return cur
@@ -82,7 +107,15 @@ struct CommandPaletteSheet: View {
             let prop = resolveRef(rawProp)
             let typeStr = prop["type"]?.stringValue ?? "string"
             let desc = rawProp["description"]?.stringValue ?? prop["description"]?.stringValue
-            let enums = prop["enum"]?.arrayValue?.compactMap(\.stringValue)
+            let rawEnums = prop["enum"]?.arrayValue?.compactMap { v -> String? in
+                switch v {
+                case .string(let s): return s.isEmpty ? nil : s
+                case .int(let i): return "\(i)"
+                case .number(let d) where d.isFinite: return String(format: "%g", locale: Locale(identifier: "en_US_POSIX"), d)
+                default: return nil
+                }
+            }
+            let enums = (rawEnums?.isEmpty == false) ? rawEnums : nil
             return SchemaField(
                 id: key,
                 name: key,
@@ -195,9 +228,12 @@ struct CommandPaletteSheet: View {
                                                     .controlSize(.small)
                                                 } else if let options = field.enumOptions, !options.isEmpty {
                                                     Picker(field.name, selection: Binding(
-                                                        get: { fieldValues[field.name] ?? options.first ?? "" },
+                                                        get: { fieldValues[field.name] ?? (field.required ? (options.first ?? "") : "") },
                                                         set: { fieldValues[field.name] = $0 }
                                                     )) {
+                                                        if !field.required {
+                                                            Text("(Default)").tag("")
+                                                        }
                                                         ForEach(options, id: \.self) { Text($0).tag($0) }
                                                     }
                                                     .labelsHidden()
@@ -325,12 +361,16 @@ struct CommandPaletteSheet: View {
                         params[field.name] = .bool(false)
                     }
                 } else {
-                    let fallback = field.enumOptions?.first ?? ""
+                    let fallback = field.required ? (field.enumOptions?.first ?? "") : ""
                     let raw = (fieldValues[field.name] ?? fallback).trimmingCharacters(in: .whitespacesAndNewlines)
                     if raw.isEmpty { continue }
                     if field.type == "integer", let iv = Int(raw) {
                         params[field.name] = .int(iv)
-                    } else if field.type == "number", let dv = Double(raw) {
+                    } else if field.type == "number" {
+                        guard let dv = Double(raw), dv.isFinite else {
+                            store.notify("Invalid number for \(field.name)", isError: true)
+                            return
+                        }
                         params[field.name] = .number(dv)
                     } else if (field.type == "array" || field.type == "object"),
                               let data = raw.data(using: .utf8),

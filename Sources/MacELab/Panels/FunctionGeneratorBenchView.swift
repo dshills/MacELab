@@ -266,6 +266,7 @@ struct FunctionGeneratorBenchView: View {
     @State private var isMuted: Bool = false
     @State private var autoFitSampling: Bool = true
     @State private var pendingDispatchTask: Task<Void, Never>?
+    @State private var isDispatchingMute: Bool = false
     @State private var isUserDragging: Bool = false
 
     private var channels: [FunctionGeneratorChannel] {
@@ -289,7 +290,7 @@ struct FunctionGeneratorBenchView: View {
             offsetV: offsetV,
             phaseDeg: phaseDeg,
             dutyPercent: dutyPercent,
-            lowV: lowV,
+            lowV: min(lowV, amplitudeV),
             riseS: ch.riseS,
             fallS: ch.fallS
         )
@@ -313,8 +314,16 @@ struct FunctionGeneratorBenchView: View {
             if !isUserDragging { syncFromActiveChannel(force: false) }
         }
         .onChange(of: store.snapshot?.document.generation ?? 0) { _, _ in
+            pendingDispatchTask?.cancel()
+            pendingDispatchTask = nil
+            isDispatchingMute = false
             isMuted = false
             syncFromActiveChannel(force: true)
+        }
+        .onDisappear {
+            pendingDispatchTask?.cancel()
+            pendingDispatchTask = nil
+            isDispatchingMute = false
         }
     }
 
@@ -764,6 +773,7 @@ struct FunctionGeneratorBenchView: View {
             store.funcGenMutedChannelIDs.insert(ch.id)
             isMuted = true
         }
+        isDispatchingMute = true
         scheduleCommit(immediate: true)
     }
 
@@ -772,7 +782,7 @@ struct FunctionGeneratorBenchView: View {
         if selectedChannelID != ch.id { selectedChannelID = ch.id }
         var channelMuted = store.funcGenMutedChannelIDs.contains(ch.id)
         // If an external edit (Inspector, Undo, Agent) raised the source back above 0 while muted, auto-unmute so we don't clobber it!
-        if channelMuted {
+        if channelMuted && !isDispatchingMute {
             let externallyUnmuted = ch.sourceKind == .finitePulse
                 ? abs(ch.amplitudeV - ch.lowV) > 1e-4
                 : ch.amplitudeV > 1e-4
@@ -805,6 +815,7 @@ struct FunctionGeneratorBenchView: View {
         let muted = store.funcGenMutedChannelIDs.contains(ch.id)
         pendingDispatchTask?.cancel()
         pendingDispatchTask = Task {
+            defer { isDispatchingMute = false }
             if !immediate {
                 try? await Task.sleep(nanoseconds: 95_000_000)
                 if Task.isCancelled { return }
@@ -838,8 +849,11 @@ struct FunctionGeneratorBenchView: View {
             if autoFit { store.fitSampling() }
 
         case .idealPulse:
-            let safeFreq = min(FunctionGeneratorEngine.maxLogFreqHz, max(0.1, ch.frequencyHz))
             let safeDuty = min(95.0, max(5.0, ch.dutyPercent))
+            // Keep both high_s and low_s >= 1.05 µs (ELab's 1 µs minimum phase duration)
+            let minDutyFrac = min(safeDuty, 100.0 - safeDuty) / 100.0
+            let maxValidFreq = min(FunctionGeneratorEngine.maxLogFreqHz, minDutyFrac / 1.05e-6)
+            let safeFreq = min(maxValidFreq, max(0.1, ch.frequencyHz))
             let dur = FunctionGeneratorEngine.pulseDurations(frequencyHz: safeFreq, dutyPercent: safeDuty)
             await store.runCommand("component.set", params: [
                 "id": .string(ch.id),

@@ -131,7 +131,7 @@ struct SchematicReplaySheet: View {
                         )
                         .disabled(cap.rows.count <= 1)
 
-                        Text("Sample \(min(sampleIndex, maxIdx) + 1) / \(max(1, cap.rows.count))")
+                        Text(cap.rows.isEmpty ? "Sample 0 / 0" : "Sample \(min(sampleIndex, maxIdx) + 1) / \(cap.rows.count)")
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
@@ -144,7 +144,13 @@ struct SchematicReplaySheet: View {
             }
         }
         .frame(width: 820, height: 600)
-        .task {
+        .task(id: recordingID) {
+            stopPlayback()
+            capture = nil
+            errorMessage = nil
+            sampleIndex = 0
+            sheetIndex = 0
+            probeIndex = 0
             await loadReplay()
         }
         .onDisappear {
@@ -222,6 +228,11 @@ struct SchematicReplaySheet: View {
     }
 
     private func exportOfflineHTML() {
+        let snapIdx = sampleIndex
+        let snapSheet = sheetIndex
+        let snapProbe = probeIndex
+        let snapNote = shareNote
+        let snapInclude = includeProject
         let panel = NSSavePanel()
         panel.title = "Save Offline Schematic Replay"
         panel.nameFieldStringValue = "\(store.documentTitle)-replay.html"
@@ -232,11 +243,11 @@ struct SchematicReplaySheet: View {
             do {
                 let html = try await client.shareOfflineReplay(
                     id: recordingID,
-                    index: sampleIndex,
-                    sheet: sheetIndex,
-                    probe: probeIndex,
-                    note: shareNote,
-                    includeProject: includeProject,
+                    index: snapIdx,
+                    sheet: snapSheet,
+                    probe: snapProbe,
+                    note: snapNote,
+                    includeProject: snapInclude,
                     revision: guards.revision,
                     generation: guards.generation
                 )
@@ -249,16 +260,21 @@ struct SchematicReplaySheet: View {
     }
 
     private func shareOfflineHTML() {
+        let snapIdx = sampleIndex
+        let snapSheet = sheetIndex
+        let snapProbe = probeIndex
+        let snapNote = shareNote
+        let snapInclude = includeProject
         Task {
             guard let client = store.client, let guards = store.currentGuards else { return }
             do {
                 let html = try await client.shareOfflineReplay(
                     id: recordingID,
-                    index: sampleIndex,
-                    sheet: sheetIndex,
-                    probe: probeIndex,
-                    note: shareNote,
-                    includeProject: includeProject,
+                    index: snapIdx,
+                    sheet: snapSheet,
+                    probe: snapProbe,
+                    note: snapNote,
+                    includeProject: snapInclude,
                     revision: guards.revision,
                     generation: guards.generation
                 )

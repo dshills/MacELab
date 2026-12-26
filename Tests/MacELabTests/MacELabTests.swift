@@ -4324,4 +4324,148 @@ final class MacELabTests: XCTestCase {
             try objRes.mtlData.write(to: dirURL.appendingPathComponent("TestBoard.mtl"), options: .atomic)
         }
     }
+
+    @MainActor
+    func testPass3DeepAuditRegressions() throws {
+        // 1. EngineeringFormat rounding boundary, G/T prefixes & sub-atto residual clamp
+        XCTAssertEqual(EngineeringFormat.value(0.9999, unit: "V", digits: 3), "1 V")
+        XCTAssertEqual(EngineeringFormat.value(999.9, unit: "Ω", digits: 3), "1 kΩ")
+        XCTAssertEqual(EngineeringFormat.value(1e-22, unit: "A", digits: 3), "0 A")
+        XCTAssertEqual(EngineeringFormat.value(1.5e9, unit: "Hz", digits: 3), "1.5 GHz")
+        XCTAssertEqual(EngineeringFormat.value(2.4e12, unit: "Hz", digits: 3), "2.4 THz")
+
+        // 2. JSONValue non-finite safety & .int / .number cross-equality
+        XCTAssertEqual(JSONValue.int(5), JSONValue.number(5.0))
+        XCTAssertEqual(JSONValue.int(5).hashValue, JSONValue.number(5.0).hashValue)
+        let badObj: JSONValue = .object(["ok": .int(1), "nan": .number(.nan), "inf": .number(.infinity)])
+        let encoded = try JSONEncoder().encode(badObj)
+        let encodedText = try XCTUnwrap(String(data: encoded, encoding: .utf8))
+        XCTAssertTrue(encodedText.contains("\"ok\":1") || encodedText.contains("\"ok\" : 1"))
+        XCTAssertTrue(encodedText.contains("null"))
+
+        // 3. PCBEnclosureEngine: mid-range chamfer (1.5mm) wall/lip integrity, screwMount clearance & NaN guard
+        var pcb = PCBLayout()
+        pcb.widthMM = 70
+        pcb.heightMM = 50
+        pcb.mountingHoles = true
+        pcb.placements = [
+            PCBPlacement(componentID: "R1", xMM: 20, yMM: 25, rotationDeg: 0, footprintStyle: .smd, side: .front),
+            PCBPlacement(componentID: "LED1", xMM: 50, yMM: 25, rotationDeg: 0, footprintStyle: .tht, side: .front)
+        ]
+        let comps: [ComponentModel] = [
+            ComponentModel(id: "R1", kind: "resistor", name: "Resistor", terminals: ["1", "2"], position: ELabPoint(x: 0, y: 0), value: 1000, unit: "Ω", model: nil, rotation: 0, label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil, illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil, block: nil, thermal: nil, device: nil, power: nil),
+            ComponentModel(id: "LED1", kind: "led", name: "LED", terminals: ["anode", "cathode"], position: ELabPoint(x: 40, y: 0), value: nil, unit: nil, model: nil, rotation: 0, label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil, illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil, block: nil, thermal: nil, device: nil, power: nil)
+        ]
+
+        var chamferOpts = PCBEnclosureOptions()
+        chamferOpts.style = .snapFit
+        chamferOpts.wallThicknessMM = 2.0
+        chamferOpts.cornerChamferMM = 1.5 // Previously triggered 8-vs-4 polygon mismatch and deleted walls!
+        let chamferAsm = PCBEnclosureEngine.generate(layout: pcb, components: comps, physics: nil, options: chamferOpts, boardTitle: "ChamferTest")
+        XCTAssertTrue(chamferAsm.baseMesh.checkWatertightManifold().isWatertight, "Mid-range chamfer base must remain watertight")
+        XCTAssertTrue(chamferAsm.lidMesh?.checkWatertightManifold().isWatertight == true, "Mid-range chamfer snap-fit lid must remain watertight")
+        XCTAssertGreaterThan(chamferAsm.baseMesh.triangleCount, 80, "Base walls must not be dropped at chamfer 1.5mm")
+
+        var screwOpts = PCBEnclosureOptions()
+        screwOpts.style = .screwMount
+        screwOpts.cornerChamferMM = 2.0
+        let screwAsm = PCBEnclosureEngine.generate(layout: pcb, components: comps, physics: nil, options: screwOpts, boardTitle: "ScrewTest")
+        XCTAssertTrue(screwAsm.baseMesh.checkWatertightManifold().isWatertight, "Screw-mount base must remain watertight")
+        XCTAssertTrue(screwAsm.lidMesh?.checkWatertightManifold().isWatertight == true, "Screw-mount lid must remain watertight")
+        XCTAssertGreaterThanOrEqual(screwAsm.report.innerWidthMM, pcb.widthMM + 11.0, "Screw-mount cavity must clear corner screw bosses outside PCB corners")
+
+        var nanOpts = PCBEnclosureOptions()
+        nanOpts.wallThicknessMM = .nan
+        nanOpts.cornerChamferMM = .infinity
+        let nanAsm = PCBEnclosureEngine.generate(layout: pcb, components: comps, physics: nil, options: nanOpts, boardTitle: "NaNTest")
+        XCTAssertTrue(nanAsm.baseMesh.checkWatertightManifold().isWatertight)
+
+        // 4. KiCadExporter: custom bin MPN lookup + back-side (justify mirror) + stackup inner layer clamp
+        var kicadLayout = pcb
+        kicadLayout.stackup = .twoLayer
+        kicadLayout.placements[0].side = .back
+        kicadLayout.traces = [PCBTrace(id: "T1", netID: "N1", layer: .innerGround, widthMM: 0.3, points: [PCBPointMM(x: 10, y: 10), PCBPointMM(x: 20, y: 10)])]
+        let customSpec = RealPartSpec(
+            id: "custom-r1-test", mpn: "RC0805FR-071KL", manufacturer: "Yageo", category: .resistor,
+            compatibleKinds: ["resistor"], summary: "1k 0805", packageCode: .r0805, fixedValue: 1000, fixedUnit: "Ω",
+            pinout: [], ratings: RealPartRatings(maxVoltageV: 150, maxPowerW: 0.125), simulation: .none,
+            lcscCode: "C17513", typicalUnitPriceUSD: 0.01, tags: [], source: .custom, catalogRevision: 1
+        )
+        let kicadSnap = WorkbenchSnapshot(
+            document: DocumentState(dirty: false, generation: 1), commandRevision: 1, revision: 1,
+            components: comps, wires: [], status: "ready", paused: false, canUndo: false, canRedo: false
+        )
+        let kicadText = try XCTUnwrap(String(data: KiCadExporter.exportKiCadPCB(title: "Audit", layout: kicadLayout, snapshot: kicadSnap, assignedRealParts: ["R1": customSpec]), encoding: .utf8))
+        XCTAssertTrue(kicadText.contains("RC0805FR-071KL"), "Custom bin MPN must be emitted")
+        XCTAssertTrue(kicadText.contains("C17513"), "Custom bin LCSC code must be emitted")
+        XCTAssertTrue(kicadText.contains("(justify mirror)"), "Back-side footprint silkscreen must be mirrored")
+        XCTAssertFalse(kicadText.contains("\"In1.Cu\""), "2-layer board must clamp inner trace layers to F.Cu/B.Cu")
+
+        // 5. ScopeTriggerMath: hysteresis near lo still arms & differential interpolation
+        let nearLoPts = [
+            ScopePoint(timeS: 0.0, value: 0.0),
+            ScopePoint(timeS: 0.001, value: 0.05),
+            ScopePoint(timeS: 0.002, value: 5.0),
+            ScopePoint(timeS: 0.003, value: 0.0),
+            ScopePoint(timeS: 0.004, value: 5.0)
+        ]
+        let nearLoCrossings = ScopeTriggerEngine.findCrossings(points: nearLoPts, level: 0.02, slope: .rising)
+        XCTAssertEqual(nearLoCrossings.count, 2, "Trigger level very close to waveform minimum must still arm & fire")
+
+        // 6. DatasheetSpecExtractor & OrderCSVImporter regressions
+        let logicMosfetDraft = DatasheetSpecExtractor.extract(from: "SI2302DS Logic-Level N-Channel MOSFET 20V 2.5A RDS(on) 45mOhm SOT-23")
+        XCTAssertEqual(logicMosfetDraft.category, .mosfetJfet)
+        XCTAssertEqual(logicMosfetDraft.elabKind, "nmos")
+
+        let bjt5551Draft = DatasheetSpecExtractor.extract(from: "MMBT5551 NPN 160V 600mA High Voltage Transistor SOT-23")
+        XCTAssertEqual(bjt5551Draft.category, .bjt)
+        XCTAssertEqual(bjt5551Draft.elabKind, "npn")
+
+        let tmpBinDir = FileManager.default.temporaryDirectory.appendingPathComponent("macelab-pass3-bin-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpBinDir) }
+        let testBin = PartsBinStore(dataDirectory: tmpBinDir)
+        let vendorCSV = """
+        Mfr. Part Number,Quantity Available,Order Quantity,Category,Package,Description
+        SI2302-AUDIT-TEST,50000,15,MOSFET / JFET,SOT-23,N-Channel MOSFET
+        Total,,,
+        """
+        let imp = OrderCSVImporter.importOrderCSV(vendorCSV, into: testBin)
+        XCTAssertEqual(imp.totalUnitsAdded, 15, "Must read Order Quantity (15), NOT Quantity Available (50000), and skip blank footer row")
+        let importedPart = try XCTUnwrap(testBin.allParts.first(where: { $0.mpn == "SI2302-AUDIT-TEST" }))
+        XCTAssertEqual(importedPart.category, .mosfetJfet)
+
+        // 7. ComponentSafetyAdvisor: regulating Zener diode at nominal Vz is safe, NOT false overload
+        let zenerComp = ComponentModel(id: "DZ1", kind: "zener", name: "Zener", terminals: ["anode", "cathode"], position: ELabPoint(x: 0, y: 0), value: 5.1, unit: "V", model: nil, rotation: 0, label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil, illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil, block: nil, thermal: nil, device: nil, power: nil)
+        let zenerRP = RealPartSpec(
+            id: "test-zener-5v1", mpn: "BZT52C5V1", manufacturer: "Diodes", category: .diode,
+            compatibleKinds: ["zener"], summary: "5.1V 500mW Zener", packageCode: .sod123, fixedValue: 5.1, fixedUnit: "V",
+            pinout: [], ratings: RealPartRatings(maxVoltageV: 5.1, maxCurrentA: 0.08, maxPowerW: 0.5), simulation: .none,
+            lcscCode: nil, typicalUnitPriceUSD: 0.02, tags: [], source: .custom, catalogRevision: 1
+        )
+        let zenerSnap = WorkbenchSnapshot(
+            measurementInspection: MeasurementInspection(
+                target: nil,
+                resultKind: "dc",
+                available: true,
+                reason: nil,
+                readings: [
+                    MeasurementReading(probe: ProbeSpec(id: "v:DZ1", label: "V(DZ1)", unit: "V", positive: "DZ1.cathode", reference: "DZ1.anode"), value: 5.1, time: nil, state: "ready", reason: nil, display: nil, referenceDisplay: nil),
+                    MeasurementReading(probe: ProbeSpec(id: "i:DZ1", label: "I(DZ1)", unit: "A", positive: "DZ1.cathode", reference: "DZ1.anode"), value: 0.01, time: nil, state: "ready", reason: nil, display: nil, referenceDisplay: nil)
+                ]
+            ),
+            document: DocumentState(dirty: false, generation: 1),
+            commandRevision: 1, revision: 1,
+            components: [zenerComp], wires: [], status: "ready", paused: false, canUndo: false, canRedo: false
+        )
+        let zenerReport = ComponentSafetyAdvisor.evaluate(component: zenerComp, snapshot: zenerSnap, netInfo: PhysicalNetlistHelper.buildNetInfo(from: zenerSnap), realPart: zenerRP)
+        XCTAssertEqual(zenerReport.worstSeverity, "safe", "Regulating Zener at nominal Vz & 51 mW must be safe, not overload")
+
+        // 8. SMDTopMarkingDecoder sub-5mOhm & NativeShareService filename clamping
+        XCTAssertEqual(SMDTopMarkingDecoder.resistorEIA3Digit(ohms: 0.002), "R01")
+        let longExtName = String(repeating: "a", count: 240) + "." + String(repeating: "x", count: 80)
+        let stagedURL = try NativeShareService.stageFile(data: Data("ok".utf8), suggestedFilename: longExtName)
+        defer { try? FileManager.default.removeItem(at: stagedURL.deletingLastPathComponent()) }
+        XCTAssertLessThanOrEqual(stagedURL.lastPathComponent.utf8.count, 200)
+        XCTAssertFalse(stagedURL.lastPathComponent.hasPrefix("."))
+    }
 }

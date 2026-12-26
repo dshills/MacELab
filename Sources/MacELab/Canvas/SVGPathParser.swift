@@ -3,7 +3,32 @@ import CoreGraphics
 
 enum SVGPathParser {
     private static var cache: [String: Path] = [:]
+    private static var combinedCache: [String: (path: Path, bounds: CGRect)] = [:]
     private static let lock = NSLock()
+
+    static func parseCombined(_ paths: [String]) -> (path: Path, bounds: CGRect) {
+        let key = paths.joined(separator: "\u{1F}")
+        lock.lock()
+        if let cached = combinedCache[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        var combined = Path()
+        for d in paths {
+            combined.addPath(parse(d))
+        }
+        let result = (path: combined, bounds: combined.boundingRect)
+
+        lock.lock()
+        if combinedCache.count > 512 {
+            combinedCache.removeAll(keepingCapacity: true)
+        }
+        combinedCache[key] = result
+        lock.unlock()
+        return result
+    }
 
     static func parse(_ d: String) -> Path {
         lock.lock()
@@ -343,11 +368,7 @@ struct MiniSymbolView: View {
     var body: some View {
         Canvas { context, size in
             guard !paths.isEmpty else { return }
-            var combined = Path()
-            for d in paths {
-                combined.addPath(SVGPathParser.parse(d))
-            }
-            let bounds = combined.boundingRect
+            let (combined, bounds) = SVGPathParser.parseCombined(paths)
             guard bounds.width > 0.1 || bounds.height > 0.1 else { return }
             let pad: CGFloat = 3.5
             let availW = max(1, size.width - pad * 2)

@@ -111,10 +111,21 @@ enum CanvasAlignmentEngine {
         }
 
         var guides: [AlignmentGuide] = []
-        let finalDx = snappedDx ?? gridDx
-        let finalDy = snappedDy ?? gridDy
+        // Quantize final deltas onto ELab's component grid so dropped parts never jump after snapping
+        let finalDx: Double = {
+            guard let sdx = snappedDx else { return gridDx }
+            let targetX = orig.x + sdx
+            let quantizedX = (targetX / gridStep).rounded() * gridStep
+            return quantizedX - orig.x
+        }()
+        let finalDy: Double = {
+            guard let sdy = snappedDy else { return gridDy }
+            let targetY = orig.y + sdy
+            let quantizedY = (targetY / gridStep).rounded() * gridStep
+            return quantizedY - orig.y
+        }()
 
-        if let gx = bestXGuide {
+        if let gx = bestXGuide, let sdx = snappedDx, abs(finalDx - sdx) <= 0.5 {
             // Recompute vertical span with final Y
             let finalY = orig.y + finalDy
             guides.append(AlignmentGuide(
@@ -125,7 +136,7 @@ enum CanvasAlignmentEngine {
                 isPinAligned: gx.isPinAligned
             ))
         }
-        if let gy = bestYGuide {
+        if let gy = bestYGuide, let sdy = snappedDy, abs(finalDy - sdy) <= 0.5 {
             let finalX = orig.x + finalDx
             guides.append(AlignmentGuide(
                 axis: .horizontal,
@@ -164,15 +175,121 @@ enum InlineValueSliderMath {
         return (x * factor).rounded() / factor
     }
 
-    /// Formats a numeric value cleanly for ELab's `component.set` parser (e.g. "2.2 kΩ", "4.7 uF", "5 V").
+    /// Formats a numeric value cleanly for ELab's `component.set` parser using only ELab-accepted SI prefixes per unit.
     static func commandString(value: Double, unit: String) -> String {
-        let formatted = EngineeringFormat.value(value, unit: unit, digits: 3)
-        // ELab's parser accepts both µ and u, and standard unit symbols
-        return formatted
+        guard value.isFinite else { return "0 \(unit)".trimmingCharacters(in: .whitespaces) }
+        if value == 0 { return "0 \(unit)".trimmingCharacters(in: .whitespaces) }
+        let absV = abs(value)
+        let allowed: [(scale: Double, prefix: String)] = {
+            switch unit {
+            case "Ω", "ohm", "Ohm":
+                return [(1e6, "M"), (1e3, "k"), (1.0, "")]
+            case "F":
+                return [(1.0, ""), (1e-3, "m"), (1e-6, "u"), (1e-9, "n"), (1e-12, "p")]
+            case "H":
+                return [(1.0, ""), (1e-3, "m"), (1e-6, "u"), (1e-9, "n")]
+            case "V":
+                return [(1.0, ""), (1e-3, "m"), (1e-6, "u")]
+            case "A":
+                return [(1.0, ""), (1e-3, "m"), (1e-6, "u")]
+            case "Hz":
+                return [(1e6, "M"), (1e3, "k"), (1.0, "")]
+            case "s":
+                return [(1.0, ""), (1e-3, "m"), (1e-6, "u"), (1e-9, "n")]
+            default:
+                return []
+            }
+        }()
+        if allowed.isEmpty {
+            return EngineeringFormat.value(value, unit: unit, digits: 3)
+        }
+        var chosen = allowed.last!
+        for entry in allowed {
+            if absV >= entry.scale * 0.9995 {
+                chosen = entry
+                break
+            }
+        }
+        let scaled = roundSignificant(value / chosen.scale, digits: 3)
+        let numStr = String(format: "%.3g", locale: Locale(identifier: "en_US_POSIX"), scaled)
+        return "\(numStr) \(chosen.prefix)\(unit)".trimmingCharacters(in: .whitespaces)
     }
 }
 
 // MARK: - Opt-In Live Telemetry Canvas Badges
+
+/// Pre-indexed per-frame telemetry lookup so drawing P parts runs in O(P + R + T + W) instead of O(P × (R + T + W)).
+struct PartTelemetryIndex {
+    let voltageByComp: [String: Double]
+    let currentByComp: [String: Double]
+    let ledCurrentByComp: [String: Double]
+
+    init(snapshot: WorkbenchSnapshot?) {
+        guard let snap = snapshot else {
+            voltageByComp = [:]
+            currentByComp = [:]
+            ledCurrentByComp = [:]
+            return
+        }
+        var vMap: [String: Double] = [:]
+        var iMap: [String: Double] = [:]
+        for r in snap.measurementInspection?.readings ?? [] {
+            guard let val = r.value, val.isFinite else { continue }
+            if r.probe.id.hasPrefix("v:") {
+                let cid = String(r.probe.id.dropFirst(2))
+                if vMap[cid] == nil { vMap[cid] = val }
+            } else if r.probe.id.hasPrefix("i:") {
+                let cid = String(r.probe.id.dropFirst(2))
+                if iMap[cid] == nil { iMap[cid] = val }
+            }
+        }
+        if let traces = snap.scope?.traces {
+            for trace in traces {
+                guard let last = trace.points.last?.value, last.isFinite else { continue }
+                if trace.probe.id.hasPrefix("v:") {
+                    let cid = String(trace.probe.id.dropFirst(2))
+                    if vMap[cid] == nil { vMap[cid] = last }
+                } else if trace.probe.id.hasPrefix("i:") {
+                    let cid = String(trace.probe.id.dropFirst(2))
+                    if iMap[cid] == nil { iMap[cid] = last }
+                }
+            }
+        }
+        // Index wire voltages & currents across BOTH endpoints (fixes self-loop w.to skip)
+        if let displayWires = snap.display?.wires {
+            var pinVoltagesByComp: [String: [String: Double]] = [:]
+            for w in displayWires {
+                for ep in [w.from, w.to].compactMap({ $0 }) {
+                    guard let dot = ep.firstIndex(of: ".") else { continue }
+                    let cid = String(ep[..<dot])
+                    if let v = w.voltage, v.isFinite {
+                        pinVoltagesByComp[cid, default: [:]][ep] = v
+                    }
+                    if iMap[cid] == nil, let c = w.current, c.isFinite {
+                        iMap[cid] = c
+                    }
+                }
+            }
+            for (cid, pinVs) in pinVoltagesByComp where vMap[cid] == nil {
+                if pinVs.count >= 2, let lo = pinVs.values.min(), let hi = pinVs.values.max() {
+                    vMap[cid] = hi - lo
+                } else if let first = pinVs.values.first {
+                    vMap[cid] = first
+                }
+            }
+        }
+        var ledMap: [String: Double] = [:]
+        for led in snap.mixed?.leds ?? [] {
+            if let i = led.currentA, i.isFinite { ledMap[led.id] = i }
+        }
+        if let dc = snap.result, dc.stale != true, let ledID = dc.ledID, let i = dc.currentA, i.isFinite, ledMap[ledID] == nil {
+            ledMap[ledID] = i
+        }
+        voltageByComp = vMap
+        currentByComp = iMap
+        ledCurrentByComp = ledMap
+    }
+}
 
 struct PartTelemetryBadge: Equatable {
     enum Tone: Equatable {
@@ -187,57 +304,19 @@ struct PartTelemetryBadge: Equatable {
     let tone: Tone
 
     static func resolve(for part: ScenePart, snapshot: WorkbenchSnapshot?) -> PartTelemetryBadge? {
-        guard let snap = snapshot else { return nil }
+        resolve(for: part, index: PartTelemetryIndex(snapshot: snapshot))
+    }
+
+    static func resolve(for part: ScenePart, index: PartTelemetryIndex) -> PartTelemetryBadge? {
         if part.kind == "junction" || part.kind == "ground" || part.kind == "net-label" || part.kind == "switch" || part.kind == "pushbutton" || part.kind == "bouncing-pushbutton" {
             return nil
         }
 
-        let readings = snap.measurementInspection?.readings ?? []
-        var voltageVal = readings.first(where: { $0.probe.id == "v:\(part.id)" })?.value
-        var currentVal = readings.first(where: { $0.probe.id == "i:\(part.id)" })?.value
-
-        // Fallback to latest Scope trace samples (covers RC/RLC/mixed transient circuits!)
-        if voltageVal == nil || currentVal == nil, let traces = snap.scope?.traces {
-            for trace in traces {
-                guard let last = trace.points.last?.value, last.isFinite else { continue }
-                if voltageVal == nil && trace.probe.id == "v:\(part.id)" {
-                    voltageVal = last
-                } else if currentVal == nil && trace.probe.id == "i:\(part.id)" {
-                    currentVal = last
-                }
-            }
-        }
-
-        // Fallback to live wire display values keyed by exact terminal ref (prevents T-branch same-pin 0V collision)
-        if voltageVal == nil || currentVal == nil, let displayWires = snap.display?.wires {
-            let prefix = "\(part.id)."
-            var pinVoltages: [String: Double] = [:]
-            for w in displayWires {
-                var matchedPin: String?
-                if let f = w.from, f.hasPrefix(prefix) { matchedPin = f }
-                else if let t = w.to, t.hasPrefix(prefix) { matchedPin = t }
-                guard let pin = matchedPin else { continue }
-                if let v = w.voltage, v.isFinite {
-                    pinVoltages[pin] = v
-                }
-                if currentVal == nil, let curr = w.current, curr.isFinite {
-                    currentVal = curr
-                }
-            }
-            if voltageVal == nil, !pinVoltages.isEmpty {
-                if pinVoltages.count >= 2, let lo = pinVoltages.values.min(), let hi = pinVoltages.values.max() {
-                    voltageVal = hi - lo
-                } else if let first = pinVoltages.values.first {
-                    voltageVal = first
-                }
-            }
-        }
+        let voltageVal = index.voltageByComp[part.id]
+        let currentVal = index.currentByComp[part.id]
 
         if part.kind == "led" {
-            var ledCurr = snap.mixed?.leds?.first(where: { $0.id == part.id })?.currentA ?? currentVal
-            if ledCurr == nil, let dc = snap.result, dc.stale != true, dc.ledID == part.id {
-                ledCurr = dc.currentA
-            }
+            let ledCurr = index.ledCurrentByComp[part.id] ?? currentVal
             if let i = ledCurr, i.isFinite {
                 let brightness = max(0, min(1, i / 0.015))
                 return PartTelemetryBadge(text: EngineeringFormat.value(i, unit: "A"), tone: .led(brightness: brightness))

@@ -107,7 +107,10 @@ struct PCBPhysicsFinding: Identifiable, Equatable, Sendable {
         case partitioning = "Partitioning"
     }
 
-    let id = UUID()
+    var id: String {
+        let locKey = locationMM.map { "\(Int(($0.x * 10).rounded()))_\(Int(($0.y * 10).rounded()))" } ?? ""
+        return "\(code)|\(componentID ?? "")|\(locKey)|\(title)"
+    }
     let code: String
     let category: Category
     let severity: String // "error" | "warning" | "info"
@@ -356,7 +359,11 @@ enum PCBPhysicsAnalyzer {
 
         for comp in snap.components where PhysicalFootprintLibrary.isPhysicalPart(kind: comp.kind) {
             let watts = powerMap[comp.id] ?? 0
-            if comp.kind == "linear-regulator" || comp.kind == "ldo-regulator" || comp.kind == "hbridge" || comp.kind == "electronic-load" || comp.kind == "transformer" || watts >= 0.22 {
+            if comp.kind == "nmos" || comp.kind == "pmos" {
+                // Check switching-driven MOSFETs BEFORE the watts >= 0.22 powerThermal gate so switching buck/PWM FETs classify as .switchingEMI!
+                let nearSwitching = sharesNetWith(compID: comp.id, matching: { switchingKinds.contains($0.kind) }, snap: snap, netInfo: netInfo, compsByID: compsByID, excludeNets: powerRailNets)
+                domains[comp.id] = nearSwitching ? .switchingEMI : .powerThermal
+            } else if comp.kind == "linear-regulator" || comp.kind == "ldo-regulator" || comp.kind == "hbridge" || comp.kind == "electronic-load" || comp.kind == "transformer" || watts >= 0.22 {
                 domains[comp.id] = .powerThermal
             } else if switchingKinds.contains(comp.kind) {
                 domains[comp.id] = .switchingEMI
@@ -364,10 +371,6 @@ enum PCBPhysicsAnalyzer {
                 domains[comp.id] = .sensitiveAnalog
             } else if edgeIOKinds.contains(comp.kind) {
                 domains[comp.id] = .edgeIO
-            } else if comp.kind == "nmos" || comp.kind == "pmos" {
-                // MOSFETs driven by pulse/555/PWM/logic are switching EMI aggressors AND thermal; else powerThermal
-                let nearSwitching = sharesNetWith(compID: comp.id, matching: { switchingKinds.contains($0.kind) }, snap: snap, netInfo: netInfo, compsByID: compsByID)
-                domains[comp.id] = nearSwitching ? .switchingEMI : .powerThermal
             } else if comp.kind == "npn" || comp.kind == "pnp" {
                 domains[comp.id] = watts >= 0.18 ? .powerThermal : .sensitiveAnalog
             } else {
@@ -410,20 +413,20 @@ enum PCBPhysicsAnalyzer {
                     assignedICCount[parent.id, default: 0] += 1
                 }
             } else {
-                // Coupling or timing capacitor inherits neighbor domain (analog vs switching)
-                if sharesNetWith(compID: comp.id, matching: { domains[$0.id] == .sensitiveAnalog }, snap: snap, netInfo: netInfo, compsByID: compsByID) {
+                // Coupling or timing capacitor inherits neighbor domain (excluding shared power rails & GND)
+                if sharesNetWith(compID: comp.id, matching: { domains[$0.id] == .sensitiveAnalog }, snap: snap, netInfo: netInfo, compsByID: compsByID, excludeNets: powerRailNets) {
                     domains[comp.id] = .sensitiveAnalog
-                } else if sharesNetWith(compID: comp.id, matching: { domains[$0.id] == .switchingEMI }, snap: snap, netInfo: netInfo, compsByID: compsByID) {
+                } else if sharesNetWith(compID: comp.id, matching: { domains[$0.id] == .switchingEMI }, snap: snap, netInfo: netInfo, compsByID: compsByID, excludeNets: powerRailNets) {
                     domains[comp.id] = .switchingEMI
                 }
             }
         }
 
-        // Third pass: resistors inherit sensitiveAnalog or switchingEMI when directly feeding those stages (unless high power)
+        // Third pass: resistors inherit sensitiveAnalog or switchingEMI when directly feeding those stages (excluding shared power rails & GND)
         for comp in snap.components where comp.kind == "resistor" && domains[comp.id] == .general {
-            if sharesNetWith(compID: comp.id, matching: { domains[$0.id] == .sensitiveAnalog }, snap: snap, netInfo: netInfo, compsByID: compsByID) {
+            if sharesNetWith(compID: comp.id, matching: { domains[$0.id] == .sensitiveAnalog }, snap: snap, netInfo: netInfo, compsByID: compsByID, excludeNets: powerRailNets) {
                 domains[comp.id] = .sensitiveAnalog
-            } else if sharesNetWith(compID: comp.id, matching: { domains[$0.id] == .switchingEMI }, snap: snap, netInfo: netInfo, compsByID: compsByID) {
+            } else if sharesNetWith(compID: comp.id, matching: { domains[$0.id] == .switchingEMI }, snap: snap, netInfo: netInfo, compsByID: compsByID, excludeNets: powerRailNets) {
                 domains[comp.id] = .switchingEMI
             }
         }
@@ -507,11 +510,14 @@ enum PCBPhysicsAnalyzer {
         matching predicate: (ComponentModel) -> Bool,
         snap: WorkbenchSnapshot,
         netInfo: PhysicalNetInfo,
-        compsByID: [String: ComponentModel]
+        compsByID: [String: ComponentModel],
+        excludeNets: Set<String> = []
     ) -> Bool {
         guard let comp = compsByID[compID] else { return false }
         for t in comp.terminals {
-            guard let net = netInfo.terminalToNet["\(compID).\(t)"], net != netInfo.groundNetID else { continue }
+            guard let net = netInfo.terminalToNet["\(compID).\(t)"],
+                  net != netInfo.groundNetID,
+                  !excludeNets.contains(net) else { continue }
             for peerTerm in (netInfo.netToTerminals[net] ?? []) {
                 let peerID = String(peerTerm.split(separator: ".").first ?? "")
                 if peerID != compID, let peer = compsByID[peerID], predicate(peer) {
@@ -784,6 +790,7 @@ enum PCBPhysicsAnalyzer {
                     currentPart: rp, component: comp, powerW: est.powerW, workingVoltageV: workV
                 )
                 let sev = workV >= vMax ? "error" : "warning"
+                thermalPenalty += (sev == "error" ? 14 : 6)
                 let pct = Int(((workV / vMax) * 100).rounded())
                 let actionText = upgrade.map { "Step up \(comp.id) to \($0.mpn) (\(Int($0.ratings.maxVoltageV ?? 50)) V rated) for ≥30% voltage derating." }
                     ?? "Replace \(comp.id) with a higher-voltage capacitor (≥ \(Int(ceil(workV * 1.5))) V)."
@@ -1148,8 +1155,14 @@ enum PCBPhysicsAnalyzer {
         let isoBarrierX: Double? = topo.hasIsolationBarrier ? (layout.widthMM * 0.5) : nil
         if let midX = isoBarrierX {
             var isoBreaches = 0
+            func halfWidthMM(for pl: PCBPlacement) -> Double {
+                guard let comp = compsByID[pl.componentID] else { return 0 }
+                let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+                let isRot = (abs(pl.rotationDeg) % 180) == 90
+                return (isRot ? fp.bodyHeightMM : fp.bodyWidthMM) * 0.5
+            }
             for pid in topo.primarySideIDs {
-                if let pl = placementsByID[pid], pl.xMM > midX - 2.5 {
+                if let pl = placementsByID[pid], pl.xMM + halfWidthMM(for: pl) > midX - 2.5 {
                     isoBreaches += 1
                     emiPenalty += 15
                     flowPenalty += 15
@@ -1168,7 +1181,7 @@ enum PCBPhysicsAnalyzer {
                 }
             }
             for sid in topo.secondarySideIDs {
-                if let pl = placementsByID[sid], pl.xMM < midX + 2.5 {
+                if let pl = placementsByID[sid], pl.xMM - halfWidthMM(for: pl) < midX + 2.5 {
                     isoBreaches += 1
                     emiPenalty += 15
                     flowPenalty += 15

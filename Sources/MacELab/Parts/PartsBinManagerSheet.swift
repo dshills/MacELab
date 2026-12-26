@@ -28,7 +28,7 @@ struct PartsBinManagerSheet: View {
         return store.snapshot?.components.first(where: { $0.id == cid })
     }
 
-    private var filteredParts: [RealPartSpec] {
+    private func computeFilteredAndFits() -> (parts: [RealPartSpec], fits: [String: RealPartFitResult]) {
         let base: [RealPartSpec]
         if let comp = targetComponent {
             base = binStore.parts(compatibleWithKind: comp.kind, smdOnly: filterSMDOnly, inBinOnly: filterInBinOnly)
@@ -46,21 +46,19 @@ struct PartsBinManagerSheet: View {
             ? base
             : base.filter { $0.matches(query: searchText) }
 
-        // Precompute fit severity & bin membership once before sorting (eliminates O(N log N * W) wire scans inside comparator)
-        let netInfo = store.pcbAnalysis.netInfo
-        let fitSeverityByID: [String: RealPartFitSeverity] = {
-            guard let comp = targetComponent else { return [:] }
-            var map: [String: RealPartFitSeverity] = [:]
-            map.reserveCapacity(searched.count)
+        // Precompute fit results & bin membership ONCE per render using lightweight store.netInfo
+        let netInfo = store.netInfo
+        var fitByID: [String: RealPartFitResult] = [:]
+        if let comp = targetComponent {
+            fitByID.reserveCapacity(searched.count)
             for part in searched {
-                map[part.id] = RealPartFitEvaluator.evaluate(part: part, for: comp, snapshot: store.snapshot, netInfo: netInfo).severity
+                fitByID[part.id] = RealPartFitEvaluator.evaluate(part: part, for: comp, snapshot: store.snapshot, netInfo: netInfo)
             }
-            return map
-        }()
+        }
         let inBinIDs = Set(searched.filter { binStore.isInBin(partID: $0.id) }.map(\.id))
 
-        return searched.sorted { a, b in
-            if let fa = fitSeverityByID[a.id], let fb = fitSeverityByID[b.id], fa != fb {
+        let sorted = searched.sorted { a, b in
+            if let fa = fitByID[a.id]?.severity, let fb = fitByID[b.id]?.severity, fa != fb {
                 return fa < fb
             }
             let aIn = inBinIDs.contains(a.id)
@@ -68,16 +66,19 @@ struct PartsBinManagerSheet: View {
             if aIn != bIn { return aIn && !bIn }
             return a.mpn < b.mpn
         }
-    }
-
-    private var selectedPart: RealPartSpec? {
-        if let id = selectedPartID, let match = binStore.part(id: id) {
-            return match
-        }
-        return filteredParts.first
+        return (sorted, fitByID)
     }
 
     var body: some View {
+        let computed = computeFilteredAndFits()
+        let listedParts = computed.parts
+        let fitByID = computed.fits
+        let currentSelectedPart: RealPartSpec? = {
+            if let id = selectedPartID, let match = binStore.part(id: id) {
+                return match
+            }
+            return listedParts.first
+        }()
         VStack(spacing: 0) {
             // Header
             HStack(spacing: 12) {
@@ -120,9 +121,13 @@ struct PartsBinManagerSheet: View {
                     CustomPartCreatorSheet(binStore: binStore, assignTargetLabel: targetComponent?.id) { saved in
                         selectedPartID = saved.id
                         if let comp = targetComponent {
-                            Task {
-                                await store.assignRealPart(saved, toComponentID: comp.id)
-                                dismiss()
+                            if saved.compatibleKinds.contains(comp.kind) {
+                                Task {
+                                    await store.assignRealPart(saved, toComponentID: comp.id)
+                                    dismiss()
+                                }
+                            } else {
+                                store.notify("Saved \(saved.mpn) to library (not assigned — incompatible with \(comp.kind))")
                             }
                         } else {
                             store.notify("Saved custom part \(saved.mpn) to library")
@@ -152,9 +157,13 @@ struct PartsBinManagerSheet: View {
                     CustomPartCreatorSheet(binStore: binStore, editingPart: part, isDuplicateTemplate: true, assignTargetLabel: targetComponent?.id) { saved in
                         selectedPartID = saved.id
                         if let comp = targetComponent {
-                            Task {
-                                await store.assignRealPart(saved, toComponentID: comp.id)
-                                dismiss()
+                            if saved.compatibleKinds.contains(comp.kind) {
+                                Task {
+                                    await store.assignRealPart(saved, toComponentID: comp.id)
+                                    dismiss()
+                                }
+                            } else {
+                                store.notify("Created \(saved.mpn) (not assigned — incompatible with \(comp.kind))")
                             }
                         } else {
                             store.notify("Created custom variant \(saved.mpn)")
@@ -315,7 +324,7 @@ struct PartsBinManagerSheet: View {
                 }
 
                 // Center Parts List
-                if filteredParts.isEmpty {
+                if listedParts.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "shippingbox")
                             .font(.system(size: 28))
@@ -331,8 +340,8 @@ struct PartsBinManagerSheet: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List(filteredParts, selection: $selectedPartID) { part in
-                        partRow(part)
+                    List(listedParts, selection: $selectedPartID) { part in
+                        partRow(part, fit: fitByID[part.id])
                             .tag(part.id)
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -346,7 +355,7 @@ struct PartsBinManagerSheet: View {
                 Divider()
 
                 // Right Part Inspector & Bin Editor
-                if let part = selectedPart {
+                if let part = currentSelectedPart {
                     partDetailInspector(part)
                         .frame(width: 310)
                 } else {
@@ -388,11 +397,8 @@ struct PartsBinManagerSheet: View {
     }
 
     @ViewBuilder
-    private func partRow(_ part: RealPartSpec) -> some View {
+    private func partRow(_ part: RealPartSpec, fit: RealPartFitResult?) -> some View {
         let qty = binStore.quantityInBin(partID: part.id)
-        let fit: RealPartFitResult? = targetComponent.map {
-            RealPartFitEvaluator.evaluate(part: part, for: $0, snapshot: store.snapshot, netInfo: store.pcbAnalysis.netInfo)
-        }
 
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {

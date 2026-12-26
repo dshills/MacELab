@@ -1164,7 +1164,10 @@ struct PCBRatsnestLine: Identifiable, Equatable, Sendable {
 }
 
 struct PCBDrcViolation: Identifiable, Equatable, Sendable {
-    let id = UUID()
+    var id: String {
+        let locKey = locationMM.map { "\(Int(($0.x * 10).rounded()))_\(Int(($0.y * 10).rounded()))" } ?? ""
+        return "\(code)|\(componentID ?? "")|\(locKey)|\(title)"
+    }
     let code: String
     let severity: String // "error" | "warning"
     let title: String
