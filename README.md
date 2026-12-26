@@ -37,10 +37,15 @@ Automatically converts any schematic into a realistic 400-tie or 830-tie solderl
 - **Inventory-Aware Workflows**: 1-click **Starter Kits**, **LCSC/DigiKey/Mouser Order CSV import**, **Custom Part Creator** with datasheet & SPICE `.MODEL` extraction, **Bin-Aware Auto-Assign**, build-board inventory deduction (+ Undo), and **Thermal Derating DRC** with 1-click package step-up (`0603 → 0805 → 1206`).
 
 ### Engineering Shop Drawings, Smart BOM & Fab Exports
-- **Shop Drawing Studio (`⇧⌘D`)**: Generates ASME Y14.5 / IPC-6012 multi-sheet vector PDFs (Dimensioned Fabrication Drawing + Drill Schedule + Stackup/Impedance Table, Assembly Drawing, and Schematic Sheet) with customizable title blocks.
+- **Shop Drawing Studio (`⇧⌘D`)**: Generates ASME Y14.5 / IPC-6012 multi-sheet vector PDFs, editable SVGs, and 1:1 millimeter DXFs (Dimensioned Fabrication Drawing + Drill Schedule + Stackup/Impedance Table, Assembly Drawing, and Schematic Sheet) with customizable title blocks.
 - **Production Exports**: Simulation-rated **Smart BOM (`⌘⌥B`)**, interactive **SMD Assembly Guide**, **JLCPCB BOM + Pick-and-Place CPL CSV**, **Gerber RS-274X + Excellon Drill `.zip`**, **1:1 True-Scale Layout PDF**, **Lab Report PDF (`⌘⌥E`)**, and native macOS Share Sheet.
 
 ![MacELab Engineering Shop Drawing Studio](docs/images/shop-drawing-studio.png)
+
+### 3D Enclosures, Mechanical CAD & KiCad 7/8 Bridge (`⇧⌘K`)
+- **Parametric 3D-Printable Enclosures**: Automatically generates watertight manifold **Snap-Fit**, **M3 Screw-Mount**, or **Open Bench Tray** cases sized to your board and tallest components — complete with M3 standoffs (self-tapping or brass heat-set insert bores), optional M4 mounting ears, auto-punched panel cutouts (LEDs, buttons, switches, pots, 7-segment displays), and thermal cooling vents above hot power devices.
+- **Interactive 3D Studio & MacCad Bridge**: Inspect your case in a live SceneKit viewport with an **Explode** slider, **X-Ray** translucent lid, **Print Bed** side-by-side preview, PLA weight/time estimate, and 1-click **Open in MacCad** (exports ISO-10303-21 **STEP AP214** in millimeters).
+- **STL, STEP, OBJ & Native KiCad 7/8 Export**: Export Binary **STL** (Base, Flipped Lid, Plated), **STEP AP214 (`.step`)**, colored **OBJ + MTL**, native **KiCad 7/8 `.kicad_pcb`** (full stackup, nets, `Edge.Cuts`, footprints, segments, vias, and ground zones), or a single all-in-one Mechanical + KiCad `.zip` bundle.
 
 ### Built for macOS
 - **Multi-Tab & Multi-Window**: Open multiple circuits side-by-side in tabs (`⌘T`) or independent windows (`⌘⌥N`) backed by a single shared local engine.
@@ -73,7 +78,7 @@ open /Applications/MacELab.app
 ### Development & Testing
 
 ```sh
-# Run the full automated test suite (46 tests, including live ELab engine checks)
+# Run the full automated test suite (48 tests, including live ELab engine checks)
 swift test
 
 # Build a Debug app bundle
@@ -95,7 +100,8 @@ Complete user documentation lives in the [`./docs`](./docs) directory:
 | [**Interactive Breadboard Studio**](./docs/breadboard-studio.md) | 400/830-tie breadboards, 3D tilt/zoom, Auto-Build shared-strip chaining, Guided Build Plan, and surgical Wiring Check |
 | [**PCB Layout Studio & 3D View**](./docs/pcb-layout-and-3d.md) | 2/4/6-layer physics auto-layout engine, Thermal/EMI/DRC scoring, manual 45° routing, and interactive SceneKit 3D view |
 | [**Real Parts Catalog & My Parts Bin**](./docs/real-parts-and-inventory.md) | Offline SMD/THT catalog, Starter Kits, LCSC/DigiKey/Mouser CSV import, SPICE `.MODEL` importer, and thermal derating step-up |
-| [**Shop Drawings, Smart BOM & Fab Exports**](./docs/manufacturing-and-drawings.md) | ASME/IPC Shop Drawing Studio, Smart BOM, SMD Assembly Guide, JLCPCB CPL, Gerber + Drill `.zip`, and 1:1 PDFs |
+| [**Shop Drawings, Smart BOM & Fab Exports**](./docs/manufacturing-and-drawings.md) | ASME/IPC Shop Drawing Studio (PDF/SVG/DXF), Smart BOM, SMD Assembly Guide, JLCPCB CPL, Gerber + Drill `.zip`, and 1:1 PDFs |
+| [**3D Enclosures, Mechanical CAD & KiCad Bridge**](./docs/enclosures-cad-and-kicad.md) | Parametric watertight 3D-printable cases (Snap-Fit / M3 Screw / Open Tray), auto-cutouts, STL / STEP / OBJ, MacCad integration, and KiCad 7/8 `.kicad_pcb` |
 | [**Projects, Local MCP & Keyboard Shortcuts**](./docs/projects-mcp-and-shortcuts.md) | macOS library & recovery, Command Palette (`⌘K`), Local MCP Agent setup, and full keyboard shortcuts reference |
 
 ---

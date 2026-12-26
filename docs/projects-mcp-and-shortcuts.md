@@ -49,7 +49,7 @@ MacELab includes a built-in opt-in **Model Context Protocol (MCP)** bridge so a 
 | New Tab | `⌘T` |
 | New Blank Circuit (in current tab) | `⌘N` |
 | New Independent Window | `⌘⌥N` |
-| Close Tab | `⌘W` |
+| Close Tab (or Window if single tab) | `⌘W` |
 | Previous / Next Tab | `⇧⌘[` / `⇧⌘]` |
 | Design From Goal Wizard (25 Wizards) | `⇧⌘W` |
 | Explore Examples Gallery (95+ Circuits) | `⇧⌘E` |
@@ -94,6 +94,7 @@ MacELab includes a built-in opt-in **Model Context Protocol (MCP)** bridge so a 
 | Toggle Side-by-Side Split View | `⌘⌥D` |
 | Auto-Optimize PCB (EMI & Thermal) | `⇧⌘L` |
 | Shop Drawing Studio | `⇧⌘D` |
+| 3D Enclosure & CAD / KiCad Studio | `⇧⌘K` |
 | Smart Bill of Materials | `⌘⌥B` |
 
 ### Studio Layout
@@ -112,4 +113,5 @@ MacELab includes a built-in opt-in **Model Context Protocol (MCP)** bridge so a 
 
 - [Getting Started & Workspace Basics](getting-started.md)
 - [Design From Goal: 25 Circuit Wizards](design-from-goal-wizards.md)
+- [3D Enclosures, Mechanical CAD & KiCad 7/8 Bridge](enclosures-cad-and-kicad.md)
 - [Manufacturing & Shop Drawings](manufacturing-and-drawings.md)

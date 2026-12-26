@@ -63,11 +63,13 @@ Whenever a circuit exists, MacELab auto-generates a full PBR **SceneKit 3D popul
   - **Thermal**: Live temperature heatmap projected across the board from simulated power dissipation
   - **X-Ray**: Translucent substrate showing internal `In1.Cu` / `In2.Cu` planes, traces, and vias
 - **Side-by-Side 2D + 3D Split View**: Open **Layout → Split View Presets → 2D PCB + Live 3D** to drag a part in 2D and watch the 3D board update live alongside it.
+- **3D Enclosure & CAD / KiCad Studio (`⇧⌘K`)**: Click **Fab → 3D Enclosure, STEP / STL & KiCad Studio…** directly from the 3D or PCB toolbar to generate a fitted 3D-printable enclosure, send STEP solids to **MacCad**, or export a native `.kicad_pcb`.
 
 ---
 
 ## Related Guides
 
+- [3D Enclosures, Mechanical CAD & KiCad 7/8 Bridge](enclosures-cad-and-kicad.md)
 - [Shop Drawings, Smart BOM & Manufacturing Exports](manufacturing-and-drawings.md)
 - [Real Parts & My Parts Bin](real-parts-and-inventory.md)
 - [Interactive Breadboard Studio](breadboard-studio.md)
