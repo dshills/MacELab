@@ -649,7 +649,7 @@ struct PCBLayoutCanvasView: View {
                     Button {
                         store.exportKiCadPCB()
                     } label: {
-                        Label("Export KiCad 7/8 PCB (.kicad_pcb)…", systemImage: "cpu")
+                        Label("Export KiCad PCB (.kicad_pcb)…", systemImage: "cpu")
                     }
                     Button {
                         store.exportGerberZip()

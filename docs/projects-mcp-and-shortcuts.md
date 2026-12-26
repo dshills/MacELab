@@ -113,5 +113,5 @@ MacELab includes a built-in opt-in **Model Context Protocol (MCP)** bridge so a 
 
 - [Getting Started & Workspace Basics](getting-started.md)
 - [Design From Goal: 25 Circuit Wizards](design-from-goal-wizards.md)
-- [3D Enclosures, Mechanical CAD & KiCad 7/8 Bridge](enclosures-cad-and-kicad.md)
+- [3D Enclosures, Mechanical CAD & KiCad Bridge](enclosures-cad-and-kicad.md)
 - [Manufacturing & Shop Drawings](manufacturing-and-drawings.md)

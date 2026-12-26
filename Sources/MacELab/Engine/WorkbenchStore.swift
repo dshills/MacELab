@@ -3272,7 +3272,7 @@ final class WorkbenchStore: ObservableObject {
         syncPhysicalLayoutsIfNeeded()
         let stem = CADMeshExporters.safeFileStem(documentTitle)
         let panel = NSSavePanel()
-        panel.title = "Export Native KiCad 7/8 PCB (.kicad_pcb)"
+        panel.title = "Export KiCad PCB (.kicad_pcb)"
         panel.nameFieldStringValue = "\(stem).kicad_pcb"
         panel.allowedContentTypes = [UTType(filenameExtension: "kicad_pcb") ?? .plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }

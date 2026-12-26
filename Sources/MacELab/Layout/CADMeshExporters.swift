@@ -163,7 +163,7 @@ enum CADMeshExporters {
         }()
 
         var out = String()
-        out.reserveCapacity(meshes.reduce(2048) { $0 + $1.triangles.count * 260 })
+        out.reserveCapacity(meshes.reduce(4096) { $0 + $1.triangles.count * 260 })
 
         out += """
         ISO-10303-21;
@@ -176,7 +176,7 @@ enum CADMeshExporters {
         #1=APPLICATION_CONTEXT('automotive design');
         #2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);
         #3=PRODUCT_CONTEXT('',#1,'mechanical');
-        #4=PRODUCT('\(cleanName)','\(cleanName)','MacELab 3D PCB Enclosure',(#3));
+        #4=PRODUCT('\(cleanName)','\(cleanName)','MacELab 3D PCB Enclosure Assembly',(#3));
         #5=PRODUCT_DEFINITION_FORMATION('','',#4);
         #6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');
         #7=PRODUCT_DEFINITION('design','',#5,#6);
@@ -190,10 +190,12 @@ enum CADMeshExporters {
         #15=DIRECTION('Z',(0.0,0.0,1.0));
         #16=DIRECTION('X',(1.0,0.0,0.0));
         #17=AXIS2_PLACEMENT_3D('World',#14,#15,#16);
+        #18=SHAPE_REPRESENTATION('\(cleanName)',(#17),#13);
+        #19=SHAPE_DEFINITION_REPRESENTATION(#8,#18);
 
         """
 
-        var nextID = 18
+        var nextID = 20
         func allocID() -> Int {
             let id = nextID
             nextID += 1
@@ -219,9 +221,7 @@ enum CADMeshExporters {
             return id
         }
 
-        var brepIDs: [Int] = []
-
-        for mesh in meshes where !mesh.isEmpty {
+        for (meshIndex, mesh) in meshes.enumerated() where !mesh.isEmpty {
             let meshName = sanitizeSTEPString(mesh.name)
             var faceIDs: [Int] = []
             faceIDs.reserveCapacity(mesh.triangles.count)
@@ -265,14 +265,32 @@ enum CADMeshExporters {
 
             let brepID = allocID()
             out += "#\(brepID)=FACETED_BREP('\(meshName)',#\(shellID));\n"
-            brepIDs.append(brepID)
+
+            // Named AP214 sub-product + assembly occurrence so MacCad & CAD apps preserve each part name!
+            let prodID = allocID()
+            out += "#\(prodID)=PRODUCT('\(meshName)','\(meshName)','',(#3));\n"
+            let pdfID = allocID()
+            out += "#\(pdfID)=PRODUCT_DEFINITION_FORMATION('','',#\(prodID));\n"
+            let pdID = allocID()
+            out += "#\(pdID)=PRODUCT_DEFINITION('design','',#\(pdfID),#6);\n"
+            let pdsID = allocID()
+            out += "#\(pdsID)=PRODUCT_DEFINITION_SHAPE('','',#\(pdID));\n"
+            let subRepID = allocID()
+            out += "#\(subRepID)=FACETED_BREP_SHAPE_REPRESENTATION('\(meshName)',(#17,#\(brepID)),#13);\n"
+            let sdrID = allocID()
+            out += "#\(sdrID)=SHAPE_DEFINITION_REPRESENTATION(#\(pdsID),#\(subRepID));\n"
+            let nauoID = allocID()
+            out += "#\(nauoID)=NEXT_ASSEMBLY_USAGE_OCCURRENCE('\(meshName)_\(meshIndex + 1)','\(meshName)','',#7,#\(pdID),$);\n"
+            let nauoShapeID = allocID()
+            out += "#\(nauoShapeID)=PRODUCT_DEFINITION_SHAPE('','',#\(nauoID));\n"
+            let itemTransformID = allocID()
+            out += "#\(itemTransformID)=ITEM_DEFINED_TRANSFORMATION('','',#17,#17);\n"
+            let repRelID = allocID()
+            out += "#\(repRelID)=(REPRESENTATION_RELATIONSHIP('','',#\(subRepID),#18)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#\(itemTransformID))SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+            let cdsrID = allocID()
+            out += "#\(cdsrID)=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#\(repRelID),#\(nauoShapeID));\n"
         }
 
-        let itemList = (["#17"] + brepIDs.map { "#\($0)" }).joined(separator: ",")
-        let shapeRepID = allocID()
-        out += "#\(shapeRepID)=FACETED_BREP_SHAPE_REPRESENTATION('\(cleanName)',(\(itemList)),#13);\n"
-        let sdrID = allocID()
-        out += "#\(sdrID)=SHAPE_DEFINITION_REPRESENTATION(#8,#\(shapeRepID));\n"
         out += "ENDSEC;\nEND-ISO-10303-21;\n"
 
         return Data(out.utf8)
@@ -335,7 +353,7 @@ enum CADMeshExporters {
         let stepData = exportSTEP(meshes: assemblyMeshes, productName: "\(baseName)_Assembly")
         entries.append(("\(baseName)_Assembly.step", stepData))
 
-        // 4. Native KiCad 7/8 PCB file
+        // 4. Native KiCad 7+ (format 20221018) PCB file
         let kicadData = KiCadExporter.exportKiCadPCB(title: title, layout: layout, snapshot: snapshot)
         entries.append(("\(baseName).kicad_pcb", kicadData))
 
@@ -372,7 +390,7 @@ enum CADMeshExporters {
 
         • \(baseName)_Assembly.step          — ISO-10303-21 STEP AP214 solid (MacCad / FreeCAD / Fusion 360)
         • \(baseName)_Assembly.obj / .mtl    — Multi-material 3D assembly mesh
-        • \(baseName).kicad_pcb              — Native KiCad 7/8 PCB layout (traces, vias, pads, nets, zones)
+        • \(baseName).kicad_pcb              — KiCad 7+ PCB layout (format 20221018: traces, vias, pads, nets, zones)
 
         Fastener Hardware
         -----------------

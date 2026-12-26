@@ -1,12 +1,18 @@
 import Foundation
 
-// MARK: - Native KiCad 7/8 (.kicad_pcb) S-Expression Exporter
+// MARK: - Native KiCad 7+ (.kicad_pcb, Format 20221018) S-Expression Exporter
 
 enum KiCadExporter {
 
-    /// Exports any MacELab `PCBLayout` as a standards-compliant KiCad 7/8 `.kicad_pcb` S-Expression file.
+    /// KiCad 7.0.x `SEXPR_BOARD_FILE_VERSION` (`20221018`) — accepted directly by KiCad 7.0.11
+    /// and forward-compatible with KiCad 8, 9, and 10.
+    static let boardFormatVersion = 20221018
+
+    /// Exports any MacELab `PCBLayout` as a KiCad 7 (`20221018`) `.kicad_pcb` S-Expression file,
+    /// compatible with KiCad 7.0+, 8, 9, and 10.
     /// Includes board stackup, full net table, Edge.Cuts outline, M3 mounting holes, all THT/SMD footprints
-    /// with pad-to-net bindings, routed copper segments across 2/4/6 layers, vias, and ground copper zones.
+    /// (`fp_text`, `fp_rect`, `property`, `tstamp`) with pad-to-net bindings, routed copper segments across
+    /// 2/4/6 layers, vias, and ground copper zones.
     static func exportKiCadPCB(
         title: String,
         layout: PCBLayout,
@@ -38,7 +44,7 @@ enum KiCadExporter {
 
         // Deterministic UUID generator seeded from stable keys (keeps exports reproducible!)
         var uuidSeq: UInt64 = 1
-        func nextUUID() -> String {
+        func nextTstamp() -> String {
             let n = uuidSeq
             uuidSeq += 1
             return String(format: "00000000-0000-4000-8000-%012llx", n)
@@ -65,20 +71,19 @@ enum KiCadExporter {
         out.reserveCapacity(16384 + layout.traces.count * 140 + layout.placements.count * 600)
 
         out += """
-        (kicad_pcb
-          (version 20231120)
-          (generator "MacELab")
-          (generator_version "1.0")
+        (kicad_pcb (version \(boardFormatVersion)) (generator "MacELab")
+
           (general
             (thickness 1.6)
-            (legacy_teardrops no)
           )
+
           (paper "A4")
           (title_block
             (title "\(esc(title))")
             (company "MacELab")
             (comment 1 "Exported from MacELab (\(layout.stackup.rawValue), \(Int(layout.widthMM))x\(Int(layout.heightMM)) mm)")
           )
+
           (layers
             (0 "F.Cu" signal)
 
@@ -115,6 +120,7 @@ enum KiCadExporter {
             (48 "B.Fab" user)
             (49 "F.Fab" user)
           )
+
           (setup
             (pad_to_mask_clearance 0.05)
             (allow_soldermask_bridges_in_footprints no)
@@ -125,6 +131,7 @@ enum KiCadExporter {
               (usegerberattributes yes)
             )
           )
+
           (net 0 "")
 
         """
@@ -149,7 +156,7 @@ enum KiCadExporter {
                 (0, bh - r, 0, r)
             ]
             for s in segs {
-                out += "  (gr_line (start \(String(format: "%.4f %.4f", kx(s.0), ky(s.1)))) (end \(String(format: "%.4f %.4f", kx(s.2), ky(s.3)))) (stroke (width 0.15) (type default)) (layer \"Edge.Cuts\") (uuid \"\(nextUUID())\"))\n"
+                out += "  (gr_line (start \(String(format: "%.4f %.4f", kx(s.0), ky(s.1)))) (end \(String(format: "%.4f %.4f", kx(s.2), ky(s.3)))) (stroke (width 0.15) (type default)) (layer \"Edge.Cuts\") (tstamp \"\(nextTstamp())\"))\n"
             }
             let d45 = r * (1.0 - sqrt(0.5))
             let arcs: [(Double, Double, Double, Double, Double, Double)] = [
@@ -159,23 +166,28 @@ enum KiCadExporter {
                 (0, r,           d45, d45,           r, 0)            // Top-Left
             ]
             for a in arcs {
-                out += "  (gr_arc (start \(String(format: "%.4f %.4f", kx(a.0), ky(a.1)))) (mid \(String(format: "%.4f %.4f", kx(a.2), ky(a.3)))) (end \(String(format: "%.4f %.4f", kx(a.4), ky(a.5)))) (stroke (width 0.15) (type default)) (layer \"Edge.Cuts\") (uuid \"\(nextUUID())\"))\n"
+                out += "  (gr_arc (start \(String(format: "%.4f %.4f", kx(a.0), ky(a.1)))) (mid \(String(format: "%.4f %.4f", kx(a.2), ky(a.3)))) (end \(String(format: "%.4f %.4f", kx(a.4), ky(a.5)))) (stroke (width 0.15) (type default)) (layer \"Edge.Cuts\") (tstamp \"\(nextTstamp())\"))\n"
             }
         } else {
-            out += "  (gr_rect (start \(String(format: "%.4f %.4f", kx(0), ky(0)))) (end \(String(format: "%.4f %.4f", kx(bw), ky(bh)))) (stroke (width 0.15) (type default)) (fill none) (layer \"Edge.Cuts\") (uuid \"\(nextUUID())\"))\n"
+            out += "  (gr_rect (start \(String(format: "%.4f %.4f", kx(0), ky(0)))) (end \(String(format: "%.4f %.4f", kx(bw), ky(bh)))) (stroke (width 0.15) (type default)) (fill none) (layer \"Edge.Cuts\") (tstamp \"\(nextTstamp())\"))\n"
         }
         out += "\n"
 
         // M3 Mounting Holes
         for (idx, hole) in layout.mountingHoleCenters.enumerated() {
             out += """
-              (footprint "MountingHole:MountingHole_3.2mm_M3"
-                (layer "F.Cu")
-                (uuid "\(nextUUID())")
+              (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu")
+                (tstamp "\(nextTstamp())")
                 (at \(String(format: "%.4f %.4f", kx(hole.x), ky(hole.y))))
-                (property "Reference" "H\(idx + 1)" (at 0 -3.2 0) (layer "F.SilkS") (hide yes) (uuid "\(nextUUID())") (effects (font (size 1 1) (thickness 0.15))))
-                (property "Value" "M3" (at 0 3.2 0) (layer "F.Fab") (hide yes) (uuid "\(nextUUID())") (effects (font (size 1 1) (thickness 0.15))))
-                (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask") (uuid "\(nextUUID())"))
+                (fp_text reference "H\(idx + 1)" (at 0 -3.2 0) (layer "F.SilkS") hide
+                  (effects (font (size 1 1) (thickness 0.15)))
+                  (tstamp "\(nextTstamp())")
+                )
+                (fp_text value "M3" (at 0 3.2 0) (layer "F.Fab") hide
+                  (effects (font (size 1 1) (thickness 0.15)))
+                  (tstamp "\(nextTstamp())")
+                )
+                (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask") (tstamp "\(nextTstamp())"))
               )
 
             """
@@ -206,24 +218,32 @@ enum KiCadExporter {
             let refOffY = pl.silkscreenOffsetMM?.y ?? -(halfBH + 1.4)
 
             out += """
-              (footprint "MacELab:\(esc(fp.id))"
-                (layer "\(cuLayer)")
-                (uuid "\(nextUUID())")
+              (footprint "MacELab:\(esc(fp.id))" (layer "\(cuLayer)")
+                (tstamp "\(nextTstamp())")
                 (at \(String(format: "%.4f %.4f %d", kx(pl.xMM), ky(pl.yMM), kicadAngle)))
-                (property "Reference" "\(esc(refDes))" (at \(String(format: "%.3f %.3f", refOffX, refOffY)) 0) (layer "\(silkLayer)") (uuid "\(nextUUID())") (effects (font (size 1 1) (thickness 0.15))))
-                (property "Value" "\(esc(valueStr))" (at 0 \(String(format: "%.3f", halfBH + 1.4)) 0) (layer "\(fabLayer)") (uuid "\(nextUUID())") (effects (font (size 1 1) (thickness 0.15))))
 
             """
             if let rp = realPart {
-                out += "    (property \"MPN\" \"\(esc(rp.mpn))\" (at 0 0 0) (layer \"\(fabLayer)\") (hide yes) (uuid \"\(nextUUID())\") (effects (font (size 1 1) (thickness 0.15))))\n"
+                out += "    (property \"MPN\" \"\(esc(rp.mpn))\")\n"
                 if let lcsc = rp.lcscCode, !lcsc.isEmpty {
-                    out += "    (property \"LCSC\" \"\(esc(lcsc))\" (at 0 0 0) (layer \"\(fabLayer)\") (hide yes) (uuid \"\(nextUUID())\") (effects (font (size 1 1) (thickness 0.15))))\n"
+                    out += "    (property \"LCSC\" \"\(esc(lcsc))\")\n"
                 }
             }
+            out += """
+                (fp_text reference "\(esc(refDes))" (at \(String(format: "%.3f %.3f", refOffX, refOffY)) 0) (layer "\(silkLayer)")
+                  (effects (font (size 1 1) (thickness 0.15)))
+                  (tstamp "\(nextTstamp())")
+                )
+                (fp_text value "\(esc(valueStr))" (at 0 \(String(format: "%.3f", halfBH + 1.4)) 0) (layer "\(fabLayer)")
+                  (effects (font (size 1 1) (thickness 0.15)))
+                  (tstamp "\(nextTstamp())")
+                )
+
+            """
 
             // Silkscreen body outline + Courtyard rectangle
-            out += "    (fp_rect (start \(String(format: "%.4f %.4f", -halfBW, -halfBH))) (end \(String(format: "%.4f %.4f", halfBW, halfBH))) (stroke (width 0.12) (type default)) (fill none) (layer \"\(silkLayer)\") (uuid \"\(nextUUID())\"))\n"
-            out += "    (fp_rect (start \(String(format: "%.4f %.4f", -(halfBW + 0.35), -(halfBH + 0.35)))) (end \(String(format: "%.4f %.4f", halfBW + 0.35, halfBH + 0.35))) (stroke (width 0.05) (type default)) (fill none) (layer \"\(crtydLayer)\") (uuid \"\(nextUUID())\"))\n"
+            out += "    (fp_rect (start \(String(format: "%.4f %.4f", -halfBW, -halfBH))) (end \(String(format: "%.4f %.4f", halfBW, halfBH))) (stroke (width 0.12) (type default)) (fill none) (layer \"\(silkLayer)\") (tstamp \"\(nextTstamp())\"))\n"
+            out += "    (fp_rect (start \(String(format: "%.4f %.4f", -(halfBW + 0.35), -(halfBH + 0.35)))) (end \(String(format: "%.4f %.4f", halfBW + 0.35, halfBH + 0.35))) (stroke (width 0.05) (type default)) (fill none) (layer \"\(crtydLayer)\") (tstamp \"\(nextTstamp())\"))\n"
 
             // Pads with exact net assignments
             for pad in fp.pads {
@@ -236,11 +256,11 @@ enum KiCadExporter {
 
                 if pad.isSMD {
                     let shape = "roundrect"
-                    out += "    (pad \"\(pad.pinNumber)\" smd \(shape) (at \(String(format: "%.4f %.4f %d", padX, padY, kicadAngle))) (size \(String(format: "%.4f %.4f", padW, padH))) (layers \"\(cuLayer)\" \"\(pasteLayer)\" \"\(maskLayer)\") (roundrect_rratio 0.18) (net \(netIdx) \"\(esc(netName))\") (uuid \"\(nextUUID())\"))\n"
+                    out += "    (pad \"\(pad.pinNumber)\" smd \(shape) (at \(String(format: "%.4f %.4f %d", padX, padY, kicadAngle))) (size \(String(format: "%.4f %.4f", padW, padH))) (layers \"\(cuLayer)\" \"\(pasteLayer)\" \"\(maskLayer)\") (roundrect_rratio 0.18) (net \(netIdx) \"\(esc(netName))\") (tstamp \"\(nextTstamp())\"))\n"
                 } else {
                     let shape = pad.isSquare ? "rect" : (abs(padW - padH) > 0.15 ? "oval" : "circle")
                     let drill = max(0.5, pad.drillMM)
-                    out += "    (pad \"\(pad.pinNumber)\" thru_hole \(shape) (at \(String(format: "%.4f %.4f %d", padX, padY, kicadAngle))) (size \(String(format: "%.4f %.4f", padW, padH))) (drill \(String(format: "%.4f", drill))) (layers \"*.Cu\" \"*.Mask\") (net \(netIdx) \"\(esc(netName))\") (uuid \"\(nextUUID())\"))\n"
+                    out += "    (pad \"\(pad.pinNumber)\" thru_hole \(shape) (at \(String(format: "%.4f %.4f %d", padX, padY, kicadAngle))) (size \(String(format: "%.4f %.4f", padW, padH))) (drill \(String(format: "%.4f", drill))) (layers \"*.Cu\" \"*.Mask\") (net \(netIdx) \"\(esc(netName))\") (tstamp \"\(nextTstamp())\"))\n"
                 }
             }
             out += "  )\n\n"
@@ -254,7 +274,7 @@ enum KiCadExporter {
             for i in 0..<(tr.points.count - 1) {
                 let a = tr.points[i], b = tr.points[i + 1]
                 if hypot(b.x - a.x, b.y - a.y) < 1e-4 { continue }
-                out += "  (segment (start \(String(format: "%.4f %.4f", kx(a.x), ky(a.y)))) (end \(String(format: "%.4f %.4f", kx(b.x), ky(b.y)))) (width \(String(format: "%.4f", width))) (layer \"\(layerStr)\") (net \(netIdx)) (uuid \"\(nextUUID())\"))\n"
+                out += "  (segment (start \(String(format: "%.4f %.4f", kx(a.x), ky(a.y)))) (end \(String(format: "%.4f %.4f", kx(b.x), ky(b.y)))) (width \(String(format: "%.4f", width))) (layer \"\(layerStr)\") (net \(netIdx)) (tstamp \"\(nextTstamp())\"))\n"
             }
         }
 
@@ -263,7 +283,7 @@ enum KiCadExporter {
             let netIdx = netIndexByName[v.netID] ?? 0
             let size = max(0.45, v.outerMM)
             let drill = max(0.20, min(size - 0.15, v.drillMM))
-            out += "  (via (at \(String(format: "%.4f %.4f", kx(v.xMM), ky(v.yMM)))) (size \(String(format: "%.4f", size))) (drill \(String(format: "%.4f", drill))) (layers \"F.Cu\" \"B.Cu\") (net \(netIdx)) (uuid \"\(nextUUID())\"))\n"
+            out += "  (via (at \(String(format: "%.4f %.4f", kx(v.xMM), ky(v.yMM)))) (size \(String(format: "%.4f", size))) (drill \(String(format: "%.4f", drill))) (layers \"F.Cu\" \"B.Cu\") (net \(netIdx)) (tstamp \"\(nextTstamp())\"))\n"
         }
 
         // Ground Pour Zone
@@ -276,7 +296,7 @@ enum KiCadExporter {
                 (net \(gndIdx))
                 (net_name "\(esc(gndName))")
                 (layer "\(pourLayer)")
-                (uuid "\(nextUUID())")
+                (tstamp "\(nextTstamp())")
                 (hatch edge 0.5)
                 (connect_pads (clearance \(String(format: "%.3f", layout.designRules.minClearanceMM))))
                 (min_thickness 0.25)

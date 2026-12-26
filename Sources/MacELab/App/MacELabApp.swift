@@ -469,7 +469,7 @@ private struct MacELabCommands: Commands {
             Button("Smart Bill of Materials…") { store?.activeModal = .smartBOM }
                 .keyboardShortcut("b", modifiers: [.command, .option])
             Divider()
-            Button("Export KiCad 7/8 PCB (.kicad_pcb)…") { store?.exportKiCadPCB() }
+            Button("Export KiCad PCB (.kicad_pcb)…") { store?.exportKiCadPCB() }
             Button("Export Gerber + Drill (.zip)…") { store?.exportGerberZip() }
             Button("Export 1:1 Printable Layout PDF…") { store?.exportTrueScaleLayoutPDF() }
         }

@@ -4055,7 +4055,7 @@ final class MacELabTests: XCTestCase {
         }
     }
 
-    // MARK: - 3D Enclosure, Mechanical CAD (STL/OBJ/STEP) & Native KiCad 7/8 Export
+    // MARK: - 3D Enclosure, Mechanical CAD (STL/OBJ/STEP) & KiCad 7+ Export
 
     func test3DEnclosureManifoldCADAndKiCadExport() throws {
         func makeComp(_ id: String, _ kind: String, _ name: String, value: Double? = nil, unit: String? = nil, terminals: [String]) -> ComponentModel {
@@ -4105,7 +4105,7 @@ final class MacELabTests: XCTestCase {
             PCBPlacement(componentID: "BTN1", xMM: 48, yMM: 18, rotationDeg: 0, footprintStyle: .tht),
             PCBPlacement(componentID: "RV1", xMM: 68, yMM: 20, rotationDeg: 0, footprintStyle: .tht),
             PCBPlacement(componentID: "LED1", xMM: 32, yMM: 42, rotationDeg: 0, footprintStyle: .tht),
-            PCBPlacement(componentID: "R1", xMM: 48, yMM: 42, rotationDeg: 0, footprintStyle: .smd),
+            PCBPlacement(componentID: "R1", xMM: 48, yMM: 42, rotationDeg: 0, footprintStyle: .smd, realPartID: "smd-r-0805-1k"),
             PCBPlacement(componentID: "Q1", xMM: 68, yMM: 42, rotationDeg: 90, footprintStyle: .tht)
         ]
         layout.traces = [
@@ -4177,17 +4177,26 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(mtlText.contains("newmtl Enclosure_Matte"))
         XCTAssertTrue(mtlText.contains("newmtl PCB_Mask"))
 
-        // 4. Verify ISO-10303-21 STEP AP214 structure
+        // 4. Verify ISO-10303-21 STEP AP214 structure + exact 90x60mm board & off-center LED cutout coordinates
         let stepData = CADMeshExporters.exportSTEP(meshes: cadMeshes, productName: "TestAmp")
         let stepText = try XCTUnwrap(String(data: stepData, encoding: .utf8))
         XCTAssertTrue(stepText.hasPrefix("ISO-10303-21;"))
         XCTAssertTrue(stepText.contains("SI_UNIT(.MILLI.,.METRE.)"))
         XCTAssertTrue(stepText.contains("CLOSED_SHELL('Enclosure_Base_Shell'"))
         XCTAssertTrue(stepText.contains("CLOSED_SHELL('Enclosure_Lid'"))
+        XCTAssertTrue(stepText.contains("CLOSED_SHELL('PCB_Substrate'"))
         XCTAssertTrue(stepText.contains("FACETED_BREP("))
         XCTAssertTrue(stepText.hasSuffix("END-ISO-10303-21;\n"))
+        // Verify exact 90 x 60 mm PCB_Substrate bounds & off-center LED1 cutout (x=32,y=42 -> CAD X=-13.0, Y=-12.0 mm)
+        let pcbBB = snapFit.pcbSubstrateMesh.boundingBox
+        XCTAssertEqual(Double(pcbBB.max.x - pcbBB.min.x), 90.0, accuracy: 0.05)
+        XCTAssertEqual(Double(pcbBB.max.y - pcbBB.min.y), 60.0, accuracy: 0.05)
+        XCTAssertEqual(Double(pcbBB.max.z - pcbBB.min.z), 1.6, accuracy: 0.05)
+        let ledCutout = try XCTUnwrap(snapFit.cutouts.first(where: { $0.componentID == "LED1" }))
+        XCTAssertEqual(ledCutout.centerXMM, -13.0, accuracy: 0.05)
+        XCTAssertEqual(ledCutout.centerYMM, -12.0, accuracy: 0.05)
 
-        // 5. Verify Native KiCad 7/8 .kicad_pcb S-expression validity, balanced parens, layers, footprints, segments, vias & zone
+        // 5. Verify Native KiCad 7+ (.kicad_pcb, format 20221018) S-expression validity & strict KiCad 7.0.11 token compliance
         let snap = WorkbenchSnapshot(
             document: DocumentState(dirty: false, generation: 1),
             commandRevision: 1, revision: 1,
@@ -4195,12 +4204,17 @@ final class MacELabTests: XCTestCase {
         )
         let kicadData = KiCadExporter.exportKiCadPCB(title: "Test Amp", layout: layout, snapshot: snap)
         let kicadText = try XCTUnwrap(String(data: kicadData, encoding: .utf8))
-        XCTAssertTrue(kicadText.hasPrefix("(kicad_pcb"))
-        XCTAssertTrue(kicadText.contains("(version 20231120)"))
+        XCTAssertTrue(kicadText.hasPrefix("(kicad_pcb (version 20221018)"))
+        XCTAssertFalse(kicadText.contains("(generator_version"), "KiCad 7.0.11 parser rejects (generator_version)")
+        XCTAssertFalse(kicadText.contains("(legacy_teardrops"), "KiCad 7.0.11 parser rejects (legacy_teardrops)")
+        XCTAssertFalse(kicadText.contains("(uuid "), "KiCad 7.0.11 parser uses (tstamp), not (uuid)")
+        XCTAssertFalse(kicadText.contains("(hide yes)"), "KiCad 7.0.11 parser uses bare hide, not (hide yes)")
         XCTAssertTrue(kicadText.contains("\"In1.Cu\" power \"GND\""))
         XCTAssertTrue(kicadText.contains("(layer \"Edge.Cuts\")"))
         XCTAssertTrue(kicadText.contains("MountingHole:MountingHole_3.2mm_M3"))
-        XCTAssertTrue(kicadText.contains("(property \"Reference\" \"Q_PWR\""))
+        XCTAssertTrue(kicadText.contains("(fp_text reference \"Q_PWR\""))
+        XCTAssertTrue(kicadText.contains("(property \"MPN\" "))
+        XCTAssertTrue(kicadText.contains("(tstamp \""))
         XCTAssertTrue(kicadText.contains("(segment "))
         XCTAssertTrue(kicadText.contains("(via "))
         XCTAssertTrue(kicadText.contains("(zone"))
@@ -4239,5 +4253,16 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(zipASCII.contains("Test_Amp_Assembly.obj"))
         XCTAssertTrue(zipASCII.contains("Test_Amp.kicad_pcb"))
         XCTAssertTrue(zipASCII.contains("README-Mechanical.txt"))
+
+        // Optional fixture dump for live KiCad CLI & MacCad verification when MACELAB_DUMP_DEMO_DIR is set
+        if let dumpDir = ProcessInfo.processInfo.environment["MACELAB_DUMP_DEMO_DIR"], !dumpDir.isEmpty {
+            let dirURL = URL(fileURLWithPath: dumpDir, isDirectory: true)
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            try kicadData.write(to: dirURL.appendingPathComponent("Fixture_90x60.kicad_pcb"), options: .atomic)
+            try stepData.write(to: dirURL.appendingPathComponent("Fixture_90x60_Assembly.step"), options: .atomic)
+            try platedSTL.write(to: dirURL.appendingPathComponent("Fixture_90x60_Plated.stl"), options: .atomic)
+            try objRes.objData.write(to: dirURL.appendingPathComponent("Fixture_90x60_Assembly.obj"), options: .atomic)
+            try objRes.mtlData.write(to: dirURL.appendingPathComponent("TestBoard.mtl"), options: .atomic)
+        }
     }
 }

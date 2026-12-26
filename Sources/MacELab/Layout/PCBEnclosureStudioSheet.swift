@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 /// Interactive 3D Enclosure, Mechanical CAD & KiCad Export Studio.
 /// Live-previews the generated watertight 3D-printable enclosure, M3 standoffs,
 /// auto-detected panel cutouts, and PCB fit in SceneKit, and exports STL, STEP AP214,
-/// OBJ+MTL, KiCad 7/8 `.kicad_pcb`, or a complete mechanical fabrication ZIP.
+/// OBJ+MTL, KiCad 7+ `.kicad_pcb` (format 20221018), or a complete mechanical fabrication ZIP.
 struct PCBEnclosureStudioSheet: View {
     @ObservedObject var store: WorkbenchStore
     @Environment(\.dismiss) private var dismiss
@@ -644,7 +644,7 @@ struct PCBEnclosureStudioSheet: View {
     private func exportKiCad() {
         let stem = CADMeshExporters.safeFileStem(store.documentTitle)
         let panel = NSSavePanel()
-        panel.title = "Export Native KiCad 7/8 PCB (.kicad_pcb)"
+        panel.title = "Export KiCad PCB (.kicad_pcb)"
         panel.nameFieldStringValue = "\(stem).kicad_pcb"
         panel.allowedContentTypes = [UTType(filenameExtension: "kicad_pcb") ?? .plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }

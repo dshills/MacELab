@@ -1,6 +1,6 @@
-# 3D Enclosures, Mechanical CAD & KiCad 7/8 Bridge
+# 3D Enclosures, Mechanical CAD & KiCad Bridge
 
-MacELab bridges the gap between simulated electronics and real physical hardware. From any board layout, press **`⇧⌘K`** (or open **PCB → Fab → 3D Enclosure, STEP / STL & KiCad Studio…**) to automatically generate a **watertight, 3D-printable enclosure**, export **ISO STEP AP214 / OBJ / STL** assemblies directly into **MacCad** or your 3D slicer, or export a native **KiCad 7/8 `.kicad_pcb`** file.
+MacELab bridges the gap between simulated electronics and real physical hardware. From any board layout, press **`⇧⌘K`** (or open **PCB → Fab → 3D Enclosure, STEP / STL & KiCad Studio…**) to automatically generate a **watertight, 3D-printable enclosure**, export **ISO STEP AP214 / OBJ / STL** assemblies directly into **MacCad** or your 3D slicer, or export a **KiCad 7+ `.kicad_pcb`** (format `20221018`) file.
 
 ---
 
@@ -12,7 +12,7 @@ You can launch the **3D Enclosure, Mechanical CAD & KiCad Studio** from any of t
 - PCB or 3D toolbar: **Fab → 3D Enclosure, STEP / STL & KiCad Studio…**
 - Top toolbar: **Export → 3D Enclosure, STEP / STL & KiCad Studio…** or **Tools → 3D Enclosure & CAD / KiCad Studio**
 
-*(For a one-click KiCad board export without opening the studio, choose **Layout → Export KiCad 7/8 PCB (.kicad_pcb)…** or **Fab → Export KiCad 7/8 PCB (.kicad_pcb)…**.)*
+*(For a one-click KiCad board export without opening the studio, choose **Layout → Export KiCad PCB (.kicad_pcb)…** or **Fab → Export KiCad PCB (.kicad_pcb)…**.)*
 
 ---
 
@@ -66,7 +66,7 @@ The studio includes an interactive **SceneKit 3D Viewport** rendering the exact 
 ## 5. Exporting to 3D Slicers, MacCad, CAD Tools & KiCad
 
 ### Direct MacCad Integration
-When **MacCad** is installed in `/Applications/MacCad.app`, the Studio header shows a one-click **Open in MacCad** button. Clicking it exports the complete ISO-10303-21 STEP AP214 assembly (Enclosure Base, Standoffs, Lid, and optional 3D PCB reference) in millimeters and opens it directly in MacCad so you can add custom brackets, logos, cable glands, or mounting fixtures.
+When **MacCad** is installed in `/Applications/MacCad.app`, the Studio header shows a one-click **Open in MacCad** button. Clicking it exports an ISO-10303-21 STEP AP214 assembly with named sub-products (`Enclosure_Base_Shell`, `Enclosure_Standoffs`, `Enclosure_Lid`, `PCB_Substrate`, and `PCB_Components`) in millimeters (`SI_UNIT(.MILLI.,.METRE.)`) and opens it directly in MacCad so you can inspect board dimensions, verify cutout alignment, and add custom brackets, logos, cable glands, or mounting fixtures.
 
 ### All Supported Export Formats
 
@@ -76,10 +76,11 @@ When **MacCad** is installed in `/Applications/MacCad.app`, the Studio header sh
 | **STL — Base / Lid / PCB Reference** | Binary `.stl` (mm, Z-up) | Printing base and lid in different filament colors or importing PCB keepouts |
 | **STEP AP214** | ISO-10303-21 `.step` (`SI_UNIT(.MILLI.,.METRE.)`) | **MacCad**, FreeCAD, Fusion 360, Onshape, SolidWorks |
 | **Wavefront OBJ + MTL** | `.obj` + `.mtl` (mm, Z-up) | Multi-material colored 3D assemblies in Blender, MacCad, and macOS Quick Look |
-| **Native KiCad 7/8 PCB** | `.kicad_pcb` S-Expression | Opening your board directly in **KiCad PCB Editor** for further routing, 3D STEP packaging, or direct fab house orders |
+| **KiCad 7+ PCB** | `.kicad_pcb` (format `20221018`) | Opening your board in **KiCad 7, 8, 9, or 10 PCB Editor** for further routing, DRC, or direct fab house orders |
 | **Complete CAD + STL + KiCad Bundle** | `.zip` archive | Everything above plus a `README-Mechanical.txt` spec sheet listing outer dimensions, screw hardware, and exact cutout X/Y coordinates |
 
 ### What Is Included in `.kicad_pcb` Exports
+- KiCad 7 board format `(version 20221018)` using v7-compliant `fp_text`, `fp_rect`, `tstamp`, bare `hide`, and 2-symbol `property` syntax so KiCad 7.0+ loads it directly and KiCad 8/9/10 auto-upgrade it seamlessly
 - Exact 2-, 4-, or 6-layer stackup definitions (`F.Cu`, `In1.Cu`–`In4.Cu`, `B.Cu`, silkscreen, solder mask, paste, courtyards, `Edge.Cuts`)
 - Complete electrical net table mapped from your schematic
 - Rounded board outline on `Edge.Cuts` and NPTH M3 mounting holes (`MountingHole_3.2mm_M3`)

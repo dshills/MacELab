@@ -88,5 +88,5 @@ Switch themes anytime from **Studio → Appearance & Themes** (synced across all
 - [Design From Goal: 25 Circuit Wizards](design-from-goal-wizards.md)
 - [Schematic Editor, Circuit Explainer & Live Simulation](schematic-and-simulation.md)
 - [Virtual Bench Instruments & Measurements](virtual-bench-instruments.md)
-- [3D Enclosures, Mechanical CAD & KiCad 7/8 Bridge](enclosures-cad-and-kicad.md)
+- [3D Enclosures, Mechanical CAD & KiCad Bridge](enclosures-cad-and-kicad.md)
 - [Keyboard Shortcuts Reference](projects-mcp-and-shortcuts.md#keyboard-shortcuts-reference)

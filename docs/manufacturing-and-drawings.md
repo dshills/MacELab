@@ -50,9 +50,9 @@ When assembling a board by hand with tweezers, solder paste, or a hot plate, ope
 
 ---
 
-## 4. 3D Enclosures, Mechanical CAD & KiCad 7/8 Export (`⇧⌘K`)
+## 4. 3D Enclosures, Mechanical CAD & KiCad Export (`⇧⌘K`)
 
-Open **Layout → 3D Enclosure & CAD / KiCad Studio…** (`⇧⌘K`) to generate custom watertight 3D-printable enclosures sized directly to your PCB and components, open STEP assemblies directly in **MacCad**, or export native **KiCad 7/8 `.kicad_pcb`** layouts. See the dedicated [**3D Enclosures, Mechanical CAD & KiCad Bridge**](enclosures-cad-and-kicad.md) guide for full details.
+Open **Layout → 3D Enclosure & CAD / KiCad Studio…** (`⇧⌘K`) to generate custom watertight 3D-printable enclosures sized directly to your PCB and components, open named STEP AP214 assemblies directly in **MacCad**, or export **KiCad 7+ `.kicad_pcb`** (format `20221018`) layouts. See the dedicated [**3D Enclosures, Mechanical CAD & KiCad Bridge**](enclosures-cad-and-kicad.md) guide for full details.
 
 ---
 
@@ -62,7 +62,7 @@ Open **Layout → 3D Enclosure & CAD / KiCad Studio…** (`⇧⌘K`) to generate
 | :--- | :--- | :--- |
 | **3D Enclosure & CAD Bundle (`.zip`)** | **3D Enclosure Studio (`⇧⌘K`)** | Watertight Base, Flipped Lid & Plated **Binary STL**, **STEP AP214**, **OBJ + MTL**, **`.kicad_pcb`**, and `README-Mechanical.txt` |
 | **3D Enclosure STL / STEP / OBJ** | **3D Enclosure Studio (`⇧⌘K`)** | Individual mm Z-up `.stl` files for 3D slicers, ISO `.step` solids (with 1-click **Open in MacCad**), and colored `.obj`/`.mtl` assemblies |
-| **Native KiCad 7/8 PCB (`.kicad_pcb`)** | **Layout / Fab → Export KiCad 7/8 PCB…** | Full 2/4/6-layer `.kicad_pcb` S-Expression file with net table, `Edge.Cuts`, M3 holes, THT/SMD footprints, traces, vias, and ground zones |
+| **KiCad 7+ PCB (`.kicad_pcb`)** | **Layout / Fab → Export KiCad PCB…** | Format `20221018` 2/4/6-layer `.kicad_pcb` file with net table, `Edge.Cuts`, M3 holes, THT/SMD footprints, traces, vias, and ground zones |
 | **Gerber + Excellon Drill `.zip`** | **Layout → Export Gerber + Drill (.zip)…** | Complete RS-274X layers (`F.Cu`, `In1.Cu`, `In2.Cu`, `B.Cu`, Solder Mask, Paste, Silkscreen, Edge Cuts), Excellon drill file, and Pick-and-Place CSV — ready for JLCPCB, PCBWay, or OSH Park |
 | **1:1 True-Scale Layout PDF** | **Layout → Export 1:1 Printable Layout PDF…** | Exact 1:1 millimeter scale PDF for toner-transfer home etching or physical footprint test-fitting on paper |
 | **Shop Drawing Packet (PDF / SVG / DXF)** | **Layout → Shop Drawing Studio… (`⇧⌘D`)** | Multi-page vector Fabrication + Assembly + Schematic drawing set, plus editable SVG and 1:1 mm DXF |
@@ -75,7 +75,7 @@ Open **Layout → 3D Enclosure & CAD / KiCad Studio…** (`⇧⌘K`) to generate
 
 ## Related Guides
 
-- [3D Enclosures, Mechanical CAD & KiCad 7/8 Bridge](enclosures-cad-and-kicad.md)
+- [3D Enclosures, Mechanical CAD & KiCad Bridge](enclosures-cad-and-kicad.md)
 - [PCB Layout Studio & 3D Board View](pcb-layout-and-3d.md)
 - [Real Parts & My Parts Bin](real-parts-and-inventory.md)
 - [Projects Library, MCP Agent & Keyboard Shortcuts](projects-mcp-and-shortcuts.md)

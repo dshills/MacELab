@@ -69,7 +69,7 @@ Whenever a circuit exists, MacELab auto-generates a full PBR **SceneKit 3D popul
 
 ## Related Guides
 
-- [3D Enclosures, Mechanical CAD & KiCad 7/8 Bridge](enclosures-cad-and-kicad.md)
+- [3D Enclosures, Mechanical CAD & KiCad Bridge](enclosures-cad-and-kicad.md)
 - [Shop Drawings, Smart BOM & Manufacturing Exports](manufacturing-and-drawings.md)
 - [Real Parts & My Parts Bin](real-parts-and-inventory.md)
 - [Interactive Breadboard Studio](breadboard-studio.md)
