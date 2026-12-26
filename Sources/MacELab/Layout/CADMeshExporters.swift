@@ -145,6 +145,13 @@ enum CADMeshExporters {
         Ks 0.25 0.25 0.28
         Ns 40.0
         d 1.0
+
+        newmtl Label_Accent
+        Ka 0.72 0.76 0.80
+        Kd 0.92 0.94 0.96
+        Ks 0.30 0.32 0.34
+        Ns 60.0
+        d 1.0
         """
 
         return OBJExportResult(objData: Data(obj.utf8), mtlData: Data(mtl.utf8))
@@ -332,12 +339,29 @@ enum CADMeshExporters {
                 headerText: "MacELab \(baseName) Plated Base+Lid (mm)"
             )
             entries.append(("\(baseName)_Enclosure_Plated.stl", platedSTL))
+
+            if !assembly.labelsMesh.isEmpty {
+                let labelsSTL = exportBinarySTL(
+                    meshes: [assembly.labelsMesh],
+                    headerText: "MacELab \(baseName) Lid Embossed Labels (mm)"
+                )
+                entries.append(("\(baseName)_Enclosure_Labels.stl", labelsSTL))
+
+                if let labeledLid = assembly.lidWithLabelsMesh {
+                    let lidLabeledSTL = exportBinarySTL(
+                        meshes: [labeledLid],
+                        headerText: "MacELab \(baseName) Upright Lid With Labels (mm)"
+                    )
+                    entries.append(("\(baseName)_Enclosure_Lid_Labeled.stl", lidLabeledSTL))
+                }
+            }
         }
 
         // 2. Full Colored 3D Assembly (OBJ + MTL)
         var assemblyMeshes: [CADMesh] = [assembly.baseMesh]
         if !assembly.standoffsMesh.isEmpty { assemblyMeshes.append(assembly.standoffsMesh) }
         if let lid = assembly.lidMesh { assemblyMeshes.append(lid) }
+        if !assembly.labelsMesh.isEmpty { assemblyMeshes.append(assembly.labelsMesh) }
         if assembly.options.includePCBReference {
             assemblyMeshes.append(assembly.pcbSubstrateMesh)
             if !assembly.pcbComponentsMesh.isEmpty {
@@ -405,6 +429,22 @@ enum CADMeshExporters {
                 let paddedLabel = c.label.padding(toLength: 26, withPad: " ", startingAt: 0)
                 spec += "• \(paddedLabel) " + String(format: "X=%+6.1f  Y=%+6.1f  Size=%.1f × %.1f mm\n",
                                                       c.centerXMM, c.centerYMM, c.widthMM, c.depthMM)
+            }
+        }
+        if !assembly.sidePorts.isEmpty {
+            spec += "\nSide-Wall Port Openings (mm)\n----------------------------\n"
+            for p in assembly.sidePorts {
+                let paddedLabel = p.label.padding(toLength: 26, withPad: " ", startingAt: 0)
+                spec += "• \(paddedLabel) Wall=\(p.wall.shortName) " + String(format: "Offset=%+5.1f  Z_above_PCB=%.1f  Size=%.1f × %.1f mm\n",
+                                                                              p.offsetAlongWallMM, p.elevationAbovePCBMM, p.widthMM, p.heightMM)
+            }
+        }
+        if !assembly.lidLabels.isEmpty {
+            spec += "\nEmbossed 3D Lid Labels (\(assembly.options.labelStyle.rawValue))\n---------------------------------------------\n"
+            for l in assembly.lidLabels {
+                let paddedText = l.text.padding(toLength: 16, withPad: " ", startingAt: 0)
+                spec += "• \"\(paddedText)\" " + String(format: "X=%+6.1f  Y=%+6.1f  H=%.1f mm  Extrude=%.2f mm\n",
+                                                          l.centerXMM, l.centerYMM, l.letterHeightMM, l.extrudeHeightMM)
             }
         }
         entries.append(("README-Mechanical.txt", Data(spec.utf8)))

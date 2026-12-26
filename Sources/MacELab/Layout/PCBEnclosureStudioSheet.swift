@@ -5,8 +5,9 @@ import UniformTypeIdentifiers
 
 /// Interactive 3D Enclosure, Mechanical CAD & KiCad Export Studio.
 /// Live-previews the generated watertight 3D-printable enclosure, M3 standoffs,
-/// auto-detected panel cutouts, and PCB fit in SceneKit, and exports STL, STEP AP214,
-/// OBJ+MTL, KiCad 7+ `.kicad_pcb` (format 20221018), or a complete mechanical fabrication ZIP.
+/// auto-detected top-lid cutouts, side-wall ports, 3D-printable embossed lid labels,
+/// and PCB fit in SceneKit, and exports STL, STEP AP214, OBJ+MTL, KiCad 7+ `.kicad_pcb`,
+/// or a complete mechanical fabrication ZIP.
 struct PCBEnclosureStudioSheet: View {
     @ObservedObject var store: WorkbenchStore
     @Environment(\.dismiss) private var dismiss
@@ -20,15 +21,27 @@ struct PCBEnclosureStudioSheet: View {
         var id: String { rawValue }
     }
 
+    enum InspectorTab: String, CaseIterable, Identifiable {
+        case caseSetup = "Case"
+        case cutouts = "Cutouts"
+        case export = "Export"
+        var id: String { rawValue }
+    }
+
     @State private var options = PCBEnclosureOptions()
     @State private var assembly: PCBEnclosureAssembly?
     @State private var rebuildTask: Task<Void, Never>?
     @State private var rebuildGen: UInt64 = 0
 
+    @State private var inspectorTab: InspectorTab = .caseSetup
+    @State private var expandedCutoutID: String? = nil
+    @State private var expandedPortID: String? = nil
+
     @State private var explodeAmount: Double = 0.25
     @State private var translucentLid: Bool = true
     @State private var showBase: Bool = true
     @State private var showLid: Bool = true
+    @State private var showLabels: Bool = true
     @State private var showPCB: Bool = true
     @State private var showPrintBedLayout: Bool = false
     @State private var cameraPreset: ViewPreset = .isometric
@@ -59,7 +72,50 @@ struct PCBEnclosureStudioSheet: View {
     }
 
     private var optionsFingerprint: String {
-        "\(options.style.rawValue)|\(String(format: "%.2f", options.wallThicknessMM))|\(String(format: "%.2f", options.pcbClearanceMM))|\(String(format: "%.2f", options.standoffHeightMM))|\(String(format: "%.2f", options.topClearanceMM))|\(String(format: "%.2f", options.cornerChamferMM))|\(options.includeLid)|\(options.includeAutoCutouts)|\(options.includeVentSlots)|\(options.includeMountingEars)|\(options.includePCBReference)|\(options.heatSetInserts)|rev:\(store.pcbLayoutRevision)"
+        var hasher = Hasher()
+        hasher.combine(options.style.rawValue)
+        hasher.combine(Int((options.wallThicknessMM * 100).rounded()))
+        hasher.combine(Int((options.pcbClearanceMM * 100).rounded()))
+        hasher.combine(Int((options.standoffHeightMM * 100).rounded()))
+        hasher.combine(Int((options.topClearanceMM * 100).rounded()))
+        hasher.combine(Int((options.cornerChamferMM * 100).rounded()))
+        hasher.combine(options.includeLid)
+        hasher.combine(options.includeAutoCutouts)
+        hasher.combine(options.includeVentSlots)
+        hasher.combine(options.includeSidePorts)
+        hasher.combine(options.includeEmbossedLabels)
+        hasher.combine(options.labelStyle.rawValue)
+        hasher.combine(Int((options.labelHeightMM * 100).rounded()))
+        hasher.combine(Int((options.labelSizeMM * 100).rounded()))
+        hasher.combine(options.includeTitleLabel)
+        hasher.combine(options.customTitleText)
+        hasher.combine(options.includeMountingEars)
+        hasher.combine(options.includePCBReference)
+        hasher.combine(options.heatSetInserts)
+        for k in options.cutoutOverrides.keys.sorted() {
+            let o = options.cutoutOverrides[k]!
+            hasher.combine(k); hasher.combine(o.enabled)
+            hasher.combine(o.widthMM.map { Int(($0 * 100).rounded()) } ?? -1)
+            hasher.combine(o.depthMM.map { Int(($0 * 100).rounded()) } ?? -1)
+            hasher.combine(Int((o.offsetXMM * 100).rounded()))
+            hasher.combine(Int((o.offsetYMM * 100).rounded()))
+            hasher.combine(o.customLabelText ?? "")
+        }
+        for c in options.customLidCutouts {
+            hasher.combine(c.id); hasher.combine(c.label)
+            hasher.combine(Int((c.centerXMM * 100).rounded())); hasher.combine(Int((c.centerYMM * 100).rounded()))
+            hasher.combine(Int((c.widthMM * 100).rounded())); hasher.combine(Int((c.depthMM * 100).rounded()))
+        }
+        for p in options.customSidePorts {
+            hasher.combine(p.id); hasher.combine(p.wall.rawValue); hasher.combine(p.preset.rawValue); hasher.combine(p.label)
+            hasher.combine(Int((p.offsetAlongWallMM * 100).rounded()))
+            hasher.combine(Int((p.elevationAbovePCBMM * 100).rounded()))
+            hasher.combine(Int((p.widthMM * 100).rounded())); hasher.combine(Int((p.heightMM * 100).rounded()))
+        }
+        for d in options.disabledSidePortIDs.sorted() { hasher.combine(d) }
+        hasher.combine(store.pcbLayoutRevision)
+        hasher.combine(store.documentTitle)
+        return "\(hasher.finalize())"
     }
 
     private func scheduleRebuild(debounceMs: UInt64 = 0) {
@@ -70,6 +126,7 @@ struct PCBEnclosureStudioSheet: View {
         let layout = store.pcbLayout
         let comps = store.snapshot?.components ?? []
         let physics = store.pcbAnalysis.physicsReport
+        let title = store.documentTitle
 
         rebuildTask = Task {
             if debounceMs > 0 {
@@ -81,7 +138,8 @@ struct PCBEnclosureStudioSheet: View {
                     layout: layout,
                     components: comps,
                     physics: physics,
-                    options: opts
+                    options: opts,
+                    boardTitle: title
                 )
             }.value
             guard !Task.isCancelled, rebuildGen == gen else { return }
@@ -101,13 +159,13 @@ struct PCBEnclosureStudioSheet: View {
 
                 Divider()
 
-                // Right: Parametric Controls, Fit Summary & CAD/KiCad Export Actions
+                // Right: 3-Tab Studio Inspector (Case | Cutouts | Export)
                 controlsSidebar
-                    .frame(width: 316)
+                    .frame(width: 344)
                     .background(palette.sidebarBackground)
             }
         }
-        .frame(minWidth: 1020, idealWidth: 1140, minHeight: 680, idealHeight: 740)
+        .frame(minWidth: 1060, idealWidth: 1180, minHeight: 700, idealHeight: 760)
         .background(palette.windowBackground)
         .onAppear {
             store.syncPhysicalLayoutsIfNeeded()
@@ -164,7 +222,7 @@ struct PCBEnclosureStudioSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(palette.accent)
                 .controlSize(.small)
-                .help("Export STEP AP214 assembly and open directly in MacCad")
+                .help("Export named STEP AP214 assembly and open directly in MacCad")
             }
 
             Button("Done") {
@@ -182,7 +240,6 @@ struct PCBEnclosureStudioSheet: View {
 
     private var viewportColumn: some View {
         VStack(spacing: 0) {
-            // Viewport Toolbar (Camera presets, Explode slider, Visibility chips)
             HStack(spacing: 8) {
                 HStack(spacing: 2) {
                     ForEach(ViewPreset.allCases) { preset in
@@ -218,7 +275,7 @@ struct PCBEnclosureStudioSheet: View {
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                         Slider(value: $explodeAmount, in: 0...1)
-                            .frame(width: 96)
+                            .frame(width: 88)
                             .controlSize(.small)
                     }
 
@@ -227,7 +284,10 @@ struct PCBEnclosureStudioSheet: View {
                     toggleChip("Base", active: $showBase)
                     if options.effectiveIncludeLid {
                         toggleChip("Lid", active: $showLid)
-                        toggleChip("X-Ray Lid", active: $translucentLid)
+                        toggleChip("X-Ray", active: $translucentLid)
+                        if options.includeEmbossedLabels {
+                            toggleChip("Labels", active: $showLabels)
+                        }
                     }
                     toggleChip("PCB", active: $showPCB)
                 }
@@ -251,6 +311,7 @@ struct PCBEnclosureStudioSheet: View {
                         translucentLid: showPrintBedLayout ? false : translucentLid,
                         showBase: showBase,
                         showLid: showLid,
+                        showLabels: showLabels && showLid,
                         showPCB: showPrintBedLayout ? false : showPCB,
                         printBedLayout: showPrintBedLayout,
                         cameraPreset: cameraPreset,
@@ -259,7 +320,6 @@ struct PCBEnclosureStudioSheet: View {
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    // Floating Dimension & Integrity HUD
                     VStack {
                         HStack {
                             let r = assembly.report
@@ -271,14 +331,21 @@ struct PCBEnclosureStudioSheet: View {
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                                 Text("·")
                                     .foregroundStyle(.tertiary)
-                                Text(r.isWatertight ? "Watertight Manifold" : "Check Manifold")
+                                Text(r.isWatertight ? "Watertight" : "Check Manifold")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(r.isWatertight ? palette.positive : palette.warning)
-                                Text("·")
-                                    .foregroundStyle(.tertiary)
-                                Text("\(r.totalTriangles) tris")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
+                                if r.sidePortCount > 0 {
+                                    Text("·").foregroundStyle(.tertiary)
+                                    Text("\(r.sidePortCount) side \(r.sidePortCount == 1 ? "port" : "ports")")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                if r.embossedLabelCount > 0 {
+                                    Text("·").foregroundStyle(.tertiary)
+                                    Text("\(r.embossedLabelCount) labels")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
@@ -333,181 +400,587 @@ struct PCBEnclosureStudioSheet: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Right Parametric Controls & Export Sidebar
+    // MARK: - Right 3-Tab Controls Sidebar
 
     private var controlsSidebar: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                // 1. Style Picker
+        VStack(spacing: 0) {
+            Picker("Inspector Section", selection: $inspectorTab) {
+                ForEach(InspectorTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch inspectorTab {
+                    case .caseSetup:
+                        caseSetupTabContent
+                    case .cutouts:
+                        cutoutsAndPortsTabContent
+                    case .export:
+                        exportTabContent
+                    }
+                }
+                .padding(14)
+            }
+        }
+    }
+
+    // MARK: - Tab 1: Case Setup
+
+    @ViewBuilder
+    private var caseSetupTabContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionTitle("ENCLOSURE STYLE")
+            Picker("Enclosure Style", selection: $options.style) {
+                ForEach(PCBEnclosureStyle.allCases) { s in
+                    Text(s.rawValue).tag(s)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+
+            Text(options.style.subtitle)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Divider()
+
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle("DIMENSIONS (MM)")
+            sliderRow("Wall Thickness", value: $options.wallThicknessMM, range: 1.6...4.0, step: 0.2, unit: "mm")
+            sliderRow("PCB Side Clearance", value: $options.pcbClearanceMM, range: 0.4...2.5, step: 0.1, unit: "mm")
+            sliderRow("M3 Standoff Height", value: $options.standoffHeightMM, range: 3.0...12.0, step: 0.5, unit: "mm")
+            if options.style.hasLid {
+                sliderRow("Top Part Clearance", value: $options.topClearanceMM, range: 2.0...14.0, step: 0.5, unit: "mm")
+            }
+            sliderRow("Corner Bevel", value: $options.cornerChamferMM, range: 0.0...7.0, step: 0.5, unit: "mm")
+        }
+
+        Divider()
+
+        VStack(alignment: .leading, spacing: 6) {
+            sectionTitle("HARDWARE & LID LABELS")
+            if options.style.hasLid {
+                Toggle("Include Top Lid", isOn: $options.includeLid)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                Toggle("Embossed 3D Lid Labels (STL & STEP)", isOn: $options.includeEmbossedLabels)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                    .disabled(!options.includeLid)
+
+                if options.includeLid && options.includeEmbossedLabels {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("Label Style", selection: $options.labelStyle) {
+                            ForEach(EnclosureLabelStyle.allCases) { st in
+                                Text(st.rawValue).tag(st)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+
+                        if options.labelStyle == .raised {
+                            sliderRow("Emboss Height", value: $options.labelHeightMM, range: 0.4...1.4, step: 0.1, unit: "mm")
+                        }
+                        sliderRow("Letter Size", value: $options.labelSizeMM, range: 2.4...5.0, step: 0.2, unit: "mm")
+
+                        Toggle("Emboss Board Title on Lid", isOn: $options.includeTitleLabel)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11))
+                        if options.includeTitleLabel {
+                            TextField("Board Title (e.g. CLASS-AB AMP)", text: $options.customTitleText)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .font(.system(size: 11))
+                        }
+                    }
+                    .padding(8)
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.borderSubtle, lineWidth: 1))
+                }
+            }
+
+            Toggle("External Wall-Mount Ears (M4)", isOn: $options.includeMountingEars)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11.5))
+            Toggle("M3 Brass Heat-Set Insert Bores (4.0 mm)", isOn: $options.heatSetInserts)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11.5))
+        }
+
+        if let r = assembly?.report {
+            Divider()
+            fitEstimateCard(r)
+        }
+    }
+
+    // MARK: - Tab 2: Interactive Cutouts, Side Ports & Labels
+
+    @ViewBuilder
+    private var cutoutsAndPortsTabContent: some View {
+        // Global Auto-Detection Switches
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                sectionTitle("AUTO-DETECTION")
+                Spacer()
+                if hasAnyCustomizations {
+                    Button("Reset All") {
+                        options.cutoutOverrides.removeAll()
+                        options.customLidCutouts.removeAll()
+                        options.customSidePorts.removeAll()
+                        options.disabledSidePortIDs.removeAll()
+                        expandedCutoutID = nil
+                        expandedPortID = nil
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            Toggle("Auto Side-Wall Ports (Power / Headers)", isOn: $options.includeSidePorts)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11.5))
+            if options.effectiveIncludeLid {
+                Toggle("Auto Top-Lid Cutouts (LED, Button, Pot, Display)", isOn: $options.includeAutoCutouts)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                Toggle("Thermal Cooling Vents above Power Parts", isOn: $options.includeVentSlots)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+            }
+        }
+
+        Divider()
+
+        // Side-Wall Ports Section
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                sectionTitle("SIDE-WALL PORTS (\(assembly?.sidePorts.count ?? 0))")
+                Spacer()
+                Menu {
+                    ForEach(EnclosureSidePortPreset.allCases) { preset in
+                        Button("Add \(preset.rawValue) Port") {
+                            addCustomSidePort(preset: preset)
+                        }
+                    }
+                } label: {
+                    Label("Add Port", systemImage: "plus")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.mini)
+            }
+
+            let ports = assembly?.allCandidateSidePorts ?? []
+            if ports.isEmpty {
+                Text("No side-wall ports yet. Click + Add Port for USB-C, DC Barrel, Terminal Block, or Cable Slot openings.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+            } else {
+                ForEach(ports) { port in
+                    sidePortRow(port)
+                }
+            }
+        }
+
+        if options.effectiveIncludeLid {
+            Divider()
+
+            // Top-Lid Cutouts Section
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    sectionTitle("TOP-LID CUTOUTS (\(assembly?.cutouts.count ?? 0))")
+                    Spacer()
+                    Button {
+                        addCustomLidCutout()
+                    } label: {
+                        Label("Add", systemImage: "plus")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                let candidates = assembly?.allCandidateCutouts ?? []
+                if candidates.isEmpty {
+                    Text("No top-lid cutouts detected. Add a custom opening or place LEDs, switches, buttons, or pots on the PCB.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+                } else {
+                    ForEach(candidates) { cutout in
+                        lidCutoutRow(cutout)
+                    }
+                }
+            }
+        }
+    }
+
+    private var hasAnyCustomizations: Bool {
+        !options.cutoutOverrides.isEmpty
+            || !options.customLidCutouts.isEmpty
+            || !options.customSidePorts.isEmpty
+            || !options.disabledSidePortIDs.isEmpty
+    }
+
+    private func addCustomSidePort(preset: EnclosureSidePortPreset) {
+        let size = preset.defaultSizeMM
+        let newPort = EnclosureSidePort(
+            id: "custom-port-\(UUID().uuidString.prefix(6).lowercased())",
+            wall: .west,
+            preset: preset,
+            componentID: nil,
+            label: "\(preset.rawValue) Port",
+            offsetAlongWallMM: 0.0,
+            elevationAbovePCBMM: 0.5,
+            widthMM: size.width,
+            heightMM: size.height,
+            isCustom: true
+        )
+        options.customSidePorts.append(newPort)
+        expandedPortID = newPort.id
+    }
+
+    private func addCustomLidCutout() {
+        let newCutout = EnclosureCutout(
+            id: "custom-lid-\(UUID().uuidString.prefix(6).lowercased())",
+            kind: .custom,
+            componentID: nil,
+            label: "CUSTOM",
+            centerXMM: 0.0,
+            centerYMM: 0.0,
+            widthMM: 10.0,
+            depthMM: 6.0,
+            isCustom: true
+        )
+        options.customLidCutouts.append(newCutout)
+        expandedCutoutID = newCutout.id
+    }
+
+    private func sidePortRow(_ port: EnclosureSidePort) -> some View {
+        let isEnabled = !options.disabledSidePortIDs.contains(port.id)
+        let isExpanded = expandedPortID == port.id
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Toggle("", isOn: Binding(
+                    get: { isEnabled },
+                    set: { on in
+                        if on { options.disabledSidePortIDs.remove(port.id) }
+                        else  { options.disabledSidePortIDs.insert(port.id) }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(port.label)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isEnabled ? .primary : .secondary)
+                        .lineLimit(1)
+                    Text("\(port.wall.shortName) wall · \(String(format: "%.1f×%.1f mm", port.widthMM, port.heightMM))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if port.isCustom {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            expandedPortID = isExpanded ? nil : port.id
+                        }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.up" : "slider.horizontal.3")
+                            .font(.system(size: 10.5))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button(role: .destructive) {
+                        options.customSidePorts.removeAll { $0.id == port.id }
+                        if expandedPortID == port.id { expandedPortID = nil }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if port.isCustom && isExpanded, let idx = options.customSidePorts.firstIndex(where: { $0.id == port.id }) {
                 VStack(alignment: .leading, spacing: 6) {
-                    sectionTitle("ENCLOSURE STYLE")
-                    Picker("Enclosure Style", selection: $options.style) {
-                        ForEach(PCBEnclosureStyle.allCases) { s in
-                            Text(s.rawValue).tag(s)
+                    Picker("Wall", selection: $options.customSidePorts[idx].wall) {
+                        ForEach(EnclosureWallSide.allCases) { w in
+                            Text(w.shortName).tag(w)
                         }
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .controlSize(.small)
 
-                    Text(options.style.subtitle)
+                    sliderRow("Width", value: $options.customSidePorts[idx].widthMM, range: 3.0...36.0, step: 0.5, unit: "mm")
+                    sliderRow("Height", value: $options.customSidePorts[idx].heightMM, range: 2.5...18.0, step: 0.5, unit: "mm")
+                    sliderRow("Wall Offset", value: $options.customSidePorts[idx].offsetAlongWallMM, range: -40.0...40.0, step: 1.0, unit: "mm")
+                    sliderRow("Z Above PCB", value: $options.customSidePorts[idx].elevationAbovePCBMM, range: 0.0...12.0, step: 0.5, unit: "mm")
+                }
+                .padding(.top, 4)
+            }
+        }
+        .padding(8)
+        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(isExpanded ? palette.accent.opacity(0.45) : palette.borderSubtle, lineWidth: 1))
+    }
+
+    private func lidCutoutRow(_ cutout: EnclosureCutout) -> some View {
+        let ov = options.cutoutOverrides[cutout.id] ?? EnclosureCutoutOverride()
+        let isEnabled = ov.enabled
+        let effW = ov.widthMM ?? cutout.widthMM
+        let effD = ov.depthMM ?? cutout.depthMM
+        let isExpanded = expandedCutoutID == cutout.id
+
+        func mutateOverride(_ body: (inout EnclosureCutoutOverride) -> Void) {
+            var copy = options.cutoutOverrides[cutout.id] ?? EnclosureCutoutOverride()
+            body(&copy)
+            options.cutoutOverrides[cutout.id] = copy
+        }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Toggle("", isOn: Binding(
+                    get: { isEnabled },
+                    set: { on in mutateOverride { $0.enabled = on } }
+                ))
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(cutout.label)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isEnabled ? .primary : .secondary)
+                        .lineLimit(1)
+                    Text(String(format: "%.1f×%.1f mm · X %+.1f Y %+.1f", effW, effD, cutout.centerXMM + ov.offsetXMM, cutout.centerYMM + ov.offsetYMM))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        expandedCutoutID = isExpanded ? nil : cutout.id
+                    }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.up" : "slider.horizontal.3")
+                        .font(.system(size: 10.5))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                if cutout.isCustom {
+                    Button(role: .destructive) {
+                        options.customLidCutouts.removeAll { $0.id == cutout.id }
+                        options.cutoutOverrides.removeValue(forKey: cutout.id)
+                        if expandedCutoutID == cutout.id { expandedCutoutID = nil }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 5) {
+                    if cutout.kind != .thermalVent && options.includeEmbossedLabels {
+                        HStack(spacing: 6) {
+                            Text("Label")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            TextField("Auto", text: Binding(
+                                get: { ov.customLabelText ?? "" },
+                                set: { txt in mutateOverride { $0.customLabelText = txt } }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .font(.system(size: 10.5, design: .monospaced))
+                        }
+                    }
+
+                    sliderRow("Width", value: Binding(
+                        get: { effW },
+                        set: { val in mutateOverride { $0.widthMM = val } }
+                    ), range: 2.0...32.0, step: 0.2, unit: "mm")
+
+                    sliderRow("Depth", value: Binding(
+                        get: { effD },
+                        set: { val in mutateOverride { $0.depthMM = val } }
+                    ), range: 1.6...32.0, step: 0.2, unit: "mm")
+
+                    sliderRow("Nudge X", value: Binding(
+                        get: { ov.offsetXMM },
+                        set: { val in mutateOverride { $0.offsetXMM = val } }
+                    ), range: -15.0...15.0, step: 0.5, unit: "mm")
+
+                    sliderRow("Nudge Y", value: Binding(
+                        get: { ov.offsetYMM },
+                        set: { val in mutateOverride { $0.offsetYMM = val } }
+                    ), range: -15.0...15.0, step: 0.5, unit: "mm")
+                }
+                .padding(.top, 4)
+            }
+        }
+        .padding(8)
+        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(isExpanded ? palette.accent.opacity(0.45) : palette.borderSubtle, lineWidth: 1))
+    }
+
+    // MARK: - Tab 3: Export & Fit Summary
+
+    @ViewBuilder
+    private var exportTabContent: some View {
+        if let r = assembly?.report {
+            fitEstimateCard(r)
+            Divider()
+        }
+
+        VStack(alignment: .leading, spacing: 7) {
+            sectionTitle("CAD OPTIONS")
+            Toggle("Include 3D PCB Reference in STEP/OBJ", isOn: $options.includePCBReference)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11.5))
+        }
+
+        Divider()
+
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle("EXPORT FOR 3D PRINTING, CAD & KICAD")
+
+            Button {
+                exportCompleteBundleZip()
+            } label: {
+                HStack {
+                    Image(systemName: "shippingbox.fill")
+                    Text("Complete CAD + STL + KiCad Bundle (.zip)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                }
+                .padding(.vertical, 3)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(palette.accent)
+            .controlSize(.small)
+            .disabled(assembly == nil)
+
+            HStack(spacing: 6) {
+                Menu {
+                    Button("Plated Base + Lid (Flat Print Bed)…") { exportSTL(mode: .plated) }
+                        .disabled(assembly?.lidMesh == nil)
+                    Button("Enclosure Base + Standoffs Only…") { exportSTL(mode: .base) }
+                    Button("Enclosure Lid Only (Flipped Flat)…") { exportSTL(mode: .lid) }
+                        .disabled(assembly?.lidMesh == nil)
+                    if let asm = assembly, !asm.labelsMesh.isEmpty {
+                        Divider()
+                        Button("Upright Lid + Embossed Labels…") { exportSTL(mode: .lidLabeled) }
+                        Button("Embossed Lid Labels Only (Multi-Color)…") { exportSTL(mode: .labelsOnly) }
+                    }
+                    Divider()
+                    Button("3D PCB + Components Reference…") { exportSTL(mode: .pcbReference) }
+                } label: {
+                    Label("STL…", systemImage: "printer.filled.and.paper")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .disabled(assembly == nil)
+
+                Button {
+                    exportSTEP()
+                } label: {
+                    Label("STEP…", systemImage: "cube.transparent")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(assembly == nil)
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    exportOBJ()
+                } label: {
+                    Label("OBJ + MTL…", systemImage: "square.3.layers.3d")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(assembly == nil)
+
+                Button {
+                    exportKiCad()
+                } label: {
+                    Label("KiCad PCB…", systemImage: "cpu")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func fitEstimateCard(_ r: EnclosureFitReport) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionTitle("FIT & 3D PRINT ESTIMATE")
+            VStack(alignment: .leading, spacing: 5) {
+                infoRow("Outer Size", String(format: "%.1f × %.1f × %.1f mm", r.outerWidthMM, r.outerDepthMM, r.outerHeightMM))
+                infoRow("Inner Cavity", String(format: "%.1f × %.1f × %.1f mm", r.innerWidthMM, r.innerDepthMM, r.innerHeightMM))
+                infoRow("Tallest Part", r.tallestTopPartLabel)
+                infoRow("Top Cutouts", "\(r.cutoutCount) controls · \(r.ventSlotCount) vents")
+                infoRow("Side Ports", "\(r.sidePortCount) wall openings · \(r.embossedLabelCount) labels")
+                infoRow("Standoffs", "\(r.mountingHoleCount) × M3 (\(String(format: "%.1f mm", r.effectiveStandoffMM)))")
+                infoRow("Est. PLA Print", String(format: "%.1f g · ~%d min", r.estimatedPLAGrams, r.estimatedPrintMinutes))
+            }
+            .padding(9)
+            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
+
+            ForEach(r.warnings, id: \.self) { warn in
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.warning)
+                        .padding(.top, 1)
+                    Text(warn)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-
-                Divider()
-
-                // 2. Dimensions & Clearances
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionTitle("PARAMETERS (MM)")
-                    sliderRow("Wall Thickness", value: $options.wallThicknessMM, range: 1.6...4.0, step: 0.2, unit: "mm")
-                    sliderRow("PCB Side Clearance", value: $options.pcbClearanceMM, range: 0.4...2.5, step: 0.1, unit: "mm")
-                    sliderRow("M3 Standoff Height", value: $options.standoffHeightMM, range: 3.0...12.0, step: 0.5, unit: "mm")
-                    if options.style.hasLid {
-                        sliderRow("Top Part Clearance", value: $options.topClearanceMM, range: 2.0...14.0, step: 0.5, unit: "mm")
-                    }
-                    sliderRow("Corner Bevel", value: $options.cornerChamferMM, range: 0.0...7.0, step: 0.5, unit: "mm")
-                }
-
-                Divider()
-
-                // 3. Features & Cutouts
-                VStack(alignment: .leading, spacing: 6) {
-                    sectionTitle("FEATURES & CUTOUTS")
-                    if options.style.hasLid {
-                        Toggle("Include Top Lid", isOn: $options.includeLid)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 11.5))
-                        Toggle("Auto Panel Cutouts (LEDs, Buttons, Pots, Display)", isOn: $options.includeAutoCutouts)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 11.5))
-                            .disabled(!options.includeLid)
-                        Toggle("Thermal Cooling Vents above Power Parts", isOn: $options.includeVentSlots)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 11.5))
-                            .disabled(!options.includeLid)
-                    }
-                    Toggle("External Wall-Mount Ears (M4)", isOn: $options.includeMountingEars)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 11.5))
-                    Toggle("M3 Brass Heat-Set Insert Bores (4.0 mm)", isOn: $options.heatSetInserts)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 11.5))
-                    Toggle("Include 3D PCB Reference in STEP/OBJ", isOn: $options.includePCBReference)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 11.5))
-                }
-
-                // 4. Live Fit & Printability Card
-                if let r = assembly?.report {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 6) {
-                        sectionTitle("FIT & 3D PRINT ESTIMATE")
-                        VStack(alignment: .leading, spacing: 5) {
-                            infoRow("Outer Size", String(format: "%.1f × %.1f × %.1f mm", r.outerWidthMM, r.outerDepthMM, r.outerHeightMM))
-                            infoRow("Inner Cavity", String(format: "%.1f × %.1f × %.1f mm", r.innerWidthMM, r.innerDepthMM, r.innerHeightMM))
-                            infoRow("Tallest Part", r.tallestTopPartLabel)
-                            infoRow("Panel Cutouts", "\(r.cutoutCount) controls · \(r.ventSlotCount) vents")
-                            infoRow("Standoffs", "\(r.mountingHoleCount) × M3 (\(String(format: "%.1f mm", r.effectiveStandoffMM)))")
-                            infoRow("Est. PLA Print", String(format: "%.1f g · ~%d min", r.estimatedPLAGrams, r.estimatedPrintMinutes))
-                        }
-                        .padding(9)
-                        .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.borderSubtle, lineWidth: 1))
-
-                        ForEach(r.warnings, id: \.self) { warn in
-                            HStack(alignment: .top, spacing: 6) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(palette.warning)
-                                    .padding(.top, 1)
-                                Text(warn)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-                }
-
-                Divider()
-
-                // 5. Export Buttons (3D Print, CAD, KiCad, All-in-One ZIP)
-                VStack(alignment: .leading, spacing: 7) {
-                    sectionTitle("EXPORT FOR 3D PRINTING, CAD & KICAD")
-
-                    Button {
-                        exportCompleteBundleZip()
-                    } label: {
-                        HStack {
-                            Image(systemName: "shippingbox.fill")
-                            Text("Complete CAD + STL + KiCad Bundle (.zip)")
-                                .font(.system(size: 11.5, weight: .semibold))
-                            Spacer()
-                        }
-                        .padding(.vertical, 3)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(palette.accent)
-                    .controlSize(.small)
-                    .disabled(assembly == nil)
-
-                    HStack(spacing: 6) {
-                        Menu {
-                            Button("Plated Base + Lid (Single Print Bed)…") { exportSTL(mode: .plated) }
-                                .disabled(assembly?.lidMesh == nil)
-                            Button("Enclosure Base + Standoffs Only…") { exportSTL(mode: .base) }
-                            Button("Enclosure Lid Only (Flipped Flat)…") { exportSTL(mode: .lid) }
-                                .disabled(assembly?.lidMesh == nil)
-                            Divider()
-                            Button("3D PCB + Components Reference…") { exportSTL(mode: .pcbReference) }
-                        } label: {
-                            Label("STL…", systemImage: "printer.filled.and.paper")
-                                .font(.system(size: 11, weight: .medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .menuStyle(.borderedButton)
-                        .controlSize(.small)
-                        .disabled(assembly == nil)
-
-                        Button {
-                            exportSTEP()
-                        } label: {
-                            Label("STEP…", systemImage: "cube.transparent")
-                                .font(.system(size: 11, weight: .medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(assembly == nil)
-                    }
-
-                    HStack(spacing: 6) {
-                        Button {
-                            exportOBJ()
-                        } label: {
-                            Label("OBJ + MTL…", systemImage: "square.3.layers.3d")
-                                .font(.system(size: 11, weight: .medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(assembly == nil)
-
-                        Button {
-                            exportKiCad()
-                        } label: {
-                            Label("KiCad PCB…", systemImage: "cpu")
-                                .font(.system(size: 11, weight: .medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
             }
-            .padding(14)
         }
     }
 
@@ -551,7 +1024,7 @@ struct PCBEnclosureStudioSheet: View {
     // MARK: - Export Actions
 
     private enum STLExportMode {
-        case plated, base, lid, pcbReference
+        case plated, base, lid, lidLabeled, labelsOnly, pcbReference
     }
 
     private func showNotice(_ message: String, isError: Bool = false) {
@@ -564,6 +1037,7 @@ struct PCBEnclosureStudioSheet: View {
         var meshes: [CADMesh] = [asm.baseMesh]
         if !asm.standoffsMesh.isEmpty { meshes.append(asm.standoffsMesh) }
         if let lid = asm.lidMesh { meshes.append(lid) }
+        if !asm.labelsMesh.isEmpty { meshes.append(asm.labelsMesh) }
         if asm.options.includePCBReference {
             meshes.append(asm.pcbSubstrateMesh)
             if !asm.pcbComponentsMesh.isEmpty { meshes.append(asm.pcbComponentsMesh) }
@@ -579,6 +1053,8 @@ struct PCBEnclosureStudioSheet: View {
             case .plated:       return ("Enclosure_Plated", [asm.platedPrintableMesh])
             case .base:         return ("Enclosure_Base", [asm.printableBaseMesh])
             case .lid:          return ("Enclosure_Lid", asm.lidMesh.map { [$0.flippedForPrintBed(targetZMin: 0)] } ?? [])
+            case .lidLabeled:   return ("Enclosure_Lid_Labeled", asm.lidWithLabelsMesh.map { [$0] } ?? [])
+            case .labelsOnly:   return ("Enclosure_Labels", asm.labelsMesh.isEmpty ? [] : [asm.labelsMesh])
             case .pcbReference: return ("PCB_3D_Reference", [asm.pcbSubstrateMesh, asm.pcbComponentsMesh])
             }
         }()
@@ -720,6 +1196,7 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
     let translucentLid: Bool
     let showBase: Bool
     let showLid: Bool
+    let showLabels: Bool
     let showPCB: Bool
     let printBedLayout: Bool
     let cameraPreset: PCBEnclosureStudioSheet.ViewPreset
@@ -731,12 +1208,14 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
         let rootNode = SCNNode()
         let baseGroup = SCNNode()
         let lidGroup = SCNNode()
+        let labelsGroup = SCNNode()
         let pcbGroup = SCNNode()
         let cameraNode = SCNNode()
 
         let baseMat = SCNMaterial()
         let standoffMat = SCNMaterial()
         let lidMat = SCNMaterial()
+        let labelMat = SCNMaterial()
         let pcbMat = SCNMaterial()
         let compMat = SCNMaterial()
 
@@ -750,6 +1229,7 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
             scene.rootNode.addChildNode(rootNode)
             rootNode.addChildNode(baseGroup)
             rootNode.addChildNode(lidGroup)
+            rootNode.addChildNode(labelsGroup)
             rootNode.addChildNode(pcbGroup)
 
             baseMat.diffuse.contents = NSColor(red: 0.20, green: 0.24, blue: 0.30, alpha: 1.0)
@@ -764,6 +1244,10 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
             lidMat.diffuse.contents = NSColor(red: 0.30, green: 0.42, blue: 0.52, alpha: 1.0)
             lidMat.roughness.contents = 0.42
             lidMat.metalness.contents = 0.12
+
+            labelMat.diffuse.contents = NSColor(red: 0.94, green: 0.96, blue: 0.99, alpha: 1.0)
+            labelMat.emission.contents = NSColor(red: 0.14, green: 0.18, blue: 0.22, alpha: 1.0)
+            labelMat.roughness.contents = 0.35
 
             pcbMat.roughness.contents = 0.36
             pcbMat.metalness.contents = 0.12
@@ -805,7 +1289,6 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
             scene.rootNode.addChildNode(cameraNode)
         }
 
-        /// Converts a CADMesh (mm, Z-up) to SceneKit geometry (1 unit = 10 mm, Y-up via (x, z, -y) which preserves right-handed CCW winding!).
         private func makeSCNGeometry(from mesh: CADMesh, material: SCNMaterial) -> SCNGeometry? {
             guard !mesh.triangles.isEmpty else { return nil }
             let scale: Float = 0.1
@@ -839,12 +1322,13 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
             let rgb = solderMask.rgb
             pcbMat.diffuse.contents = NSColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
 
-            let key = "\(assembly.options)|\(assembly.report.totalTriangles)|\(assembly.cutouts.count)|\(printBedLayout)"
+            let key = "\(assembly.report.totalTriangles)|\(assembly.cutouts.count)|\(assembly.sidePorts.count)|\(assembly.lidLabels.count)|\(assembly.options.style.rawValue)|\(printBedLayout)|\(assembly.report.outerWidthMM)|\(assembly.report.outerHeightMM)"
             guard key != lastAssemblyKey else { return }
             lastAssemblyKey = key
 
             baseGroup.childNodes.forEach { $0.removeFromParentNode() }
             lidGroup.childNodes.forEach { $0.removeFromParentNode() }
+            labelsGroup.childNodes.forEach { $0.removeFromParentNode() }
             pcbGroup.childNodes.forEach { $0.removeFromParentNode() }
 
             if printBedLayout {
@@ -866,6 +1350,9 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
                 }
                 if let lid = assembly.lidMesh, let g = makeSCNGeometry(from: lid, material: lidMat) {
                     lidGroup.addChildNode(SCNNode(geometry: g))
+                }
+                if !assembly.labelsMesh.isEmpty, let g = makeSCNGeometry(from: assembly.labelsMesh, material: labelMat) {
+                    labelsGroup.addChildNode(SCNNode(geometry: g))
                 }
                 if let g = makeSCNGeometry(from: assembly.pcbSubstrateMesh, material: pcbMat) {
                     pcbGroup.addChildNode(SCNNode(geometry: g))
@@ -928,14 +1415,16 @@ private struct EnclosureSceneKitViewport: NSViewRepresentable {
         }
         coord.rebuildIfNeeded(assembly: assembly, solderMask: solderMask, printBedLayout: printBedLayout)
 
-        // Update visibility, translucency & exploded offsets smoothly without rebuilding geometry!
         SCNTransaction.begin()
         SCNTransaction.animationDuration = 0.14
         coord.baseGroup.isHidden = !showBase
         coord.lidGroup.isHidden = printBedLayout || !showLid
+        coord.labelsGroup.isHidden = printBedLayout || !showLabels
         coord.pcbGroup.isHidden = printBedLayout || !showPCB
         coord.lidMat.transparency = translucentLid ? 0.42 : 1.0
-        coord.lidGroup.position = SCNVector3(0, CGFloat(explodeAmount) * 2.2, 0)
+        let lidLift = CGFloat(explodeAmount) * 2.2
+        coord.lidGroup.position = SCNVector3(0, lidLift, 0)
+        coord.labelsGroup.position = SCNVector3(0, lidLift, 0)
         coord.pcbGroup.position = SCNVector3(0, CGFloat(explodeAmount) * 0.9, 0)
         SCNTransaction.commit()
 

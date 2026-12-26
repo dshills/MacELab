@@ -38,17 +38,30 @@ MacELab measures every placed component on both sides of your PCB — including 
 
 ---
 
-## 3. Automatic Panel Cutouts & Thermal Vents
+## 3. Side-Wall Ports, Panel Cutouts & 3D Embossed Labels
 
-When **Auto Panel Cutouts** is enabled, MacELab punches clean, watertight through-openings directly into the top lid aligned with your PCB components:
+Switch to the **Cutouts** tab in the Studio inspector to inspect, toggle, resize, or add openings on both the **side walls** and the **top lid**:
 
-- **LEDs**: Circular/square indicator window over each front-side LED (`3.8 mm` SMD / `5.4 mm` 5 mm THT).
+### Automatic & Custom Side-Wall Ports
+- **Auto Edge-Connector Detection**: Automatically detects power supplies (`dc-source`, `battery`, `ac-source`), signal sources, and edge-mounted headers within `22 mm` of any board edge and punches a seamless, watertight through-wall opening aligned with the PCB surface.
+- **Custom Side Ports (`+ Add Port`)**: Add openings on any wall (**Front**, **Back**, **Left**, **Right**) using one-click presets — **USB-C** (`9.6 × 4.2 mm`), **DC Jack** (`11.0 × 9.5 mm`), **Terminal Block** (`12.0 × 8.8 mm`), **Cable Slot** (`7.2 × 6.4 mm`), or **Custom** — with live sliders for width, height, wall offset, and Z elevation above the PCB.
+
+### Top-Lid Cutouts & Per-Cutout Tuning
+When **Auto Top-Lid Cutouts** is enabled, MacELab punches watertight through-openings directly into the top lid aligned with your PCB components:
+
+- **LEDs**: Indicator window over each front-side LED (`3.8 mm` SMD / `5.4 mm` 5 mm THT).
 - **Tactile Pushbuttons**: `6.4 mm` plunger/finger access aperture.
 - **Slide Switches**: Slotted actuator opening matching the switch's rotation.
 - **Potentiometers**: `8.2 mm` shaft / knob clearance opening.
 - **7-Segment Displays**: Full viewing window sized to the display body.
 - **DC Motors**: Shaft clearance opening.
-- **Thermal Cooling Vents**: When **Thermal Cooling Vents** is enabled, MacELab automatically detects hot power packages (`TO-220`, `DPAK`, `D2PAK`, or parts dissipating `≥ 0.35 W` in simulation) and punches parallel `1.8 mm` cooling vent slots directly above them without overlapping control cutouts.
+- **Thermal Cooling Vents**: Automatically detects hot power packages (`TO-220`, `DPAK`, `D2PAK`, or parts dissipating `≥ 0.35 W`) and punches parallel `1.8 mm` cooling vent slots directly above them without overlapping control cutouts.
+- **Per-Cutout Editor**: Every auto-detected or custom cutout can be toggled ON/OFF, resized (width/depth), nudged (`X`/`Y`), given custom embossed label text, or reset back to defaults in one click.
+
+### 3D-Printable Embossed Lid Labels
+Enable **Embossed 3D Lid Labels** in the **Case** tab to extrude crisp, watertight 3D block-vector labels (`STATUS`, `RESET`, `GAIN`, `PWR_SW`, plus an optional board title banner) directly on top of the lid:
+- **Two Label Styles**: **Raised (`+0.4` to `+1.4 mm`)** for tactile lettering or single-swap filament color changes, or **Multi-Color Inlay (`+0.16 mm`)** for multi-material printers (Bambu AMS / Prusa MMU).
+- **Clean Multi-Body Export**: Exported as a dedicated named `Enclosure_Labels` body in **STEP AP214**, **OBJ + MTL**, and standalone `Enclosure_Labels.stl` / `Enclosure_Lid_Labeled.stl` files inside the fabrication bundle.
 
 ---
 
@@ -58,7 +71,7 @@ The studio includes an interactive **SceneKit 3D Viewport** rendering the exact 
 
 - **Camera Presets**: Switch instantly between **Isometric**, **Top**, **Front**, and **Print Bed** (which flips the lid upside-down flat on `Z = 0` next to the base exactly as it prints!).
 - **Explode Slider (`0% – 100%`)**: Smoothly lifts the lid and floats the PCB off its M3 standoffs so you can verify every standoff, screw boss, and lid cutout alignment.
-- **Visibility Chips**: Toggle **Base**, **Lid**, **X-Ray Lid** (translucent fit-check mode), and **PCB** independently.
+- **Visibility Chips**: Toggle **Base**, **Lid**, **X-Ray** (translucent fit-check mode), **Labels**, and **PCB** independently.
 - **Live Fit & Print Estimate**: Displays outer and inner dimensions (mm), tallest component name and height, cutout/vent counts, **Watertight Manifold** verification badge (zero open edges), and estimated **PLA filament weight (g)** and **print time**.
 
 ---
@@ -66,7 +79,7 @@ The studio includes an interactive **SceneKit 3D Viewport** rendering the exact 
 ## 5. Exporting to 3D Slicers, MacCad, CAD Tools & KiCad
 
 ### Direct MacCad Integration
-When **MacCad** is installed in `/Applications/MacCad.app`, the Studio header shows a one-click **Open in MacCad** button. Clicking it exports an ISO-10303-21 STEP AP214 assembly with named sub-products (`Enclosure_Base_Shell`, `Enclosure_Standoffs`, `Enclosure_Lid`, `PCB_Substrate`, and `PCB_Components`) in millimeters (`SI_UNIT(.MILLI.,.METRE.)`) and opens it directly in MacCad so you can inspect board dimensions, verify cutout alignment, and add custom brackets, logos, cable glands, or mounting fixtures.
+When **MacCad** is installed in `/Applications/MacCad.app`, the Studio header shows a one-click **Open in MacCad** button. Clicking it exports an ISO-10303-21 STEP AP214 assembly with named sub-products (`Enclosure_Base_Shell`, `Enclosure_Standoffs`, `Enclosure_Lid`, `Enclosure_Labels`, `PCB_Substrate`, and `PCB_Components`) in millimeters (`SI_UNIT(.MILLI.,.METRE.)`) and opens it directly in MacCad so you can inspect board dimensions, verify cutout/port alignment, and add custom brackets, cable glands, or mounting fixtures.
 
 ### All Supported Export Formats
 

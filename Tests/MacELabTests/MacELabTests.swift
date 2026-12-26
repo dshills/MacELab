@@ -4121,20 +4121,38 @@ final class MacELabTests: XCTestCase {
             PCBVia(id: "v2", netID: "GND", xMM: 68, yMM: 48, drillMM: 0.35, outerMM: 0.75, purpose: .thermal)
         ]
 
-        // 1. Test all 3 enclosure styles + mounting ears + cutouts & watertightness
+        // 1. Test all 3 enclosure styles + mounting ears + cutouts + side ports + embossed labels & watertightness
         for style in PCBEnclosureStyle.allCases {
             var opt = PCBEnclosureOptions()
             opt.style = style
             opt.includeAutoCutouts = true
             opt.includeVentSlots = true
+            opt.includeSidePorts = true
+            opt.includeEmbossedLabels = true
+            opt.includeTitleLabel = (style == .snapFit)
             opt.includeMountingEars = (style == .screwMount)
             opt.heatSetInserts = (style == .screwMount)
+            opt.customSidePorts = [
+                EnclosureSidePort(
+                    id: "custom-usbc",
+                    wall: .south,
+                    preset: .usbC,
+                    componentID: nil,
+                    label: "USB-C Data",
+                    offsetAlongWallMM: 10.0,
+                    elevationAbovePCBMM: 0.5,
+                    widthMM: 9.6,
+                    heightMM: 4.2,
+                    isCustom: true
+                )
+            ]
 
-            let asm = PCBEnclosureEngine.generate(layout: layout, components: components, physics: nil, options: opt)
+            let asm = PCBEnclosureEngine.generate(layout: layout, components: components, physics: nil, options: opt, boardTitle: "TEST AMP")
             XCTAssertTrue(asm.report.isWatertight, "Style \(style.rawValue) must produce 100% watertight manifold meshes")
             XCTAssertEqual(asm.baseMesh.checkWatertightManifold().openEdgeCount, 0)
             XCTAssertEqual(asm.standoffsMesh.checkWatertightManifold().openEdgeCount, 0)
             XCTAssertEqual(asm.report.mountingHoleCount, 4)
+            XCTAssertGreaterThanOrEqual(asm.report.sidePortCount, 2, "Should auto-detect West DC port for V1 + custom South USB-C port")
             XCTAssertGreaterThan(asm.report.estimatedPLAGrams, 5.0)
             XCTAssertGreaterThan(asm.report.outerWidthMM, layout.widthMM)
             XCTAssertGreaterThan(asm.report.outerDepthMM, layout.heightMM)
@@ -4147,6 +4165,11 @@ final class MacELabTests: XCTestCase {
                 // Must detect LED, button, switch, pot cutouts + thermal vent slots above TO-220 Q1
                 XCTAssertGreaterThanOrEqual(asm.report.cutoutCount, 4, "Should auto-detect LED, button, switch & pot cutouts")
                 XCTAssertGreaterThanOrEqual(asm.report.ventSlotCount, 1, "Should auto-detect thermal vents above TO-220 Q1")
+                // Verify 3D embossed lid labels are generated & watertight manifold
+                XCTAssertGreaterThanOrEqual(asm.report.embossedLabelCount, 3, "Should generate embossed 3D lid labels beside controls")
+                let labelManifold = asm.labelsMesh.checkWatertightManifold()
+                XCTAssertTrue(labelManifold.isWatertight, "Embossed 3D labels must be watertight (open edges: \(labelManifold.openEdgeCount))")
+                XCTAssertEqual(labelManifold.nonFiniteCount, 0)
                 // Verify plated print-bed mesh places flipped lid cleanly at Z=0 with no overlap
                 let plated = asm.platedPrintableMesh
                 let platedBB = plated.boundingBox
@@ -4154,11 +4177,41 @@ final class MacELabTests: XCTestCase {
                 XCTAssertTrue(plated.checkWatertightManifold().isWatertight)
             } else {
                 XCTAssertNil(asm.lidMesh)
+                XCTAssertTrue(asm.labelsMesh.isEmpty)
             }
         }
 
+        // 1b. Verify per-cutout overrides (disable, resize, nudge, custom label text) & side-port volume subtraction
+        var noPortsOpt = PCBEnclosureOptions()
+        noPortsOpt.includeSidePorts = false
+        let solidWallAsm = PCBEnclosureEngine.generate(layout: layout, components: components, physics: nil, options: noPortsOpt)
+        var overrideOpt = PCBEnclosureOptions()
+        overrideOpt.includeSidePorts = true
+        overrideOpt.includeEmbossedLabels = true
+        overrideOpt.includeTitleLabel = true
+        overrideOpt.cutoutOverrides["cut-LED1"] = EnclosureCutoutOverride(enabled: true, widthMM: 6.4, depthMM: 6.4, offsetXMM: 1.0, offsetYMM: -1.0, customLabelText: "PWR")
+        overrideOpt.cutoutOverrides["cut-BTN1"] = EnclosureCutoutOverride(enabled: false)
+        overrideOpt.customSidePorts = [
+            EnclosureSidePort(id: "custom-usbc", wall: .south, preset: .usbC, componentID: nil, label: "USB-C", offsetAlongWallMM: 10.0, elevationAbovePCBMM: 0.5, widthMM: 9.6, heightMM: 4.2, isCustom: true)
+        ]
+        let customizedAsm = PCBEnclosureEngine.generate(layout: layout, components: components, physics: nil, options: overrideOpt, boardTitle: "TEST AMP")
+        XCTAssertTrue(customizedAsm.report.isWatertight)
+        XCTAssertLessThan(customizedAsm.baseMesh.volumeMM3, solidWallAsm.baseMesh.volumeMM3 - 80.0, "Punched side ports must subtract real solid wall volume")
+        XCTAssertNil(customizedAsm.cutouts.first(where: { $0.id == "cut-BTN1" }), "Disabled cutout must be omitted from active lid cutouts")
+        let resizedLED = try XCTUnwrap(customizedAsm.cutouts.first(where: { $0.id == "cut-LED1" }))
+        XCTAssertEqual(resizedLED.widthMM, 6.4, accuracy: 0.01)
+        XCTAssertEqual(resizedLED.centerXMM, -12.0, accuracy: 0.05)
+        XCTAssertTrue(customizedAsm.lidLabels.contains(where: { $0.text == "PWR" }), "Custom embossed label override must apply")
+
         // 2. Verify Binary STL exact format (84 header + 50 bytes/triangle)
-        let snapFit = PCBEnclosureEngine.generate(layout: layout, components: components, physics: nil, options: PCBEnclosureOptions())
+        var demoOpt = PCBEnclosureOptions()
+        demoOpt.includeSidePorts = true
+        demoOpt.includeEmbossedLabels = true
+        demoOpt.includeTitleLabel = true
+        demoOpt.customSidePorts = [
+            EnclosureSidePort(id: "custom-usbc", wall: .south, preset: .usbC, componentID: nil, label: "USB-C", offsetAlongWallMM: 10.0, elevationAbovePCBMM: 0.5, widthMM: 9.6, heightMM: 4.2, isCustom: true)
+        ]
+        let snapFit = PCBEnclosureEngine.generate(layout: layout, components: components, physics: nil, options: demoOpt, boardTitle: "TEST AMP")
         let platedSTL = CADMeshExporters.exportBinarySTL(meshes: [snapFit.platedPrintableMesh])
         let expectedTris = snapFit.platedPrintableMesh.triangleCount
         XCTAssertEqual(platedSTL.count, 84 + expectedTris * 50, "Binary STL byte size must equal 84 + 50 * triangles")
@@ -4166,15 +4219,17 @@ final class MacELabTests: XCTestCase {
         XCTAssertEqual(Int(parsedTriCount), expectedTris)
 
         // 3. Verify Wavefront OBJ + MTL named objects & material links
-        let cadMeshes = [snapFit.baseMesh, snapFit.standoffsMesh, snapFit.lidMesh!, snapFit.pcbSubstrateMesh, snapFit.pcbComponentsMesh]
+        let cadMeshes = [snapFit.baseMesh, snapFit.standoffsMesh, snapFit.lidMesh!, snapFit.labelsMesh, snapFit.pcbSubstrateMesh, snapFit.pcbComponentsMesh]
         let objRes = CADMeshExporters.exportOBJ(meshes: cadMeshes, mtlFilename: "TestBoard.mtl")
         let objText = try XCTUnwrap(String(data: objRes.objData, encoding: .utf8))
         let mtlText = try XCTUnwrap(String(data: objRes.mtlData, encoding: .utf8))
         XCTAssertTrue(objText.contains("mtllib TestBoard.mtl"))
         XCTAssertTrue(objText.contains("o Enclosure_Base_Shell"))
         XCTAssertTrue(objText.contains("o Enclosure_Lid"))
+        XCTAssertTrue(objText.contains("o Enclosure_Labels"))
         XCTAssertTrue(objText.contains("o PCB_Substrate"))
         XCTAssertTrue(mtlText.contains("newmtl Enclosure_Matte"))
+        XCTAssertTrue(mtlText.contains("newmtl Label_Accent"))
         XCTAssertTrue(mtlText.contains("newmtl PCB_Mask"))
 
         // 4. Verify ISO-10303-21 STEP AP214 structure + exact 90x60mm board & off-center LED cutout coordinates
@@ -4184,7 +4239,9 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(stepText.contains("SI_UNIT(.MILLI.,.METRE.)"))
         XCTAssertTrue(stepText.contains("CLOSED_SHELL('Enclosure_Base_Shell'"))
         XCTAssertTrue(stepText.contains("CLOSED_SHELL('Enclosure_Lid'"))
+        XCTAssertTrue(stepText.contains("CLOSED_SHELL('Enclosure_Labels'"))
         XCTAssertTrue(stepText.contains("CLOSED_SHELL('PCB_Substrate'"))
+        XCTAssertTrue(stepText.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE("))
         XCTAssertTrue(stepText.contains("FACETED_BREP("))
         XCTAssertTrue(stepText.hasSuffix("END-ISO-10303-21;\n"))
         // Verify exact 90 x 60 mm PCB_Substrate bounds & off-center LED1 cutout (x=32,y=42 -> CAD X=-13.0, Y=-12.0 mm)
@@ -4249,6 +4306,8 @@ final class MacELabTests: XCTestCase {
         XCTAssertTrue(zipASCII.contains("Test_Amp_Enclosure_Base.stl"))
         XCTAssertTrue(zipASCII.contains("Test_Amp_Enclosure_Lid.stl"))
         XCTAssertTrue(zipASCII.contains("Test_Amp_Enclosure_Plated.stl"))
+        XCTAssertTrue(zipASCII.contains("Test_Amp_Enclosure_Labels.stl"))
+        XCTAssertTrue(zipASCII.contains("Test_Amp_Enclosure_Lid_Labeled.stl"))
         XCTAssertTrue(zipASCII.contains("Test_Amp_Assembly.step"))
         XCTAssertTrue(zipASCII.contains("Test_Amp_Assembly.obj"))
         XCTAssertTrue(zipASCII.contains("Test_Amp.kicad_pcb"))
