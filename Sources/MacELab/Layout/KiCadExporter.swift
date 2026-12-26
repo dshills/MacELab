@@ -1,0 +1,300 @@
+import Foundation
+
+// MARK: - Native KiCad 7/8 (.kicad_pcb) S-Expression Exporter
+
+enum KiCadExporter {
+
+    /// Exports any MacELab `PCBLayout` as a standards-compliant KiCad 7/8 `.kicad_pcb` S-Expression file.
+    /// Includes board stackup, full net table, Edge.Cuts outline, M3 mounting holes, all THT/SMD footprints
+    /// with pad-to-net bindings, routed copper segments across 2/4/6 layers, vias, and ground copper zones.
+    static func exportKiCadPCB(
+        title: String,
+        layout: PCBLayout,
+        snapshot: WorkbenchSnapshot?,
+        assignedRealParts: [String: RealPartSpec] = [:]
+    ) -> Data {
+        let components = snapshot?.components ?? []
+        let netInfo = PhysicalNetlistHelper.buildNetInfo(from: snapshot)
+        let compsByID = Dictionary(uniqueKeysWithValues: components.map { ($0.id, $0) })
+
+        // Build deterministic 1-indexed KiCad net table (net 0 is always "")
+        var netNameSet = Set<String>()
+        for n in netInfo.terminalToNet.values where !n.isEmpty { netNameSet.insert(n) }
+        for tr in layout.traces where !tr.netID.isEmpty { netNameSet.insert(tr.netID) }
+        for v in layout.vias where !v.netID.isEmpty { netNameSet.insert(v.netID) }
+        if let g = netInfo.groundNetID, !g.isEmpty { netNameSet.insert(g) }
+
+        let sortedNets = netNameSet.sorted()
+        var netIndexByName: [String: Int] = ["": 0]
+        for (idx, name) in sortedNets.enumerated() {
+            netIndexByName[name] = idx + 1
+        }
+
+        // KiCad places boards comfortably centered around (100, 100) mm on an A4 sheet
+        let originX = 100.0
+        let originY = 100.0
+        func kx(_ xMM: Double) -> Double { originX + xMM }
+        func ky(_ yMM: Double) -> Double { originY + yMM }
+
+        // Deterministic UUID generator seeded from stable keys (keeps exports reproducible!)
+        var uuidSeq: UInt64 = 1
+        func nextUUID() -> String {
+            let n = uuidSeq
+            uuidSeq += 1
+            return String(format: "00000000-0000-4000-8000-%012llx", n)
+        }
+
+        func esc(_ s: String) -> String {
+            s.replacingOccurrences(of: "\\", with: "\\\\")
+             .replacingOccurrences(of: "\"", with: "\\\"")
+             .replacingOccurrences(of: "\n", with: " ")
+        }
+
+        func kicadLayerName(_ layer: PCBLayer) -> String {
+            switch layer {
+            case .frontCopper:  return "F.Cu"
+            case .innerGround:  return "In1.Cu"
+            case .innerPower:   return "In2.Cu"
+            case .innerSignal3: return "In3.Cu"
+            case .innerPower4:  return "In4.Cu"
+            case .backCopper:   return "B.Cu"
+            }
+        }
+
+        var out = String()
+        out.reserveCapacity(16384 + layout.traces.count * 140 + layout.placements.count * 600)
+
+        out += """
+        (kicad_pcb
+          (version 20231120)
+          (generator "MacELab")
+          (generator_version "1.0")
+          (general
+            (thickness 1.6)
+            (legacy_teardrops no)
+          )
+          (paper "A4")
+          (title_block
+            (title "\(esc(title))")
+            (company "MacELab")
+            (comment 1 "Exported from MacELab (\(layout.stackup.rawValue), \(Int(layout.widthMM))x\(Int(layout.heightMM)) mm)")
+          )
+          (layers
+            (0 "F.Cu" signal)
+
+        """
+
+        switch layout.stackup {
+        case .twoLayer:
+            break
+        case .fourLayer:
+            out += "    (1 \"In1.Cu\" power \"GND\")\n"
+            out += "    (2 \"In2.Cu\" power \"PWR\")\n"
+        case .sixLayer:
+            out += "    (1 \"In1.Cu\" power \"GND\")\n"
+            out += "    (2 \"In2.Cu\" signal)\n"
+            out += "    (3 \"In3.Cu\" signal)\n"
+            out += "    (4 \"In4.Cu\" power \"PWR\")\n"
+        }
+
+        out += """
+            (31 "B.Cu" signal)
+            (32 "B.Adhes" user "B.Adhesive")
+            (33 "F.Adhes" user "F.Adhesive")
+            (34 "B.Paste" user)
+            (35 "F.Paste" user)
+            (36 "B.SilkS" user "B.Silkscreen")
+            (37 "F.SilkS" user "F.Silkscreen")
+            (38 "B.Mask" user)
+            (39 "F.Mask" user)
+            (40 "Dwgs.User" user "User.Drawings")
+            (41 "Cmts.User" user "User.Comments")
+            (44 "Edge.Cuts" user)
+            (46 "B.CrtYd" user "B.Courtyard")
+            (47 "F.CrtYd" user "F.Courtyard")
+            (48 "B.Fab" user)
+            (49 "F.Fab" user)
+          )
+          (setup
+            (pad_to_mask_clearance 0.05)
+            (allow_soldermask_bridges_in_footprints no)
+            (pcbplotparams
+              (layerselection 0x00010fc_ffffffff)
+              (plot_on_all_layers_selection 0x0000000_00000000)
+              (outputformat 1)
+              (usegerberattributes yes)
+            )
+          )
+          (net 0 "")
+
+        """
+
+        for name in sortedNets {
+            if let idx = netIndexByName[name] {
+                out += "  (net \(idx) \"\(esc(name))\")\n"
+            }
+        }
+        out += "\n"
+
+        // Board Outline on Edge.Cuts (chamfered/rounded corner segments)
+        let bw = layout.widthMM
+        let bh = layout.heightMM
+        let r = min(max(layout.cornerRadiusMM, 0.0), min(bw, bh) * 0.2)
+        if r >= 0.2 {
+            // 4 straight edges + 4 90° arcs on Edge.Cuts
+            let segs: [(Double, Double, Double, Double)] = [
+                (r, 0, bw - r, 0),
+                (bw, r, bw, bh - r),
+                (bw - r, bh, r, bh),
+                (0, bh - r, 0, r)
+            ]
+            for s in segs {
+                out += "  (gr_line (start \(String(format: "%.4f %.4f", kx(s.0), ky(s.1)))) (end \(String(format: "%.4f %.4f", kx(s.2), ky(s.3)))) (stroke (width 0.15) (type default)) (layer \"Edge.Cuts\") (uuid \"\(nextUUID())\"))\n"
+            }
+            let d45 = r * (1.0 - sqrt(0.5))
+            let arcs: [(Double, Double, Double, Double, Double, Double)] = [
+                (bw - r, 0,      bw - d45, d45,      bw, r),          // Top-Right
+                (bw, bh - r,     bw - d45, bh - d45, bw - r, bh),     // Bottom-Right
+                (r, bh,          d45, bh - d45,      0, bh - r),      // Bottom-Left
+                (0, r,           d45, d45,           r, 0)            // Top-Left
+            ]
+            for a in arcs {
+                out += "  (gr_arc (start \(String(format: "%.4f %.4f", kx(a.0), ky(a.1)))) (mid \(String(format: "%.4f %.4f", kx(a.2), ky(a.3)))) (end \(String(format: "%.4f %.4f", kx(a.4), ky(a.5)))) (stroke (width 0.15) (type default)) (layer \"Edge.Cuts\") (uuid \"\(nextUUID())\"))\n"
+            }
+        } else {
+            out += "  (gr_rect (start \(String(format: "%.4f %.4f", kx(0), ky(0)))) (end \(String(format: "%.4f %.4f", kx(bw), ky(bh)))) (stroke (width 0.15) (type default)) (fill none) (layer \"Edge.Cuts\") (uuid \"\(nextUUID())\"))\n"
+        }
+        out += "\n"
+
+        // M3 Mounting Holes
+        for (idx, hole) in layout.mountingHoleCenters.enumerated() {
+            out += """
+              (footprint "MountingHole:MountingHole_3.2mm_M3"
+                (layer "F.Cu")
+                (uuid "\(nextUUID())")
+                (at \(String(format: "%.4f %.4f", kx(hole.x), ky(hole.y))))
+                (property "Reference" "H\(idx + 1)" (at 0 -3.2 0) (layer "F.SilkS") (hide yes) (uuid "\(nextUUID())") (effects (font (size 1 1) (thickness 0.15))))
+                (property "Value" "M3" (at 0 3.2 0) (layer "F.Fab") (hide yes) (uuid "\(nextUUID())") (effects (font (size 1 1) (thickness 0.15))))
+                (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask") (uuid "\(nextUUID())"))
+              )
+
+            """
+        }
+
+        // Placed Component Footprints
+        for pl in layout.placements {
+            guard let comp = compsByID[pl.componentID] else { continue }
+            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+            let isBack = pl.side == .back
+            let cuLayer = isBack ? "B.Cu" : "F.Cu"
+            let silkLayer = isBack ? "B.SilkS" : "F.SilkS"
+            let maskLayer = isBack ? "B.Mask" : "F.Mask"
+            let pasteLayer = isBack ? "B.Paste" : "F.Paste"
+            let crtydLayer = isBack ? "B.CrtYd" : "F.CrtYd"
+            let fabLayer = isBack ? "B.Fab" : "F.Fab"
+
+            // KiCad rotation is CCW (+deg); MacELab PCB canvas rotationDeg is CW in screen Y-down
+            let kicadAngle = (-pl.rotationDeg % 360 + 360) % 360
+            let refDes = comp.name.isEmpty ? comp.id : comp.name
+            let realPart = pl.realPartID.flatMap { assignedRealParts[$0] ?? CuratedRealPartLibrary.partByID[$0] }
+            let formattedVal: String? = comp.value.map { EngineeringFormat.value($0, unit: comp.unit ?? "") }
+            let valueStr = realPart?.mpn ?? formattedVal ?? comp.kind
+
+            let halfBW = fp.bodyWidthMM * 0.5
+            let halfBH = fp.bodyHeightMM * 0.5
+            let refOffX = pl.silkscreenOffsetMM?.x ?? 0.0
+            let refOffY = pl.silkscreenOffsetMM?.y ?? -(halfBH + 1.4)
+
+            out += """
+              (footprint "MacELab:\(esc(fp.id))"
+                (layer "\(cuLayer)")
+                (uuid "\(nextUUID())")
+                (at \(String(format: "%.4f %.4f %d", kx(pl.xMM), ky(pl.yMM), kicadAngle)))
+                (property "Reference" "\(esc(refDes))" (at \(String(format: "%.3f %.3f", refOffX, refOffY)) 0) (layer "\(silkLayer)") (uuid "\(nextUUID())") (effects (font (size 1 1) (thickness 0.15))))
+                (property "Value" "\(esc(valueStr))" (at 0 \(String(format: "%.3f", halfBH + 1.4)) 0) (layer "\(fabLayer)") (uuid "\(nextUUID())") (effects (font (size 1 1) (thickness 0.15))))
+
+            """
+            if let rp = realPart {
+                out += "    (property \"MPN\" \"\(esc(rp.mpn))\" (at 0 0 0) (layer \"\(fabLayer)\") (hide yes) (uuid \"\(nextUUID())\") (effects (font (size 1 1) (thickness 0.15))))\n"
+                if let lcsc = rp.lcscCode, !lcsc.isEmpty {
+                    out += "    (property \"LCSC\" \"\(esc(lcsc))\" (at 0 0 0) (layer \"\(fabLayer)\") (hide yes) (uuid \"\(nextUUID())\") (effects (font (size 1 1) (thickness 0.15))))\n"
+                }
+            }
+
+            // Silkscreen body outline + Courtyard rectangle
+            out += "    (fp_rect (start \(String(format: "%.4f %.4f", -halfBW, -halfBH))) (end \(String(format: "%.4f %.4f", halfBW, halfBH))) (stroke (width 0.12) (type default)) (fill none) (layer \"\(silkLayer)\") (uuid \"\(nextUUID())\"))\n"
+            out += "    (fp_rect (start \(String(format: "%.4f %.4f", -(halfBW + 0.35), -(halfBH + 0.35)))) (end \(String(format: "%.4f %.4f", halfBW + 0.35, halfBH + 0.35))) (stroke (width 0.05) (type default)) (fill none) (layer \"\(crtydLayer)\") (uuid \"\(nextUUID())\"))\n"
+
+            // Pads with exact net assignments
+            for pad in fp.pads {
+                let netName = netInfo.terminalToNet["\(comp.id).\(pad.terminalName)"] ?? ""
+                let netIdx = netIndexByName[netName] ?? 0
+                let padX = isBack ? -pad.xMM : pad.xMM
+                let padY = pad.yMM
+                let padW = max(0.3, pad.padWidthMM)
+                let padH = max(0.3, pad.padHeightMM)
+
+                if pad.isSMD {
+                    let shape = "roundrect"
+                    out += "    (pad \"\(pad.pinNumber)\" smd \(shape) (at \(String(format: "%.4f %.4f %d", padX, padY, kicadAngle))) (size \(String(format: "%.4f %.4f", padW, padH))) (layers \"\(cuLayer)\" \"\(pasteLayer)\" \"\(maskLayer)\") (roundrect_rratio 0.18) (net \(netIdx) \"\(esc(netName))\") (uuid \"\(nextUUID())\"))\n"
+                } else {
+                    let shape = pad.isSquare ? "rect" : (abs(padW - padH) > 0.15 ? "oval" : "circle")
+                    let drill = max(0.5, pad.drillMM)
+                    out += "    (pad \"\(pad.pinNumber)\" thru_hole \(shape) (at \(String(format: "%.4f %.4f %d", padX, padY, kicadAngle))) (size \(String(format: "%.4f %.4f", padW, padH))) (drill \(String(format: "%.4f", drill))) (layers \"*.Cu\" \"*.Mask\") (net \(netIdx) \"\(esc(netName))\") (uuid \"\(nextUUID())\"))\n"
+                }
+            }
+            out += "  )\n\n"
+        }
+
+        // Routed Copper Segments
+        for tr in layout.traces where tr.points.count >= 2 {
+            let netIdx = netIndexByName[tr.netID] ?? 0
+            let layerStr = kicadLayerName(tr.layer)
+            let width = max(0.13, tr.widthMM)
+            for i in 0..<(tr.points.count - 1) {
+                let a = tr.points[i], b = tr.points[i + 1]
+                if hypot(b.x - a.x, b.y - a.y) < 1e-4 { continue }
+                out += "  (segment (start \(String(format: "%.4f %.4f", kx(a.x), ky(a.y)))) (end \(String(format: "%.4f %.4f", kx(b.x), ky(b.y)))) (width \(String(format: "%.4f", width))) (layer \"\(layerStr)\") (net \(netIdx)) (uuid \"\(nextUUID())\"))\n"
+            }
+        }
+
+        // Vias
+        for v in layout.vias {
+            let netIdx = netIndexByName[v.netID] ?? 0
+            let size = max(0.45, v.outerMM)
+            let drill = max(0.20, min(size - 0.15, v.drillMM))
+            out += "  (via (at \(String(format: "%.4f %.4f", kx(v.xMM), ky(v.yMM)))) (size \(String(format: "%.4f", size))) (drill \(String(format: "%.4f", drill))) (layers \"F.Cu\" \"B.Cu\") (net \(netIdx)) (uuid \"\(nextUUID())\"))\n"
+        }
+
+        // Ground Pour Zone
+        if layout.groundPourEnabled, let gndName = netInfo.groundNetID, let gndIdx = netIndexByName[gndName] {
+            let pourLayer = layout.stackup.hasDedicatedGroundPlane ? "In1.Cu" : "B.Cu"
+            let inset = max(0.5, layout.designRules.edgeClearanceMM * 0.5)
+            out += """
+
+              (zone
+                (net \(gndIdx))
+                (net_name "\(esc(gndName))")
+                (layer "\(pourLayer)")
+                (uuid "\(nextUUID())")
+                (hatch edge 0.5)
+                (connect_pads (clearance \(String(format: "%.3f", layout.designRules.minClearanceMM))))
+                (min_thickness 0.25)
+                (fill yes (thermal_gap 0.35) (thermal_bridge_width 0.4))
+                (polygon
+                  (pts
+                    (xy \(String(format: "%.4f %.4f", kx(inset), ky(inset))))
+                    (xy \(String(format: "%.4f %.4f", kx(bw - inset), ky(inset))))
+                    (xy \(String(format: "%.4f %.4f", kx(bw - inset), ky(bh - inset))))
+                    (xy \(String(format: "%.4f %.4f", kx(inset), ky(bh - inset))))
+                  )
+                )
+              )
+
+            """
+        }
+
+        out += ")\n"
+        return Data(out.utf8)
+    }
+}

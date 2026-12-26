@@ -4054,4 +4054,190 @@ final class MacELabTests: XCTestCase {
             XCTAssertNotEqual(npnSpec.id, pnpSpec.id, "Distinct SPICE device types sharing a model name must not collide")
         }
     }
+
+    // MARK: - 3D Enclosure, Mechanical CAD (STL/OBJ/STEP) & Native KiCad 7/8 Export
+
+    func test3DEnclosureManifoldCADAndKiCadExport() throws {
+        func makeComp(_ id: String, _ kind: String, _ name: String, value: Double? = nil, unit: String? = nil, terminals: [String]) -> ComponentModel {
+            ComponentModel(
+                id: id, kind: kind, name: name, terminals: terminals,
+                position: ELabPoint(x: 0, y: 0), value: value, unit: unit, model: nil, rotation: 0,
+                label: nil, sheet: nil, switchClosed: nil, wiperPosition: nil, temperatureC: nil,
+                illuminanceLux: nil, initialVoltage: nil, initialCurrent: nil, sine: nil, pulse: nil,
+                block: nil, thermal: nil, device: nil, power: nil
+            )
+        }
+        // Build a rich representative PCB with controls (LED, button, pot, switch), power part (TO-220), and 4-layer traces/vias
+        let components: [ComponentModel] = [
+            makeComp("V1", "dc-source", "VIN", value: 12, unit: "V", terminals: ["positive", "negative"]),
+            makeComp("GND1", "ground", "GND", terminals: ["terminal"]),
+            makeComp("SW1", "switch", "PWR_SW", terminals: ["a", "b"]),
+            makeComp("BTN1", "pushbutton", "RESET", terminals: ["a", "b"]),
+            makeComp("RV1", "potentiometer", "GAIN", value: 10000, unit: "Ω", terminals: ["a", "wiper", "b"]),
+            makeComp("LED1", "led", "STATUS", terminals: ["anode", "cathode"]),
+            makeComp("R1", "resistor", "R1", value: 1000, unit: "Ω", terminals: ["a", "b"]),
+            makeComp("Q1", "nmos", "Q_PWR", terminals: ["gate", "drain", "source"])
+        ]
+        let wires: [WireModel] = [
+            WireModel(id: "w1", from: "V1.negative", to: "GND1.terminal", connected: true, port: nil),
+            WireModel(id: "w2", from: "V1.positive", to: "SW1.a", connected: true, port: nil),
+            WireModel(id: "w3", from: "SW1.b", to: "R1.a", connected: true, port: nil),
+            WireModel(id: "w4", from: "R1.b", to: "LED1.anode", connected: true, port: nil),
+            WireModel(id: "w5", from: "LED1.cathode", to: "GND1.terminal", connected: true, port: nil),
+            WireModel(id: "w6", from: "SW1.b", to: "RV1.a", connected: true, port: nil),
+            WireModel(id: "w7", from: "RV1.b", to: "GND1.terminal", connected: true, port: nil),
+            WireModel(id: "w8", from: "RV1.wiper", to: "Q1.gate", connected: true, port: nil),
+            WireModel(id: "w9", from: "Q1.source", to: "GND1.terminal", connected: true, port: nil),
+            WireModel(id: "w10", from: "BTN1.a", to: "Q1.drain", connected: true, port: nil),
+            WireModel(id: "w11", from: "BTN1.b", to: "SW1.b", connected: true, port: nil)
+        ]
+
+        var layout = PCBLayout()
+        layout.widthMM = 90.0
+        layout.heightMM = 60.0
+        layout.cornerRadiusMM = 3.0
+        layout.stackup = .fourLayer
+        layout.mountingHoles = true
+        layout.groundPourEnabled = true
+        layout.placements = [
+            PCBPlacement(componentID: "V1", xMM: 16, yMM: 18, rotationDeg: 0, footprintStyle: .tht),
+            PCBPlacement(componentID: "SW1", xMM: 32, yMM: 18, rotationDeg: 0, footprintStyle: .tht),
+            PCBPlacement(componentID: "BTN1", xMM: 48, yMM: 18, rotationDeg: 0, footprintStyle: .tht),
+            PCBPlacement(componentID: "RV1", xMM: 68, yMM: 20, rotationDeg: 0, footprintStyle: .tht),
+            PCBPlacement(componentID: "LED1", xMM: 32, yMM: 42, rotationDeg: 0, footprintStyle: .tht),
+            PCBPlacement(componentID: "R1", xMM: 48, yMM: 42, rotationDeg: 0, footprintStyle: .smd),
+            PCBPlacement(componentID: "Q1", xMM: 68, yMM: 42, rotationDeg: 90, footprintStyle: .tht)
+        ]
+        layout.traces = [
+            PCBTrace(id: "tr1", netID: "N1", layer: .frontCopper, widthMM: 0.45, points: [
+                PCBPointMM(x: 16, y: 18), PCBPointMM(x: 32, y: 18)
+            ]),
+            PCBTrace(id: "tr2", netID: "N2", layer: .backCopper, widthMM: 0.35, points: [
+                PCBPointMM(x: 32, y: 18), PCBPointMM(x: 48, y: 42)
+            ])
+        ]
+        layout.vias = [
+            PCBVia(id: "v1", netID: "N2", xMM: 40, yMM: 30, drillMM: 0.35, outerMM: 0.75, purpose: .signal),
+            PCBVia(id: "v2", netID: "GND", xMM: 68, yMM: 48, drillMM: 0.35, outerMM: 0.75, purpose: .thermal)
+        ]
+
+        // 1. Test all 3 enclosure styles + mounting ears + cutouts & watertightness
+        for style in PCBEnclosureStyle.allCases {
+            var opt = PCBEnclosureOptions()
+            opt.style = style
+            opt.includeAutoCutouts = true
+            opt.includeVentSlots = true
+            opt.includeMountingEars = (style == .screwMount)
+            opt.heatSetInserts = (style == .screwMount)
+
+            let asm = PCBEnclosureEngine.generate(layout: layout, components: components, physics: nil, options: opt)
+            XCTAssertTrue(asm.report.isWatertight, "Style \(style.rawValue) must produce 100% watertight manifold meshes")
+            XCTAssertEqual(asm.baseMesh.checkWatertightManifold().openEdgeCount, 0)
+            XCTAssertEqual(asm.standoffsMesh.checkWatertightManifold().openEdgeCount, 0)
+            XCTAssertEqual(asm.report.mountingHoleCount, 4)
+            XCTAssertGreaterThan(asm.report.estimatedPLAGrams, 5.0)
+            XCTAssertGreaterThan(asm.report.outerWidthMM, layout.widthMM)
+            XCTAssertGreaterThan(asm.report.outerDepthMM, layout.heightMM)
+
+            if style.hasLid {
+                let lid = try XCTUnwrap(asm.lidMesh)
+                let lidManifold = lid.checkWatertightManifold()
+                XCTAssertTrue(lidManifold.isWatertight, "Lid with punched cutouts must be watertight (open edges: \(lidManifold.openEdgeCount))")
+                XCTAssertEqual(lidManifold.nonFiniteCount, 0)
+                // Must detect LED, button, switch, pot cutouts + thermal vent slots above TO-220 Q1
+                XCTAssertGreaterThanOrEqual(asm.report.cutoutCount, 4, "Should auto-detect LED, button, switch & pot cutouts")
+                XCTAssertGreaterThanOrEqual(asm.report.ventSlotCount, 1, "Should auto-detect thermal vents above TO-220 Q1")
+                // Verify plated print-bed mesh places flipped lid cleanly at Z=0 with no overlap
+                let plated = asm.platedPrintableMesh
+                let platedBB = plated.boundingBox
+                XCTAssertEqual(platedBB.min.z, 0, accuracy: 0.05)
+                XCTAssertTrue(plated.checkWatertightManifold().isWatertight)
+            } else {
+                XCTAssertNil(asm.lidMesh)
+            }
+        }
+
+        // 2. Verify Binary STL exact format (84 header + 50 bytes/triangle)
+        let snapFit = PCBEnclosureEngine.generate(layout: layout, components: components, physics: nil, options: PCBEnclosureOptions())
+        let platedSTL = CADMeshExporters.exportBinarySTL(meshes: [snapFit.platedPrintableMesh])
+        let expectedTris = snapFit.platedPrintableMesh.triangleCount
+        XCTAssertEqual(platedSTL.count, 84 + expectedTris * 50, "Binary STL byte size must equal 84 + 50 * triangles")
+        let parsedTriCount = platedSTL.subdata(in: 80..<84).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+        XCTAssertEqual(Int(parsedTriCount), expectedTris)
+
+        // 3. Verify Wavefront OBJ + MTL named objects & material links
+        let cadMeshes = [snapFit.baseMesh, snapFit.standoffsMesh, snapFit.lidMesh!, snapFit.pcbSubstrateMesh, snapFit.pcbComponentsMesh]
+        let objRes = CADMeshExporters.exportOBJ(meshes: cadMeshes, mtlFilename: "TestBoard.mtl")
+        let objText = try XCTUnwrap(String(data: objRes.objData, encoding: .utf8))
+        let mtlText = try XCTUnwrap(String(data: objRes.mtlData, encoding: .utf8))
+        XCTAssertTrue(objText.contains("mtllib TestBoard.mtl"))
+        XCTAssertTrue(objText.contains("o Enclosure_Base_Shell"))
+        XCTAssertTrue(objText.contains("o Enclosure_Lid"))
+        XCTAssertTrue(objText.contains("o PCB_Substrate"))
+        XCTAssertTrue(mtlText.contains("newmtl Enclosure_Matte"))
+        XCTAssertTrue(mtlText.contains("newmtl PCB_Mask"))
+
+        // 4. Verify ISO-10303-21 STEP AP214 structure
+        let stepData = CADMeshExporters.exportSTEP(meshes: cadMeshes, productName: "TestAmp")
+        let stepText = try XCTUnwrap(String(data: stepData, encoding: .utf8))
+        XCTAssertTrue(stepText.hasPrefix("ISO-10303-21;"))
+        XCTAssertTrue(stepText.contains("SI_UNIT(.MILLI.,.METRE.)"))
+        XCTAssertTrue(stepText.contains("CLOSED_SHELL('Enclosure_Base_Shell'"))
+        XCTAssertTrue(stepText.contains("CLOSED_SHELL('Enclosure_Lid'"))
+        XCTAssertTrue(stepText.contains("FACETED_BREP("))
+        XCTAssertTrue(stepText.hasSuffix("END-ISO-10303-21;\n"))
+
+        // 5. Verify Native KiCad 7/8 .kicad_pcb S-expression validity, balanced parens, layers, footprints, segments, vias & zone
+        let snap = WorkbenchSnapshot(
+            document: DocumentState(dirty: false, generation: 1),
+            commandRevision: 1, revision: 1,
+            components: components, wires: wires, status: "ready", paused: false, canUndo: false, canRedo: false
+        )
+        let kicadData = KiCadExporter.exportKiCadPCB(title: "Test Amp", layout: layout, snapshot: snap)
+        let kicadText = try XCTUnwrap(String(data: kicadData, encoding: .utf8))
+        XCTAssertTrue(kicadText.hasPrefix("(kicad_pcb"))
+        XCTAssertTrue(kicadText.contains("(version 20231120)"))
+        XCTAssertTrue(kicadText.contains("\"In1.Cu\" power \"GND\""))
+        XCTAssertTrue(kicadText.contains("(layer \"Edge.Cuts\")"))
+        XCTAssertTrue(kicadText.contains("MountingHole:MountingHole_3.2mm_M3"))
+        XCTAssertTrue(kicadText.contains("(property \"Reference\" \"Q_PWR\""))
+        XCTAssertTrue(kicadText.contains("(segment "))
+        XCTAssertTrue(kicadText.contains("(via "))
+        XCTAssertTrue(kicadText.contains("(zone"))
+
+        // Strict balanced S-expression parenthesis check (ignoring quoted strings)
+        var depth = 0
+        var inQuotes = false
+        var escaped = false
+        for ch in kicadText {
+            if inQuotes {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inQuotes = false }
+            } else {
+                if ch == "\"" { inQuotes = true }
+                else if ch == "(" { depth += 1 }
+                else if ch == ")" {
+                    depth -= 1
+                    XCTAssertGreaterThanOrEqual(depth, 0, "Unbalanced closing paren in .kicad_pcb")
+                }
+            }
+        }
+        XCTAssertFalse(inQuotes, "Unterminated string literal in .kicad_pcb")
+        XCTAssertEqual(depth, 0, "Unbalanced S-expression parentheses in .kicad_pcb")
+
+        // 6. Verify Complete Mechanical + KiCad Bundle ZIP archive
+        let zipData = CADMeshExporters.makeCompleteMechanicalAndKiCadZip(title: "Test Amp", layout: layout, snapshot: snap, assembly: snapFit)
+        XCTAssertGreaterThan(zipData.count, 5000)
+        XCTAssertEqual(zipData[0], 0x50) // 'P'
+        XCTAssertEqual(zipData[1], 0x4B) // 'K'
+        let zipASCII = String(decoding: zipData, as: UTF8.self)
+        XCTAssertTrue(zipASCII.contains("Test_Amp_Enclosure_Base.stl"))
+        XCTAssertTrue(zipASCII.contains("Test_Amp_Enclosure_Lid.stl"))
+        XCTAssertTrue(zipASCII.contains("Test_Amp_Enclosure_Plated.stl"))
+        XCTAssertTrue(zipASCII.contains("Test_Amp_Assembly.step"))
+        XCTAssertTrue(zipASCII.contains("Test_Amp_Assembly.obj"))
+        XCTAssertTrue(zipASCII.contains("Test_Amp.kicad_pcb"))
+        XCTAssertTrue(zipASCII.contains("README-Mechanical.txt"))
+    }
 }

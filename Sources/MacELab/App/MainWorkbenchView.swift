@@ -549,6 +549,11 @@ struct MainWorkbenchView: View {
                             Label("Shop Drawing Studio (PDF / SVG / DXF)…", systemImage: "doc.text.magnifyingglass")
                         }
                         Button {
+                            store.activeModal = .enclosureStudio
+                        } label: {
+                            Label("3D Enclosure, STEP / STL & KiCad Studio…", systemImage: "cube.box")
+                        }
+                        Button {
                             store.activeModal = .smartBOM
                         } label: {
                             Label("Smart BOM & JLCPCB Gerber Export…", systemImage: "list.bullet.rectangle")
@@ -790,6 +795,15 @@ struct MainWorkbenchView: View {
             ) {
                 showToolsPopover = false
                 store.activeModal = .shopDrawing
+            }
+            toolsPopoverRow(
+                title: "3D Enclosure & CAD / KiCad Studio",
+                subtitle: "Auto-fit 3D-printable cases (STL / STEP / OBJ) & KiCad PCB",
+                icon: "cube.box",
+                badge: "CAD"
+            ) {
+                showToolsPopover = false
+                store.activeModal = .enclosureStudio
             }
             toolsPopoverRow(
                 title: "Smart BOM & JLCPCB Export",
@@ -1064,6 +1078,8 @@ struct MainWorkbenchView: View {
             PartsBinManagerSheet(store: store, assigningToComponentID: cid)
         case .shopDrawing:
             PCBShopDrawingSheet(store: store)
+        case .enclosureStudio:
+            PCBEnclosureStudioSheet(store: store)
         case .designWizard:
             CircuitDesignWizardSheet(store: store, tabManager: tabManager)
         case .designWizardRetune:

@@ -311,6 +311,11 @@ struct PCB3DCanvasView: View {
                 // 3. Consolidated Fab & Export Menu
                 Menu {
                     Button {
+                        store.activeModal = .enclosureStudio
+                    } label: {
+                        Label("3D Enclosure, STEP / STL & KiCad Studio…", systemImage: "cube.box")
+                    }
+                    Button {
                         store.activeModal = .shopDrawing
                     } label: {
                         Label("Shop Drawing Studio (PDF / SVG / DXF)…", systemImage: "doc.text.magnifyingglass")
@@ -322,6 +327,11 @@ struct PCB3DCanvasView: View {
                         Label("Smart BOM & Parts List…", systemImage: "list.bullet.rectangle")
                     }
                     Divider()
+                    Button {
+                        store.exportKiCadPCB()
+                    } label: {
+                        Label("Export KiCad 7/8 PCB (.kicad_pcb)…", systemImage: "cpu")
+                    }
                     Button {
                         store.exportGerberZip()
                     } label: {

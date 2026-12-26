@@ -616,6 +616,11 @@ struct PCBLayoutCanvasView: View {
                     } label: {
                         Label("Shop Drawing Studio (PDF / SVG / DXF)…", systemImage: "doc.text.magnifyingglass")
                     }
+                    Button {
+                        store.activeModal = .enclosureStudio
+                    } label: {
+                        Label("3D Enclosure, STEP / STL & KiCad Studio…", systemImage: "cube.box")
+                    }
                     Divider()
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -640,6 +645,11 @@ struct PCBLayoutCanvasView: View {
                         store.activeModal = .smartBOM
                     } label: {
                         Label("Smart BOM & JLCPCB Export…", systemImage: "list.bullet.rectangle")
+                    }
+                    Button {
+                        store.exportKiCadPCB()
+                    } label: {
+                        Label("Export KiCad 7/8 PCB (.kicad_pcb)…", systemImage: "cpu")
                     }
                     Button {
                         store.exportGerberZip()

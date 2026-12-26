@@ -464,9 +464,12 @@ private struct MacELabCommands: Commands {
             Divider()
             Button("Shop Drawing Studio…") { store?.activeModal = .shopDrawing }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
+            Button("3D Enclosure & CAD / KiCad Studio…") { store?.activeModal = .enclosureStudio }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
             Button("Smart Bill of Materials…") { store?.activeModal = .smartBOM }
                 .keyboardShortcut("b", modifiers: [.command, .option])
             Divider()
+            Button("Export KiCad 7/8 PCB (.kicad_pcb)…") { store?.exportKiCadPCB() }
             Button("Export Gerber + Drill (.zip)…") { store?.exportGerberZip() }
             Button("Export 1:1 Printable Layout PDF…") { store?.exportTrueScaleLayoutPDF() }
         }
