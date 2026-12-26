@@ -1315,6 +1315,29 @@ final class PartsBinStore: ObservableObject {
 
     // MARK: - Persistence
 
+    private var batchDepth: Int = 0
+    private var pendingBinSave = false
+    private var pendingCustomPartsSave = false
+
+    /// Coalesces multiple bin / custom-part mutations (CSV imports, wizard batch stocking) into a single disk write.
+    func performBatch(_ body: () -> Void) {
+        batchDepth += 1
+        defer {
+            batchDepth = max(0, batchDepth - 1)
+            if batchDepth == 0 {
+                if pendingCustomPartsSave {
+                    pendingCustomPartsSave = false
+                    writeCustomPartsToDisk()
+                }
+                if pendingBinSave {
+                    pendingBinSave = false
+                    writeBinToDisk()
+                }
+            }
+        }
+        body()
+    }
+
     private func loadFromDisk() {
         if let data = try? Data(contentsOf: binURL),
            let decoded = try? JSONDecoder().decode([String: PartsBinEntry].self, from: data) {
@@ -1332,13 +1355,29 @@ final class PartsBinStore: ObservableObject {
     }
 
     private func saveBin() {
+        if batchDepth > 0 {
+            pendingBinSave = true
+            return
+        }
+        writeBinToDisk()
+    }
+
+    private func saveCustomParts() {
+        if batchDepth > 0 {
+            pendingCustomPartsSave = true
+            return
+        }
+        writeCustomPartsToDisk()
+    }
+
+    private func writeBinToDisk() {
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(binEntries) {
             try? data.write(to: binURL, options: .atomic)
         }
     }
 
-    private func saveCustomParts() {
+    private func writeCustomPartsToDisk() {
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(customParts) {
             try? data.write(to: customPartsURL, options: .atomic)

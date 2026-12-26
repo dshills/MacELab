@@ -964,8 +964,7 @@ enum PCBAStarRouter {
                                                 let cy = rem / gw
                                                 let cx = rem - cy * gw
 
-                                                let targetOwnedOK = (padCenterOwner[st] == nil || padCenterOwner[st] == nid)
-                                                if (cx == fx && cy == fy && (fromMask & UInt8(1 << layer)) != 0 && targetOwnedOK) || treePtr[st] == nid {
+                                                if treePtr[st] == nid || (cx == fx && cy == fy && (fromMask & UInt8(1 << layer)) != 0 && (padCenterOwner[st] == nil || padCenterOwner[st] == nid)) {
                                                     goalState = st
                                                     break
                                                 }
@@ -1044,7 +1043,7 @@ enum PCBAStarRouter {
                                                 for checkLy in 0..<numLayers {
                                                     let cst = checkLy * layerSize + curCell2D
                                                     let cOwner = viaClearPtr[cst]
-                                                    if cOwner != 0 && cOwner != nid && treePtr[cst] != nid {
+                                                    if cOwner != 0 && cOwner != nid {
                                                         allLayersClearForVia = false
                                                         break
                                                     }

@@ -173,6 +173,7 @@ private struct ScopeBenchView: View {
     @State private var showBenchPopover = false
     @State private var benchPopoverTab: Int = 0
     @State private var isDraggingTrigger = false
+    @State private var triggerDragRange: (lo: Double, hi: Double)? = nil
     @State private var hoverNormX: Double?
 
     private var completedCaptures: [OperationSummary] {
@@ -407,14 +408,17 @@ private struct ScopeBenchView: View {
                                 guard let domain = computeDomain(frame: frame) else { return }
                                 let plotRect = makePlotRect(size: geo.size, domain: domain)
 
-                                // Check if grabbing the draggable amber trigger line or handle
+                                // Check if grabbing the draggable amber trigger line or handle (lock Y range during drag to prevent runaway zoom)
                                 if store.scopeTrigger.enabled {
                                     let isCurrent = frame.resolvedUnit == "A"
-                                    let yLo = isCurrent ? domain.iMin : domain.vMin
-                                    let yHi = isCurrent ? domain.iMax : domain.vMax
+                                    let yLo = triggerDragRange?.lo ?? (isCurrent ? domain.iMin : domain.vMin)
+                                    let yHi = triggerDragRange?.hi ?? (isCurrent ? domain.iMax : domain.vMax)
                                     let trigY = plotRect.minY + plotRect.height * CGFloat((yHi - store.scopeTrigger.level) / max(1e-18, yHi - yLo))
                                     if isDraggingTrigger || abs(value.startLocation.y - trigY) <= 14 {
-                                        isDraggingTrigger = true
+                                        if !isDraggingTrigger {
+                                            isDraggingTrigger = true
+                                            triggerDragRange = (yLo, yHi)
+                                        }
                                         let clampedY = max(plotRect.minY, min(plotRect.maxY, value.location.y))
                                         let frac = Double((clampedY - plotRect.minY) / max(1, plotRect.height))
                                         store.scopeTrigger.level = yHi - frac * (yHi - yLo)
@@ -425,6 +429,7 @@ private struct ScopeBenchView: View {
                             .onEnded { value in
                                 if isDraggingTrigger {
                                     isDraggingTrigger = false
+                                    triggerDragRange = nil
                                     return
                                 }
                                 placeCursor(atX: value.location.x, totalWidth: geo.size.width, frame: frame)
@@ -797,8 +802,8 @@ private struct ScopeBenchView: View {
                 }
             }
         }
-        // Keep active trigger level visible on the axis
-        if store.scopeTrigger.enabled && store.scopeTrigger.level.isFinite {
+        // Keep active trigger level visible on the axis (frozen while dragging to prevent 1.14x runaway feedback)
+        if store.scopeTrigger.enabled && !isDraggingTrigger && store.scopeTrigger.level.isFinite {
             if frame.resolvedUnit == "A" && hasI {
                 iMin = min(iMin, store.scopeTrigger.level)
                 iMax = max(iMax, store.scopeTrigger.level)
@@ -810,7 +815,7 @@ private struct ScopeBenchView: View {
         func pad(_ lo: Double, _ hi: Double) -> (Double, Double) {
             if !lo.isFinite || !hi.isFinite { return (-1, 1) }
             let span = hi - lo
-            let margin = span > 1e-12 ? span * 0.14 : max(abs(lo) * 0.25, 0.5)
+            let margin = span > 1e-12 ? span * 0.14 : (abs(lo) > 1e-12 ? abs(lo) * 0.25 : 0.5)
             return (lo - margin, hi + margin)
         }
         let (vpLo, vpHi) = pad(vMin, vMax)

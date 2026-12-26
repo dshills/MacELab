@@ -563,8 +563,9 @@ struct FunctionGeneratorBenchView: View {
 
     private func frequencyControlBlock(_ ch: FunctionGeneratorChannel, compact: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            let baseMaxHz: Double = (ch.sourceKind == .idealPulse) ? 10_000.0 : 1_000.0
-            let maxHz: Double = max(baseMaxHz, min(FunctionGeneratorEngine.maxLogFreqHz, ch.frequencyHz))
+            let baseMaxHz: Double = (ch.sourceKind == .idealPulse) ? FunctionGeneratorEngine.maxLogFreqHz : 1_000.0
+            let committedHz = activeChannel?.frequencyHz ?? ch.frequencyHz
+            let maxHz: Double = max(baseMaxHz, min(FunctionGeneratorEngine.maxLogFreqHz, committedHz))
             let maxNorm = FunctionGeneratorEngine.frequencyToNormalized(maxHz)
 
             HStack(spacing: 6) {
@@ -646,7 +647,8 @@ struct FunctionGeneratorBenchView: View {
                 liveSliderField(title: ch.sourceKind == .finitePulse ? "HIGH LEVEL" : "PEAK VOLTAGE", display: EngineeringFormat.value(amplitudeV, unit: "V"), value: $amplitudeV, range: 0.5...12.0, unmutesChannelID: ch.id)
                 liveSliderField(title: "DUTY CYCLE", display: "\(Int(dutyPercent.rounded()))%", value: $dutyPercent, range: 5...95)
                 if ch.sourceKind == .finitePulse && !compact {
-                    liveSliderField(title: "LOW LEVEL", display: EngineeringFormat.value(lowV, unit: "V"), value: $lowV, range: -12.0...max(-12.0, amplitudeV))
+                    let safeLowUpper = max(-11.9, amplitudeV.isFinite ? amplitudeV : 5.0)
+                    liveSliderField(title: "LOW LEVEL", display: EngineeringFormat.value(lowV, unit: "V"), value: $lowV, range: -12.0...safeLowUpper)
                 }
             }
 

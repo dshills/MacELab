@@ -47,7 +47,7 @@ struct PCBNavigatorSidebarView: View {
     }
 
     private var componentsByID: [String: ComponentModel] {
-        Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
+        store.pcbAnalysis.componentsByID
     }
 
     var body: some View {

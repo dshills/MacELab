@@ -124,8 +124,9 @@ enum OrderCSVImporter {
             return nil
         }
 
-        let mpnIdx = claimCol(["manufacture part number", "manufacturer part number", "mfr. no", "mfr part", "mpn", "part number"])
-        let lcscIdx = claimCol(["lcsc part #", "lcsc part", "lcsc"])
+        // Claim LCSC column first so "LCSC Part Number" is never stolen by the generic "part number" MPN fallback
+        let lcscIdx = claimCol(["lcsc part #", "lcsc part number", "lcsc part", "lcsc"])
+        let mpnIdx = claimCol(["manufacture part number", "manufacturer part number", "mfr.part", "mfr. no", "mfr part #", "mfr part", "mpn", "part number"])
         let qtyIdx = claimCol(["order qty", "quantity", "qty", "in bin"])
         let pkgIdx = claimCol(["package", "footprint", "case"])
         let mfgIdx = claimCol(["manufacturer", "mfr", "brand"])
@@ -140,7 +141,9 @@ enum OrderCSVImporter {
         var createdCustom = 0
         var totalAdded = 0
         var skipped = 0
+        let qtyRegex = try? NSRegularExpression(pattern: #"^(\d+(?:\.\d+)?)\s*(?:pcs?|ea|units?)?$"#, options: [.caseInsensitive])
 
+        binStore.performBatch {
         for dataRow in rows.dropFirst() {
             let mpn = mpnIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let lcsc = lcscIdx.flatMap { $0 < dataRow.count ? dataRow[$0] : nil }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -149,7 +152,7 @@ enum OrderCSVImporter {
             let parsedQty: Int? = {
                 if let direct = Int(qtyCleaned) { return direct }
                 if let dbl = Double(qtyCleaned), dbl.isFinite, dbl > 0 { return Int(dbl.rounded()) }
-                if let re = try? NSRegularExpression(pattern: #"^(\d+(?:\.\d+)?)\s*(?:pcs?|ea|units?)?$"#, options: [.caseInsensitive]),
+                if let re = qtyRegex,
                    let m = re.firstMatch(in: qtyCleaned, range: NSRange(qtyCleaned.startIndex..., in: qtyCleaned)),
                    let r = Range(m.range(at: 1), in: qtyCleaned),
                    let dbl = Double(qtyCleaned[r]), dbl.isFinite, dbl > 0 {
@@ -246,6 +249,7 @@ enum OrderCSVImporter {
             } else {
                 skipped += 1
             }
+        }
         }
 
         return OrderCSVImportSummary(

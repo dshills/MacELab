@@ -500,8 +500,8 @@ enum LabReportExporter {
         let yMinRaw: Double = {
             if isDB {
                 let useful = ys.filter { $0 > -290 }
-                let floorDB = max(yMaxRaw - 120.0, -120.0)
-                return max(floorDB, useful.min() ?? floorDB)
+                let floorDB = min(yMaxRaw - 6.0, max(yMaxRaw - 120.0, -120.0))
+                return min(yMaxRaw - 6.0, max(floorDB, useful.min() ?? floorDB))
             }
             return ys.min() ?? 0
         }()

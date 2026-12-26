@@ -114,14 +114,21 @@ final class EngineProcessManager: ObservableObject {
         process.terminationHandler = { [weak self] proc in
             Task { @MainActor [weak self] in
                 guard let self, !self.isShuttingDown, self.childProcess === proc else { return }
-                // Shared external host ("owned": false) intentionally exits 0 immediately after writing launch.json
-                if self.launchInfo?.owned == false && proc.terminationStatus == 0 {
+                // Shared external host ("owned": false) intentionally exits 0 immediately after writing launch.json,
+                // which may fire before the startup loop finishes reading launch.json.
+                if proc.terminationStatus == 0 && (self.launchInfo?.owned == false || self.inFlightStart != nil) {
                     self.childProcess = nil
                     return
                 }
                 self.childProcess = nil
                 self.isRunning = false
                 self.baseURL = nil
+                try? self.logHandle?.close()
+                self.logHandle = nil
+                if let dir = self.tempDir {
+                    try? FileManager.default.removeItem(at: dir)
+                    self.tempDir = nil
+                }
                 self.lastError = "Simulation engine exited unexpectedly (status \(proc.terminationStatus))."
                 self.statusMessage = "Engine stopped"
             }

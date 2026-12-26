@@ -54,9 +54,9 @@ final class WorkbenchTabManager: ObservableObject {
     }
 
     func bootstrapInitialTabIfNeeded() async {
-        let store = activeStore
-        if !store.isConnected && store.startupError == nil {
-            await store.bootstrap()
+        guard let initialStore = tabs.first?.store else { return }
+        if !initialStore.isConnected && initialStore.startupError == nil {
+            await initialStore.bootstrap()
         }
     }
 
@@ -313,9 +313,9 @@ final class WorkbenchTabManager: ObservableObject {
             target.store.pendingDiscardPrompt = (
                 title: "Close “\(target.store.documentTitle)”?",
                 message: "This tab has unsaved changes. A recovery copy is kept automatically, or you can save before closing.",
-                action: { [weak self] in
+                action: { [weak self, weak target] in
                     await MainActor.run {
-                        guard let self else { return }
+                        guard let self, let target else { return }
                         if self.tabs.count <= 1 {
                             Task {
                                 _ = await target.store.runCommand("project.clear", params: ["discard_changes": .bool(true)], toastMessage: "New blank circuit ready")

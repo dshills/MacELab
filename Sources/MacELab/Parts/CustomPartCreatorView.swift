@@ -353,6 +353,12 @@ enum DatasheetSpecExtractor {
                 RealPartPinMapping(pinNumber: 3, terminalName: "2", label: "2")
             ]
         case "diode", "schottky", "zener":
+            if package == .do41 {
+                return [
+                    RealPartPinMapping(pinNumber: 1, terminalName: "anode", label: "A (+)"),
+                    RealPartPinMapping(pinNumber: 2, terminalName: "cathode", label: "K (bar)")
+                ]
+            }
             return [
                 RealPartPinMapping(pinNumber: 1, terminalName: "cathode", label: "K (bar)"),
                 RealPartPinMapping(pinNumber: 2, terminalName: "anode", label: "A (+)")
@@ -382,7 +388,20 @@ enum DatasheetSpecExtractor {
                 RealPartPinMapping(pinNumber: 2, terminalName: "emitter", label: "E"),
                 RealPartPinMapping(pinNumber: 3, terminalName: "collector", label: "C")
             ]
-        case "nmos", "pmos", "njfet", "pjfet":
+        case "njfet", "pjfet":
+            if package == .sot23 {
+                return [
+                    RealPartPinMapping(pinNumber: 1, terminalName: "drain", label: "D"),
+                    RealPartPinMapping(pinNumber: 2, terminalName: "source", label: "S"),
+                    RealPartPinMapping(pinNumber: 3, terminalName: "gate", label: "G")
+                ]
+            }
+            return [
+                RealPartPinMapping(pinNumber: 1, terminalName: "drain", label: "D"),
+                RealPartPinMapping(pinNumber: 2, terminalName: "source", label: "S"),
+                RealPartPinMapping(pinNumber: 3, terminalName: "gate", label: "G")
+            ]
+        case "nmos", "pmos":
             if package == .dpak || package == .d2pak || package == .to220 {
                 return [
                     RealPartPinMapping(pinNumber: 1, terminalName: "gate", label: "G"),
@@ -395,7 +414,7 @@ enum DatasheetSpecExtractor {
                 RealPartPinMapping(pinNumber: 2, terminalName: "source", label: "S"),
                 RealPartPinMapping(pinNumber: 3, terminalName: "drain", label: "D")
             ]
-        case "ldo-regulator", "linear-regulator", "regulator":
+        case "ldo-regulator":
             if package == .sot223 || package == .dpak || package == .d2pak {
                 return [
                     RealPartPinMapping(pinNumber: 1, terminalName: "gnd", label: "GND/ADJ"),
@@ -406,6 +425,19 @@ enum DatasheetSpecExtractor {
             return [
                 RealPartPinMapping(pinNumber: 1, terminalName: "in", label: "VIN"),
                 RealPartPinMapping(pinNumber: 2, terminalName: "gnd", label: "GND"),
+                RealPartPinMapping(pinNumber: 3, terminalName: "out", label: "VOUT")
+            ]
+        case "linear-regulator", "regulator":
+            if package == .sot223 {
+                return [
+                    RealPartPinMapping(pinNumber: 1, terminalName: "gnd", label: "GND/ADJ"),
+                    RealPartPinMapping(pinNumber: 2, terminalName: "out", label: "VOUT (Tab)"),
+                    RealPartPinMapping(pinNumber: 3, terminalName: "in", label: "VIN")
+                ]
+            }
+            return [
+                RealPartPinMapping(pinNumber: 1, terminalName: "in", label: "VIN"),
+                RealPartPinMapping(pinNumber: 2, terminalName: "gnd", label: "GND (Tab)"),
                 RealPartPinMapping(pinNumber: 3, terminalName: "out", label: "VOUT")
             ]
         case "opamp":

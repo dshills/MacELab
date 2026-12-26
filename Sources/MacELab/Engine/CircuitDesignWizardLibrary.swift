@@ -42,11 +42,11 @@ extension CircuitDesignWizardEngine {
         let estEffPct = clamp(92.0 - (vin - vout) * 0.7 - (actualLoadMA / 500.0) * 4.0, 76.0, 93.0)
 
         var diags: [WizardDiagnosticBanner] = []
-        if vout >= vin - 1.0 {
+        if params.buckOutputV >= vin - 1.0 {
             diags.append(WizardDiagnosticBanner(
                 severity: .error,
                 title: "Buck converters can only step DOWN voltage",
-                detail: "Output (\(String(format: "%.1f V", vout))) must be at least 1.0 V below input (\(String(format: "%.1f V", vin)))."
+                detail: "Requested output (\(String(format: "%.1f V", params.buckOutputV))) must be at least 1.0 V below input (\(String(format: "%.1f V", vin)))."
             ))
         } else if rippleMV > 120 {
             diags.append(WizardDiagnosticBanner(

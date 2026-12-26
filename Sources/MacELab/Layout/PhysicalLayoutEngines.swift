@@ -2299,7 +2299,7 @@ enum ManufacturingExporter {
                 block += "\(fmtXY(pt.x, pt.y))D01*\n"
             }
             if layout.teardropsEnabled {
-                let tearAp = circleAp(max(tr.widthMM * 1.45, 0.55))
+                // Only emit IPC-6012 teardrops on endpoints that land on THT pads or vias (never fine-pitch SMD pads where wider fillets risk shorts)
                 let ends: [(PCBPointMM, PCBPointMM)] = [
                     (tr.points[0], tr.points[1]),
                     (tr.points[tr.points.count - 1], tr.points[tr.points.count - 2])
@@ -2307,7 +2307,25 @@ enum ManufacturingExporter {
                 for (e, adj) in ends {
                     let dx = adj.x - e.x, dy = adj.y - e.y
                     let len = hypot(dx, dy)
-                    if len > 0.45 {
+                    guard len > 0.45 else { continue }
+                    let maxSafeViaOrTHTDia: Double? = {
+                        if let via = layout.vias.first(where: { hypot($0.xMM - e.x, $0.yMM - e.y) <= 0.25 }) {
+                            return min(tr.widthMM * 1.35, via.outerMM)
+                        }
+                        for pl in layout.placements {
+                            guard let comp = compsByID[pl.componentID] else { continue }
+                            let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
+                            for pad in fp.pads where !pad.isSMD {
+                                let pp = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
+                                if hypot(pp.x - e.x, pp.y - e.y) <= 0.30 {
+                                    return min(tr.widthMM * 1.35, min(pad.padWidthMM, pad.padHeightMM) * 0.85)
+                                }
+                            }
+                        }
+                        return nil
+                    }()
+                    if let tearDia = maxSafeViaOrTHTDia, tearDia > tr.widthMM + 0.04 {
+                        let tearAp = circleAp(tearDia)
                         let t = min(0.35, 0.42 / len)
                         block += "\(tearAp)\n\(fmtXY(e.x, e.y))D02*\n\(fmtXY(e.x + dx * t, e.y + dy * t))D01*\n"
                     }

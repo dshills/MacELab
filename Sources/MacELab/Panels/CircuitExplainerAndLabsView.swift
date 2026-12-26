@@ -1339,8 +1339,14 @@ struct CircuitExplainerPopover: View {
         whatIfError = nil
         store.selectObject(exp.partID)
 
+        let targetGen = guards.generation
+        let targetExpID = exp.id
         Task {
-            defer { isRunningWhatIf = false }
+            defer {
+                if activeExperimentID == targetExpID {
+                    isRunningWhatIf = false
+                }
+            }
             do {
                 let res = try await client.compareChange(
                     part: exp.partID,
@@ -1348,11 +1354,13 @@ struct CircuitExplainerPopover: View {
                     probe: exp.probeID,
                     durationS: exp.durationS,
                     revision: guards.revision,
-                    generation: guards.generation
+                    generation: targetGen
                 )
+                guard store.snapshot?.document.generation == targetGen, activeExperimentID == targetExpID else { return }
                 whatIfResult = res
                 whatIfSummary = CircuitExplainerEngine.summarizeComparison(res)
             } catch {
+                guard store.snapshot?.document.generation == targetGen, activeExperimentID == targetExpID else { return }
                 whatIfError = error.localizedDescription
             }
         }

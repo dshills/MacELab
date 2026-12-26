@@ -920,12 +920,14 @@ struct CircuitDesignWizardSheet: View {
                 Text("3.3 V MCU").tag(3.3)
                 Text("5.0 V Arduino").tag(5.0)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
             Picker("Load Type", selection: $params.mosDriveMotor) {
                 Text("DC Motor + Flyback Diode").tag(true)
                 Text("Resistive Load").tag(false)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
             if !params.mosDriveMotor {
@@ -940,6 +942,7 @@ struct CircuitDesignWizardSheet: View {
                 Text("3.3 V Logic").tag(3.3)
                 Text("5.0 V Logic").tag(5.0)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
             sliderRow("Target Load Current", value: $params.bjtLoadMA, range: 5...150, step: 5, format: "%.0f mA")
@@ -966,6 +969,7 @@ struct CircuitDesignWizardSheet: View {
                 Text("Low-Pass (Smooth / Cut Noise)").tag(false)
                 Text("High-Pass (Block DC / Pass AC)").tag(true)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
             presetRow("Cutoff", [("60 Hz", 60.0), ("100 Hz", 100.0), ("1 kHz", 1000.0), ("10 kHz", 10_000.0)]) { params.rcCutoffHz = $0 }
@@ -990,6 +994,7 @@ struct CircuitDesignWizardSheet: View {
                 Text("Non-Inverting (+Gain, High-Z)").tag(false)
                 Text("Inverting (−Gain)").tag(true)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
             presetRow("Gain", [("2×", 2.0), ("5×", 5.0), ("10×", 10.0), ("20×", 20.0)]) { params.opTargetGain = $0 }
@@ -1009,6 +1014,7 @@ struct CircuitDesignWizardSheet: View {
                 Text("Full-Wave Bridge (4 Diodes)").tag(true)
                 Text("Half-Wave (1 Diode)").tag(false)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
             presetRow("AC Peak", [("6 Vpk", 6.0), ("9 Vpk", 9.0), ("12 Vpk", 12.0)]) { params.rectACPeakV = $0 }
@@ -1041,6 +1047,7 @@ struct CircuitDesignWizardSheet: View {
                 Text("Forward (+)").tag(true)
                 Text("Reverse (−)").tag(false)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
             sliderRow("PWM Throttle Speed", value: $params.hbDutyPercent, range: 20...95, step: 5, format: "%.0f%%")
@@ -1057,6 +1064,7 @@ struct CircuitDesignWizardSheet: View {
                 Text("3.3 V MCU").tag(3.3)
                 Text("5.0 V Logic").tag(5.0)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
             Toggle("Manual toggle switch (instead of 4 Hz test pulse)", isOn: $params.relayManualButton)

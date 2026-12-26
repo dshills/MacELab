@@ -627,6 +627,7 @@ struct SMDAssemblyGuideDrawer: View {
                         Text("Top (F.Cu)").tag(PCBBoardSide.front)
                         Text("Bottom (B.Cu)").tag(PCBBoardSide.back)
                     }
+                    .labelsHidden()
                     .pickerStyle(.segmented)
                     .controlSize(.small)
 

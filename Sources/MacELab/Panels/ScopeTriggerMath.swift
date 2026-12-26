@@ -62,25 +62,45 @@ enum ScopeTriggerEngine {
         var diffPts: [ScopePoint] = []
         diffPts.reserveCapacity(ptsA.count)
 
-        var bIdx = 0
-        for pA in ptsA {
-            let t = pA.timeS
-            guard t >= ptsB[0].timeS - 1e-12 && t <= ptsB[ptsB.count - 1].timeS + 1e-12 else { continue }
-            while bIdx + 1 < ptsB.count && ptsB[bIdx + 1].timeS < t {
-                bIdx += 1
+        // Fast-path exact index-aligned subtraction (preserves duplicate-timestamp step edges without spikes)
+        let indexAligned: Bool = {
+            guard ptsA.count == ptsB.count else { return false }
+            let n = ptsA.count
+            return abs(ptsA[0].timeS - ptsB[0].timeS) <= 1e-12
+                && abs(ptsA[n / 2].timeS - ptsB[n / 2].timeS) <= 1e-12
+                && abs(ptsA[n - 1].timeS - ptsB[n - 1].timeS) <= 1e-12
+        }()
+
+        if indexAligned {
+            for i in 0..<ptsA.count where abs(ptsA[i].timeS - ptsB[i].timeS) <= 1e-12 {
+                let diff = ptsA[i].value - ptsB[i].value
+                if diff.isFinite {
+                    diffPts.append(ScopePoint(timeS: ptsA[i].timeS, value: diff))
+                }
             }
-            let valB: Double
-            if bIdx + 1 < ptsB.count {
-                let p0 = ptsB[bIdx], p1 = ptsB[bIdx + 1]
-                let dt = p1.timeS - p0.timeS
-                let frac = dt > 1e-15 ? max(0, min(1, (t - p0.timeS) / dt)) : 0
-                valB = p0.value + (p1.value - p0.value) * frac
-            } else {
-                valB = ptsB[bIdx].value
-            }
-            let diff = pA.value - valB
-            if diff.isFinite {
-                diffPts.append(ScopePoint(timeS: t, value: diff))
+        } else {
+            var bIdx = 0
+            for i in 0..<ptsA.count {
+                let pA = ptsA[i]
+                let t = pA.timeS
+                guard t >= ptsB[0].timeS - 1e-12 && t <= ptsB[ptsB.count - 1].timeS + 1e-12 else { continue }
+                let isPostEdgeDuplicate = i > 0 && abs(ptsA[i - 1].timeS - t) <= 1e-15
+                while bIdx + 1 < ptsB.count && (isPostEdgeDuplicate ? ptsB[bIdx + 1].timeS <= t : ptsB[bIdx + 1].timeS < t) {
+                    bIdx += 1
+                }
+                let valB: Double
+                if bIdx + 1 < ptsB.count && !isPostEdgeDuplicate {
+                    let p0 = ptsB[bIdx], p1 = ptsB[bIdx + 1]
+                    let dt = p1.timeS - p0.timeS
+                    let frac = dt > 1e-15 ? max(0, min(1, (t - p0.timeS) / dt)) : 0
+                    valB = p0.value + (p1.value - p0.value) * frac
+                } else {
+                    valB = ptsB[bIdx].value
+                }
+                let diff = pA.value - valB
+                if diff.isFinite {
+                    diffPts.append(ScopePoint(timeS: t, value: diff))
+                }
             }
         }
 

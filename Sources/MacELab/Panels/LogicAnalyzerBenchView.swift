@@ -271,8 +271,8 @@ enum LogicAnalyzerEngine {
         times.append(tMax)
         times.sort()
 
-        // Deduplicate near-simultaneous bus transitions within 0.05% of window, always preserving exact tMax!
-        let eps = max(1e-12, (tMax - tMin) * 0.0005)
+        // Deduplicate near-simultaneous floating-point timestamps without collapsing narrow pulses or high-rate clocks
+        let eps = min(1e-9, max(1e-12, (tMax - tMin) * 1e-7))
         var uniqueTimes: [Double] = []
         for t in times {
             if let prev = uniqueTimes.last, abs(t - prev) <= eps { continue }
@@ -336,24 +336,19 @@ enum LogicAnalyzerEngine {
             }
         }
 
+        var busIdx = 0
         for t in dedup {
             var cols = [String(format: "%.9g", t)]
             for ch in channels {
                 cols.append(ch.state(at: t) ? "1" : "0")
             }
             if !bus.isEmpty {
-                let seg: LogicBusSegment? = {
-                    if t < bus[0].startS { return bus.first }
-                    for (idx, b) in bus.enumerated() {
-                        let isLast = (idx == bus.count - 1)
-                        if t >= b.startS && (isLast ? t <= b.endS : t < b.endS) {
-                            return b
-                        }
-                    }
-                    return bus.last
-                }()
-                cols.append(seg?.formatted(radix: .hex) ?? "")
-                cols.append(seg.map { "\($0.value)" } ?? "")
+                while busIdx + 1 < bus.count && t >= bus[busIdx].endS {
+                    busIdx += 1
+                }
+                let seg = bus[busIdx]
+                cols.append(seg.formatted(radix: .hex))
+                cols.append("\(seg.value)")
             }
             lines.append(cols.joined(separator: ","))
         }
@@ -407,23 +402,10 @@ struct LogicAnalyzerBenchView: View {
         (store.activeScope?.traces ?? []).filter { $0.probe.unit == "V" }
     }
 
-    private var channels: [LogicChannelResult] {
-        voltageTraces.map { LogicAnalyzerEngine.digitize(trace: $0, family: family) }
-    }
-
-    private var busChannels: [LogicChannelResult] {
-        channels.filter { !excludedFromBus.contains($0.id) }
-    }
-
-    private var busSegments: [LogicBusSegment] {
-        guard busEnabled, busChannels.count >= 2 else { return [] }
-        return LogicAnalyzerEngine.decodeParallelBus(channels: busChannels, lsbFirst: lsbFirst)
-    }
-
-    private var timeDomain: (tMin: Double, tMax: Double) {
+    private func computeTimeDomain(for chList: [LogicChannelResult]) -> (tMin: Double, tMax: Double) {
         var lo = Double.infinity
         var hi = -Double.infinity
-        for ch in channels {
+        for ch in chList {
             if let s = ch.segments.first?.startS { lo = min(lo, s) }
             if let e = ch.segments.last?.endS { hi = max(hi, e) }
         }
@@ -432,9 +414,12 @@ struct LogicAnalyzerBenchView: View {
     }
 
     var body: some View {
-        let chList = channels
-        let busList = busSegments
-        let dom = timeDomain
+        let chList = voltageTraces.map { LogicAnalyzerEngine.digitize(trace: $0, family: family) }
+        let activeBusChannels = chList.filter { !excludedFromBus.contains($0.id) }
+        let busList: [LogicBusSegment] = (busEnabled && activeBusChannels.count >= 2)
+            ? LogicAnalyzerEngine.decodeParallelBus(channels: activeBusChannels, lsbFirst: lsbFirst)
+            : []
+        let dom = computeTimeDomain(for: chList)
 
         VStack(spacing: 0) {
             // Compact Logic Analyzer Control Bar
@@ -526,11 +511,11 @@ struct LogicAnalyzerBenchView: View {
                         ForEach(Array(chList.enumerated()), id: \.element.id) { idx, ch in
                             let color = palette.traceColors[idx % palette.traceColors.count]
                             let inBus = !excludedFromBus.contains(ch.id)
-                            channelRailRow(index: idx, channel: ch, color: color, inBus: inBus)
+                            channelRailRow(index: idx, channel: ch, totalChannelCount: chList.count, color: color, inBus: inBus)
                         }
                         if !busList.isEmpty {
                             let firstBusIdx = chList.firstIndex(where: { !excludedFromBus.contains($0.id) }) ?? 0
-                            busRailRow(bitCount: min(8, busChannels.count), firstChannelIndex: firstBusIdx, bus: busList, dom: dom)
+                            busRailRow(bitCount: min(8, activeBusChannels.count), firstChannelIndex: firstBusIdx, bus: busList, dom: dom)
                         }
                     }
                     .frame(width: 196)
@@ -579,7 +564,7 @@ struct LogicAnalyzerBenchView: View {
         }
     }
 
-    private func channelRailRow(index: Int, channel: LogicChannelResult, color: Color, inBus: Bool) -> some View {
+    private func channelRailRow(index: Int, channel: LogicChannelResult, totalChannelCount: Int, color: Color, inBus: Bool) -> some View {
         HStack(spacing: 6) {
             RoundedRectangle(cornerRadius: 2)
                 .fill(color)
@@ -633,7 +618,7 @@ struct LogicAnalyzerBenchView: View {
                 .background((channel.currentHigh ? color : Color.white.opacity(0.08)).opacity(channel.currentHigh ? 0.28 : 1), in: RoundedRectangle(cornerRadius: 4))
                 .foregroundStyle(channel.currentHigh ? color : palette.instrumentMuted)
 
-            if busEnabled && channels.count >= 2 {
+            if busEnabled && totalChannelCount >= 2 {
                 Button {
                     if excludedFromBus.contains(channel.id) {
                         excludedFromBus.remove(channel.id)

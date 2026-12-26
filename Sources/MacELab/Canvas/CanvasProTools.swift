@@ -208,24 +208,27 @@ struct PartTelemetryBadge: Equatable {
             }
         }
 
-        // Fallback to live wire display values on wires touching this component
+        // Fallback to live wire display values keyed by exact terminal ref (prevents T-branch same-pin 0V collision)
         if voltageVal == nil || currentVal == nil, let displayWires = snap.display?.wires {
-            var pinVoltages: [Double] = []
+            let prefix = "\(part.id)."
+            var pinVoltages: [String: Double] = [:]
             for w in displayWires {
-                let touches = (w.from?.hasPrefix("\(part.id).") == true) || (w.to?.hasPrefix("\(part.id).") == true)
-                guard touches else { continue }
+                var matchedPin: String?
+                if let f = w.from, f.hasPrefix(prefix) { matchedPin = f }
+                else if let t = w.to, t.hasPrefix(prefix) { matchedPin = t }
+                guard let pin = matchedPin else { continue }
                 if let v = w.voltage, v.isFinite {
-                    pinVoltages.append(v)
+                    pinVoltages[pin] = v
                 }
                 if currentVal == nil, let curr = w.current, curr.isFinite {
                     currentVal = curr
                 }
             }
             if voltageVal == nil, !pinVoltages.isEmpty {
-                if pinVoltages.count >= 2, let lo = pinVoltages.min(), let hi = pinVoltages.max() {
+                if pinVoltages.count >= 2, let lo = pinVoltages.values.min(), let hi = pinVoltages.values.max() {
                     voltageVal = hi - lo
-                } else {
-                    voltageVal = pinVoltages[0]
+                } else if let first = pinVoltages.values.first {
+                    voltageVal = first
                 }
             }
         }

@@ -90,7 +90,8 @@ enum SVGPathParser {
                 }
             }
             let str = String(chars[start..<i])
-            return Double(str)
+            guard let value = Double(str), value.isFinite else { return nil }
+            return value
         }
 
         func readFlag() -> Bool? {

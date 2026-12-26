@@ -1360,13 +1360,12 @@ struct PCBLayoutCanvasView: View {
 
                 if store.dmmEnabled {
                     if let pad = hitTestPad(at: endMM) {
-                        let compID = hitTestFootprint(at: endMM)?.componentID ?? "PAD"
-                        let term = pad.netID.flatMap { netInfo.netToTerminals[$0]?.first(where: { $0.hasPrefix("\(compID).") }) }
+                        let termRef = "\(pad.componentID).\(pad.terminalName)"
                         store.placeDMMProbe(DMMProbeTarget(
-                            source: .pcbPad(componentID: compID, terminal: term ?? "", ptMM: pad.point),
-                            label: term ?? pad.netID ?? compID,
+                            source: .pcbPad(componentID: pad.componentID, terminal: termRef, ptMM: pad.point),
+                            label: termRef,
                             netID: pad.netID,
-                            terminalRef: term,
+                            terminalRef: termRef,
                             breadboardStripID: nil
                         ))
                         return
@@ -1498,11 +1497,11 @@ struct PCBLayoutCanvasView: View {
         return nil
     }
 
-    private func hitTestPad(at ptMM: PCBPointMM, radiusMM: Double = 1.9) -> (point: PCBPointMM, netID: String?)? {
+    private func hitTestPad(at ptMM: PCBPointMM, radiusMM: Double = 1.9) -> (componentID: String, terminalName: String, point: PCBPointMM, netID: String?)? {
         let analysis = store.pcbAnalysis
         let compsByID = analysis.componentsByID
         let info = analysis.netInfo
-        var best: (point: PCBPointMM, netID: String?, dist: Double)?
+        var best: (componentID: String, terminalName: String, point: PCBPointMM, netID: String?, dist: Double)?
         for pl in store.pcbLayout.placements {
             guard let comp = compsByID[pl.componentID] else { continue }
             let fp = PhysicalFootprintLibrary.footprint(for: comp, placement: pl)
@@ -1510,11 +1509,11 @@ struct PCBLayoutCanvasView: View {
                 let p = PhysicalNetlistHelper.padWorldPosition(pad: pad, placement: pl)
                 let d = hypot(ptMM.x - p.x, ptMM.y - p.y)
                 if d <= radiusMM && (best == nil || d < best!.dist) {
-                    best = (p, info.terminalToNet["\(pl.componentID).\(pad.terminalName)"], d)
+                    best = (pl.componentID, pad.terminalName, p, info.terminalToNet["\(pl.componentID).\(pad.terminalName)"], d)
                 }
             }
         }
-        return best.map { ($0.point, $0.netID) }
+        return best.map { ($0.componentID, $0.terminalName, $0.point, $0.netID) }
     }
 
     private func hitTestTrace(at ptMM: PCBPointMM) -> PCBTrace? {

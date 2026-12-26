@@ -161,13 +161,13 @@ struct MainWorkbenchView: View {
                         .onHover { hovering in
                             if hovering != isHoveringInstrumentSplitter {
                                 isHoveringInstrumentSplitter = hovering
-                                if hovering { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+                                if hovering { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
                             }
                         }
                         .onDisappear {
                             if isHoveringInstrumentSplitter {
                                 isHoveringInstrumentSplitter = false
-                                NSCursor.pop()
+                                NSCursor.arrow.set()
                             }
                         }
                         .gesture(
@@ -262,13 +262,13 @@ struct MainWorkbenchView: View {
                     .onHover { hovering in
                         if hovering != isHoveringSplitDivider {
                             isHoveringSplitDivider = hovering
-                            if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                            if hovering { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
                         }
                     }
                     .onDisappear {
                         if isHoveringSplitDivider {
                             isHoveringSplitDivider = false
-                            NSCursor.pop()
+                            NSCursor.arrow.set()
                         }
                     }
                     .onTapGesture(count: 2) {
@@ -948,7 +948,7 @@ struct MainWorkbenchView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help("Toggle bottom Scope & Instruments bay (⌘3)")
+            .help("Toggle bottom Scope & Instruments bay (⌥⌘3)")
 
             Button {
                 store.activeModal = .diagnosticReport
@@ -1172,7 +1172,7 @@ struct MainWorkbenchView: View {
 /// Captures single-key workbench shortcuts (V, W, H, F, R, Space, Backspace, Esc, Arrows)
 /// ONLY when no text input field is currently focused.
 private struct KeyboardShortcutCatcher: NSViewRepresentable {
-    @ObservedObject var store: WorkbenchStore
+    let store: WorkbenchStore
 
     func makeNSView(context: Context) -> KeyView {
         let v = KeyView()

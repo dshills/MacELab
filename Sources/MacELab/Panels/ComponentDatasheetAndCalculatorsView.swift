@@ -59,53 +59,66 @@ enum ComponentSafetyAdvisor {
         var absV = vReading.flatMap { $0.isFinite ? abs($0) : nil }
         var absI = iReading.flatMap { $0.isFinite ? abs($0) : nil }
 
-        // Fallback to scope traces or live display wires if inspection readings are unavailable
+        // Fallback to scope traces or live display wires if inspection readings are unavailable (zero-alloc scans)
         if let traces = snapshot?.scope?.traces {
+            @inline(__always)
+            func maxAbsFinite(_ pts: [ScopePoint]) -> Double? {
+                var best: Double?
+                for pt in pts where pt.value.isFinite {
+                    let a = abs(pt.value)
+                    if best == nil || a > best! { best = a }
+                }
+                return best
+            }
             if absV == nil, let tr = traces.first(where: { $0.probe.id == "v:\(comp.id)" }) {
-                let vals = tr.points.map(\.value).filter(\.isFinite)
-                if let mx = vals.map(abs).max() { absV = mx }
+                absV = maxAbsFinite(tr.points)
             }
             if absI == nil {
                 for pid in preferredCurrentProbes {
-                    if let tr = traces.first(where: { $0.probe.id == pid }) {
-                        let vals = tr.points.map(\.value).filter(\.isFinite)
-                        if let mx = vals.map(abs).max() { absI = mx; break }
+                    if let tr = traces.first(where: { $0.probe.id == pid }), let mx = maxAbsFinite(tr.points) {
+                        absI = mx
+                        break
                     }
                 }
             }
             if absI == nil {
-                let pinTraces = traces.filter { $0.probe.id.hasPrefix("i:\(comp.id).") }
-                let mx = pinTraces.flatMap { $0.points.map(\.value).filter(\.isFinite).map(abs) }.max()
-                if let mx { absI = mx }
+                let prefix = "i:\(comp.id)."
+                var mx: Double?
+                for tr in traces where tr.probe.id.hasPrefix(prefix) {
+                    if let m = maxAbsFinite(tr.points), (mx == nil || m > mx!) { mx = m }
+                }
+                absI = mx
             }
         }
         if absI == nil || absV == nil {
-            var termV: [Double] = []
+            let prefix = "\(comp.id)."
+            var termV: [String: Double] = [:]
             var maxWireI: Double = 0
             for w in snapshot?.display?.wires ?? [] {
-                let hitsFrom = w.from?.hasPrefix("\(comp.id).") == true
-                let hitsTo = w.to?.hasPrefix("\(comp.id).") == true
-                if hitsFrom || hitsTo {
-                    if let v = w.voltage, v.isFinite { termV.append(v) }
+                var matchedPin: String?
+                if let f = w.from, f.hasPrefix(prefix) { matchedPin = f }
+                else if let t = w.to, t.hasPrefix(prefix) { matchedPin = t }
+                if let pin = matchedPin {
+                    if let v = w.voltage, v.isFinite { termV[pin] = v }
                     if let c = w.current, c.isFinite { maxWireI = max(maxWireI, abs(c)) }
                 }
             }
-            if absV == nil, termV.count >= 2, let lo = termV.min(), let hi = termV.max() {
+            if absV == nil, termV.count >= 2, let lo = termV.values.min(), let hi = termV.values.max() {
                 absV = abs(hi - lo)
             }
             if absI == nil, maxWireI > 0 {
                 absI = maxWireI
             }
         }
-        if absI == nil, let dc = snapshot?.result, dc.stale != true, dc.ledID == comp.id, let c = dc.currentA {
+        if absI == nil, let dc = snapshot?.result, dc.stale != true, dc.ledID == comp.id, let c = dc.currentA, c.isFinite {
             absI = abs(c)
         }
-        var watts = netInfo.componentPowerW[comp.id]
-        if watts == nil, let v = absV, let i = absI {
+        var watts = netInfo.componentPowerW[comp.id].flatMap { $0.isFinite ? $0 : nil }
+        if watts == nil, let v = absV, let i = absI, (v * i).isFinite {
             watts = v * i
         } else if watts == nil, comp.kind == "resistor", let r = comp.value, r > 0 {
-            if let i = absI { watts = i * i * r }
-            else if let v = absV { watts = (v * v) / r }
+            if let i = absI, (i * i * r).isFinite { watts = i * i * r }
+            else if let v = absV, ((v * v) / r).isFinite { watts = (v * v) / r }
         }
 
         var metrics: [SafetyGaugeMetric] = []
@@ -152,12 +165,14 @@ enum ComponentSafetyAdvisor {
                 ))
             }
 
-            let tempRiseC: Double? = (rp.ratings.rthJA != nil && p > 1e-4) ? p * rp.ratings.rthJA! : nil
+            let rawTempRise: Double? = (rp.ratings.rthJA != nil && p > 1e-4) ? p * rp.ratings.rthJA! : nil
+            let tempRiseC: Double? = rawTempRise.flatMap { $0.isFinite ? min(max($0, -1000.0), 10_000.0) : nil }
+            let safeRthJA = Int(min(max(rp.ratings.rthJA ?? 0, 0), 10_000).rounded())
             if metrics.contains(where: { $0.severity == "overload" }) {
                 advice = "\(rp.mpn) (\(rp.packageCode.rawValue)) exceeds its datasheet absolute max rating! Swap to a higher-rated SMD package (e.g. 1206/2512 or DPAK)."
             } else if metrics.contains(where: { $0.severity == "caution" }) {
                 if let dt = tempRiseC {
-                    advice = "\(rp.mpn) is running warm (est. +\(Int(dt.rounded())) °C above ambient via RθJA \(Int(rp.ratings.rthJA ?? 0)) °C/W). Consider stepping up package size."
+                    advice = "\(rp.mpn) is running warm (est. +\(Int(dt.rounded())) °C above ambient via RθJA \(safeRthJA) °C/W). Consider stepping up package size."
                 } else {
                     advice = "\(rp.mpn) is near its datasheet ceiling — verify derating margin."
                 }

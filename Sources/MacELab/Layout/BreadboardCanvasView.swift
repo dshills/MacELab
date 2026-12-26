@@ -124,9 +124,15 @@ struct BreadboardCanvasView: View {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let pt):
-                            hoverPoint = pt
-                            hoveredHole = geom.hitTestHole(at: pt)
-                            hoveredJumperID = hoveredHole == nil ? hitTestJumper(at: pt, geom: geom) : nil
+                            let nextHole = geom.hitTestHole(at: pt)
+                            let nextJumper = nextHole == nil ? hitTestJumper(at: pt, geom: geom) : nil
+                            hoveredHole = nextHole
+                            hoveredJumperID = nextJumper
+                            if nextHole != nil || nextJumper != nil || (wireMode && wireStartHole != nil) {
+                                hoverPoint = pt
+                            } else if hoverPoint != nil {
+                                hoverPoint = nil
+                            }
                         case .ended:
                             hoverPoint = nil
                             hoveredHole = nil
@@ -1347,12 +1353,14 @@ struct BreadboardCanvasView: View {
         var darkHoles = Path()
         var rimHoles = Path()
         let baseHalf: CGFloat = 0.19
+        let tiltYScale = max(0.55, CGFloat(geom.cosTilt))
 
         @inline(__always)
         func addHole(bx: CGFloat, by: CGFloat) {
             let sp = geom.project(bx: bx, by: by, bz: 0)
             let s = max(1.6, baseHalf * geom.localPitch(atBoardY: by))
-            let r = CGRect(x: sp.x - s, y: sp.y - s * max(0.55, CGFloat(cos(tiltDeg * .pi / 180.0))), width: s * 2, height: s * 2 * max(0.55, CGFloat(cos(tiltDeg * .pi / 180.0))))
+            let sy = s * tiltYScale
+            let r = CGRect(x: sp.x - s, y: sp.y - sy, width: s * 2, height: sy * 2)
             darkHoles.addRect(r)
             rimHoles.addRect(r.insetBy(dx: -0.7, dy: -0.7))
         }

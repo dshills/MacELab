@@ -129,10 +129,21 @@ struct SchematicCanvasView: View {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let loc):
-                            hoverScreenPoint = loc
                             let world = screenToWorld(loc, size: geo.size)
-                            hoverWorldPoint = world
                             updateHoverTargets(world: world)
+                            let isPlacing: Bool = { if case .place = store.activeTool { return true }; return false }()
+                            let needsWorldOverlay = store.wireStartPin != nil || isPlacing
+                            let needsHoverPill = hoveredPartID != nil || hoveredWireID != nil
+                            if needsWorldOverlay {
+                                hoverWorldPoint = world
+                            } else if hoverWorldPoint != nil {
+                                hoverWorldPoint = nil
+                            }
+                            if needsHoverPill {
+                                hoverScreenPoint = loc
+                            } else if hoverScreenPoint != nil {
+                                hoverScreenPoint = nil
+                            }
                         case .ended:
                             hoverScreenPoint = nil
                             hoverWorldPoint = nil
@@ -1699,7 +1710,20 @@ struct SchematicCanvasView: View {
     }
 
     private func handleDoubleClick() {
-        guard let world = hoverWorldPoint else { return }
+        let world: CGPoint? = {
+            if let hw = hoverWorldPoint { return hw }
+            if let sp = hoverScreenPoint { return screenToWorld(sp, size: canvasSize) }
+            if let selID = store.snapshot?.selected,
+               let sp = store.scene?.parts.first(where: { $0.id == selID }) {
+                return CGPoint(x: sp.position.x, y: sp.position.y)
+            }
+            return nil
+        }()
+        guard let world else {
+            inlineEditorPartID = nil
+            fitToCircuit(size: canvasSize)
+            return
+        }
         if let part = hitTestPart(world: world) {
             if part.kind == "switch" || part.kind == "pushbutton" || part.kind == "bouncing-pushbutton" {
                 // Single-click on selected switch/button already owns toggling; avoid double-toggle race
@@ -1716,48 +1740,53 @@ struct SchematicCanvasView: View {
     // MARK: - Vector Drawing Pipeline
 
     private func drawGrid(in context: inout GraphicsContext, size: CGSize) {
-        let minorStepWorld: CGFloat = zoom < 0.45 ? 40 : 20
-        let majorStepWorld: CGFloat = 100
+        // Scale grid step adaptively so dot spacing never drops below ~16pt on screen (avoids 25k-rect storms when zoomed out)
+        var minorStepWorld: CGFloat = 20
+        while minorStepWorld * zoom < 16 {
+            minorStepWorld *= 2
+        }
+        let majorStepWorld: CGFloat = max(100, minorStepWorld * 5)
 
         let topLeft = screenToWorld(.zero, size: size)
-        let bottomRight = screenToWorld(CGPoint(x: size.width, y: size.height), size: size)
 
         // Subtle major architectural lines
         let startMajorX = floor(topLeft.x / majorStepWorld) * majorStepWorld
         let startMajorY = floor(topLeft.y / majorStepWorld) * majorStepWorld
+        let majorScreenStep = majorStepWorld * zoom
         var majorPath = Path()
-        var mx = startMajorX
-        while mx <= bottomRight.x {
-            let sx = worldToScreen(CGPoint(x: mx, y: 0), size: size).x
-            majorPath.move(to: CGPoint(x: sx, y: 0))
-            majorPath.addLine(to: CGPoint(x: sx, y: size.height))
-            mx += majorStepWorld
+        var sxMajor = worldToScreen(CGPoint(x: startMajorX, y: 0), size: size).x
+        while sxMajor <= size.width + 1 {
+            majorPath.move(to: CGPoint(x: sxMajor, y: 0))
+            majorPath.addLine(to: CGPoint(x: sxMajor, y: size.height))
+            sxMajor += majorScreenStep
         }
-        var my = startMajorY
-        while my <= bottomRight.y {
-            let sy = worldToScreen(CGPoint(x: 0, y: my), size: size).y
-            majorPath.move(to: CGPoint(x: 0, y: sy))
-            majorPath.addLine(to: CGPoint(x: size.width, y: sy))
-            my += majorStepWorld
+        var syMajor = worldToScreen(CGPoint(x: 0, y: startMajorY), size: size).y
+        while syMajor <= size.height + 1 {
+            majorPath.move(to: CGPoint(x: 0, y: syMajor))
+            majorPath.addLine(to: CGPoint(x: size.width, y: syMajor))
+            syMajor += majorScreenStep
         }
         context.stroke(majorPath, with: .color(palette.canvasGridMajor), lineWidth: 1)
 
-        // Precision dot grid (lightweight axis-aligned pixel rects for 5x faster CG rasterization at 60fps)
+        // Precision dot grid (step directly in screen space for O(1) inner loop)
         let startX = floor(topLeft.x / minorStepWorld) * minorStepWorld
         let startY = floor(topLeft.y / minorStepWorld) * minorStepWorld
+        let minorScreenStep = minorStepWorld * zoom
+        let firstSX = worldToScreen(CGPoint(x: startX, y: 0), size: size).x
+        let firstSY = worldToScreen(CGPoint(x: 0, y: startY), size: size).y
         var dotPath = Path()
         let r: CGFloat = zoom > 1.2 ? 1.15 : 0.9
         let d = r * 2
-        var wx = startX
-        while wx <= bottomRight.x {
-            let sx = worldToScreen(CGPoint(x: wx, y: 0), size: size).x - r
-            var wy = startY
-            while wy <= bottomRight.y {
-                let sy = worldToScreen(CGPoint(x: 0, y: wy), size: size).y - r
+        var sx = firstSX - r
+        let maxSX = size.width + r
+        let maxSY = size.height + r
+        while sx <= maxSX {
+            var sy = firstSY - r
+            while sy <= maxSY {
                 dotPath.addRect(CGRect(x: sx, y: sy, width: d, height: d))
-                wy += minorStepWorld
+                sy += minorScreenStep
             }
-            wx += minorStepWorld
+            sx += minorScreenStep
         }
         context.fill(dotPath, with: .color(palette.canvasGridDot))
     }
@@ -1878,7 +1907,7 @@ struct SchematicCanvasView: View {
         if let animTime = animationTime,
            let wires = store.scene?.wires,
            let displayWires = store.snapshot?.display?.wires {
-            let byID = Dictionary(uniqueKeysWithValues: displayWires.map { ($0.id, $0) })
+            let byID = Dictionary(displayWires.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             let electronFlip: Double = (prefs.direction == "electron") ? -1.0 : 1.0
 
             for wire in wires where wire.connected && wire.points.count >= 2 {
@@ -1886,14 +1915,10 @@ struct SchematicCanvasView: View {
                 let signedI = rawCurrent * electronFlip
                 let absI = abs(signedI)
 
-                var segLengths: [Double] = []
-                segLengths.reserveCapacity(wire.points.count - 1)
                 var totalLen = 0.0
                 for i in 0..<(wire.points.count - 1) {
                     let a = wire.points[i], b = wire.points[i + 1]
-                    let l = hypot(b.x - a.x, b.y - a.y)
-                    segLengths.append(l)
-                    totalLen += l
+                    totalLen += hypot(b.x - a.x, b.y - a.y)
                 }
                 guard totalLen > 12 else { continue }
 
@@ -1902,13 +1927,31 @@ struct SchematicCanvasView: View {
                 let rawOffset = (animTime * speedWorldPerSec).truncatingRemainder(dividingBy: spacingWorld)
                 let phase = signedI >= 0 ? rawOffset : (spacingWorld - rawOffset)
 
+                // Single monotonic segment walk (O(segments + chevrons), zero array allocations per wire)
                 var dist = phase
-                while dist < totalLen {
-                    if let sample = samplePolyline(points: wire.points, segLengths: segLengths, atDistance: dist) {
-                        let angle = signedI >= 0 ? sample.angle : (sample.angle + .pi)
-                        appendChevron(worldPt: sample.point, angle: angle, glow: true)
+                var segIdx = 0
+                var segStartDist = 0.0
+                let lastSeg = wire.points.count - 2
+                while dist < totalLen && segIdx <= lastSeg {
+                    let a = wire.points[segIdx], b = wire.points[segIdx + 1]
+                    let segLen = hypot(b.x - a.x, b.y - a.y)
+                    if segLen < 1e-6 {
+                        segIdx += 1
+                        continue
                     }
-                    dist += spacingWorld
+                    let segEndDist = segStartDist + segLen
+                    if dist <= segEndDist {
+                        let baseAngle = atan2(b.y - a.y, b.x - a.x)
+                        let angle = signedI >= 0 ? baseAngle : (baseAngle + .pi)
+                        while dist <= segEndDist && dist < totalLen {
+                            let t = (dist - segStartDist) / segLen
+                            let pt = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+                            appendChevron(worldPt: pt, angle: angle, glow: true)
+                            dist += spacingWorld
+                        }
+                    }
+                    segStartDist = segEndDist
+                    segIdx += 1
                 }
             }
         } else if let markers = store.scene?.markers, !markers.isEmpty {
@@ -2499,17 +2542,22 @@ struct ScrollWheelZoomPanCatcher: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if window != nil && monitor == nil {
-                monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .rightMouseDown]) { [weak self] event in
-                    guard let self, let win = self.window, event.window === win else { return event }
+                monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .rightMouseDown, .leftMouseDown]) { [weak self] event in
+                    guard let self, let win = self.window, event.window === win, !self.isHiddenOrHasHiddenAncestor else { return event }
                     let local = self.convert(event.locationInWindow, from: nil)
-                    guard self.bounds.contains(local) else { return event }
+                    guard self.visibleRect.contains(local) else { return event }
                     let swiftUIPoint = CGPoint(x: local.x, y: self.bounds.height - local.y)
 
-                    if event.type == .rightMouseDown {
+                    if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
                         self.onRightClick?(swiftUIPoint)
                         return event
                     }
                     if event.type == .scrollWheel {
+                        // Do not hijack scroll events when pointer is over an NSScrollView / floating popover above the canvas
+                        if let hit = win.contentView?.hitTest(event.locationInWindow),
+                           hit !== self, !hit.isDescendant(of: self), hit.enclosingScrollView != nil {
+                            return event
+                        }
                         let isZoom = event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option) || !event.hasPreciseScrollingDeltas
                         let dx = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.scrollingDeltaX * 10
                         let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
@@ -2537,14 +2585,18 @@ struct LearningGuideOverlay: View {
     let palette: StudioPalette
 
     var body: some View {
-        let step = lesson.steps[min(store.activeLessonStep, lesson.steps.count - 1)]
+        if lesson.steps.isEmpty {
+            EmptyView()
+        } else {
+        let clampedIndex = max(0, min(store.activeLessonStep, lesson.steps.count - 1))
+        let step = lesson.steps[clampedIndex]
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label(lesson.title, systemImage: lesson.icon)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.accent)
                 Spacer()
-                Text("Step \(store.activeLessonStep + 1) of \(lesson.steps.count)")
+                Text("Step \(clampedIndex + 1) of \(lesson.steps.count)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
                 Button {
@@ -2589,5 +2641,6 @@ struct LearningGuideOverlay: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.accent.opacity(0.45), lineWidth: 1))
         .shadow(color: .black.opacity(0.24), radius: 14, y: 6)
+        }
     }
 }

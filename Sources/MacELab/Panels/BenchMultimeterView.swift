@@ -109,20 +109,12 @@ enum BenchMultimeterEngine {
                     if let t = w.to { termVoltage[t] = v }
                 }
                 if let c = w.current, c.isFinite {
-                    // Preserve signed branch current direction (keep largest magnitude per terminal)
+                    // Sum signed branch currents per terminal per KCL (+ leaving via `from`, - entering via `to`)
                     if let f = w.from {
-                        if let cur = termCurrent[f] {
-                            if abs(c) > abs(cur) { termCurrent[f] = c }
-                        } else {
-                            termCurrent[f] = c
-                        }
+                        termCurrent[f, default: 0] += c
                     }
                     if let t = w.to {
-                        if let cur = termCurrent[t] {
-                            if abs(c) > abs(cur) { termCurrent[t] = -c }
-                        } else {
-                            termCurrent[t] = -c
-                        }
+                        termCurrent[t, default: 0] -= c
                     }
                 }
             }
@@ -220,12 +212,14 @@ enum BenchMultimeterEngine {
         var compSummary: String?
         var scopeRMS: Double?
         var scopePkPk: Double?
+        let needsACStats = (mode == .voltsAC)
         if let rRef = red.terminalRef, let bRef = effectiveBlack.terminalRef, rRef != bRef {
             let rComp = String(rRef.split(separator: ".").first ?? "")
             let bComp = String(bRef.split(separator: ".").first ?? "")
             if !rComp.isEmpty && rComp == bComp {
-                // Only accept a scope trace whose actual (positive, reference) terminals or nets match the two probed pins!
-                if let tr = snapshot?.scope?.traces?.first(where: { tr in
+                // Only accept a voltage scope trace whose (positive, reference) terminals or nets match the two probed pins
+                if needsACStats, let tr = snapshot?.scope?.traces?.first(where: { tr in
+                    guard tr.probe.unit == "V" else { return false }
                     let pPos = tr.probe.positive
                     let pRef = tr.probe.reference
                     let exactPair = (pPos == rRef && pRef == bRef) || (pPos == bRef && pRef == rRef)
@@ -249,10 +243,11 @@ enum BenchMultimeterEngine {
                 }
             }
         }
-        // Fallback AC RMS/Pk-Pk only when Black is on GND and Red matches a node-to-ground trace (by exact terminal OR shared net)
+        // Fallback AC RMS/Pk-Pk only in V AC mode when Black is on GND and Red matches a voltage node-to-ground trace
         let blackIsOnGround = effectiveBlack.isGround || (blkNet != nil && blkNet == netInfo.groundNetID)
-        if scopeRMS == nil, !continuous, blackIsOnGround {
+        if needsACStats, scopeRMS == nil, !continuous, blackIsOnGround {
             if let tr = snapshot?.scope?.traces?.first(where: { tr in
+                guard tr.probe.unit == "V" else { return false }
                 let refIsGnd = tr.probe.reference == nil || tr.probe.reference == "GND" || tr.probe.reference == "ground"
                     || tr.probe.reference.flatMap({ netInfo.terminalToNet[$0] }) == netInfo.groundNetID
                 guard refIsGnd else { return false }

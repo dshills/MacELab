@@ -3931,4 +3931,88 @@ final class MacELabTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testDeepAuditBugAndOptimizationRegressions() {
+        // 1. Differential Scope Math (A - A) must NOT inject full-scale spikes on duplicate-timestamp step edges
+        let stepPts: [ScopePoint] = [
+            ScopePoint(timeS: 0.0, value: 0.0),
+            ScopePoint(timeS: 0.001, value: 0.0),
+            ScopePoint(timeS: 0.001, value: 5.0),
+            ScopePoint(timeS: 0.002, value: 5.0),
+            ScopePoint(timeS: 0.002, value: 0.0),
+            ScopePoint(timeS: 0.003, value: 0.0)
+        ]
+        let probeA = ProbeSpec(id: "v:A", label: "A", unit: "V", positive: "A.1", reference: "GND")
+        let probeB = ProbeSpec(id: "v:B", label: "B", unit: "V", positive: "B.1", reference: "GND")
+        let traceA = ScopeTrace(probe: probeA, points: stepPts)
+        let traceB = ScopeTrace(probe: probeB, points: stepPts)
+        let mathCfg = ScopeMathConfig(enabled: true, probeAID: "v:A", probeBID: "v:B")
+        let diff = ScopeTriggerEngine.computeDifferentialTrace(traces: [traceA, traceB], config: mathCfg)
+        XCTAssertNotNil(diff)
+        XCTAssertEqual(diff?.stats.vpp ?? -1, 0.0, accuracy: 1e-9, "Identical step traces must subtract to 0 Vpp with no edge glitch spikes")
+
+        // 2. Logic Analyzer parallel bus decoder must preserve narrow high-frequency clocks inside long windows & stay synced with CSV
+        var clkPts: [ScopePoint] = []
+        var bit1Pts: [ScopePoint] = []
+        let tEnd = 1.0
+        for i in 0..<40 {
+            let t0 = Double(i) * 0.00025 // 2 kHz clock (250 µs half-period = 0.025% of 1s window)
+            let vClk = (i % 2 == 0) ? 5.0 : 0.0
+            let vB1 = ((i / 2) % 2 == 0) ? 5.0 : 0.0
+            clkPts.append(ScopePoint(timeS: t0, value: vClk))
+            bit1Pts.append(ScopePoint(timeS: t0, value: vB1))
+        }
+        clkPts.append(ScopePoint(timeS: tEnd, value: 0.0))
+        bit1Pts.append(ScopePoint(timeS: tEnd, value: 0.0))
+        let ch0 = LogicAnalyzerEngine.digitize(trace: ScopeTrace(probe: probeA, points: clkPts), family: .cmos5V)
+        let ch1 = LogicAnalyzerEngine.digitize(trace: ScopeTrace(probe: probeB, points: bit1Pts), family: .cmos5V)
+        let bus = LogicAnalyzerEngine.decodeParallelBus(channels: [ch0, ch1], lsbFirst: true)
+        XCTAssertGreaterThanOrEqual(bus.count, 30, "Parallel bus decoder must not drop 250 µs transitions inside a 1 s capture window")
+        let csv = LogicAnalyzerEngine.exportCSV(channels: [ch0, ch1], bus: bus)
+        XCTAssertTrue(csv.contains("bus_hex,bus_dec"))
+
+        // 3. NLP Wizard Matcher: "H-bridge" must route to .hBridgeMotor (not .bridgeRectifier),
+        //    and "reverse voltage protection" must route to .reversePolarity (not .hBridgeMotor)
+        if case .matched(let m, _) = CircuitDesignWizardEngine.matchNaturalLanguageGoal("H-bridge") {
+            XCTAssertEqual(m.goal, .hBridgeMotor, "\"H-bridge\" must match H-Bridge Motor Driver, not AC-to-DC Rectifier")
+        } else {
+            XCTFail("\"H-bridge\" must match .hBridgeMotor")
+        }
+        if case .matched(let m, _) = CircuitDesignWizardEngine.matchNaturalLanguageGoal("reverse voltage protection") {
+            XCTAssertEqual(m.goal, .reversePolarity, "\"reverse voltage protection\" must match Reverse-Polarity Guard")
+        } else {
+            XCTFail("\"reverse voltage protection\" must match .reversePolarity")
+        }
+
+        // 4. Buck Converter step-up diagnostic must fire when user requests Vout >= Vin - 1.0
+        var badBuck = CircuitWizardParameters()
+        badBuck.buckInputV = 5.0
+        badBuck.buckOutputV = 7.5
+        let badBuckBP = CircuitDesignWizardEngine.synthesize(goal: .buckConverter, params: badBuck)
+        XCTAssertTrue(badBuckBP.hasBlockingError, "Requesting Vout=7.5V from Vin=5V on a Buck converter must emit an error diagnostic")
+
+        // 5. JEDEC default pinouts: SOT-23 JFET = 1:drain/2:source/3:gate, DO-41 diode = 1:anode/2:cathode
+        let jfetPins = DatasheetSpecExtractor.defaultPinout(for: "njfet", package: .sot23)
+        XCTAssertEqual(jfetPins.map(\.terminalName), ["drain", "source", "gate"])
+        let do41Pins = DatasheetSpecExtractor.defaultPinout(for: "diode", package: .do41)
+        XCTAssertEqual(do41Pins.map(\.terminalName), ["anode", "cathode"])
+
+        // 6. OrderCSVImporter must not let "LCSC Part Number" steal MPN when Mfr.Part column exists
+        let tmpBin = FileManager.default.temporaryDirectory.appendingPathComponent("macelab-csv-audit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpBin) }
+        let testBin = PartsBinStore(dataDirectory: tmpBin)
+        let lcscCSV = "LCSC Part Number,Mfr.Part,Quantity,Package\nC25804,RC0805FR-0710KL,100,0805\n"
+        let summary = OrderCSVImporter.importOrderCSV(lcscCSV, into: testBin)
+        XCTAssertEqual(summary.totalUnitsAdded, 100)
+        XCTAssertTrue(summary.matchedExistingCount + summary.createdCustomCount == 1)
+        if let addedCustom = testBin.customParts.first {
+            XCTAssertEqual(addedCustom.mpn, "RC0805FR-0710KL")
+            XCTAssertEqual(addedCustom.lcscCode, "C25804")
+        }
+
+        // 7. SVGPathParser must reject non-finite overflow numbers cleanly
+        let overflowPath = SVGPathParser.parse("M 1e400 0 L 10 10")
+        XCTAssertTrue(overflowPath.boundingRect.width.isFinite && overflowPath.boundingRect.height.isFinite)
+    }
 }

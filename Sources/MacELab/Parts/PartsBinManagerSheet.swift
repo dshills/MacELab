@@ -46,16 +46,25 @@ struct PartsBinManagerSheet: View {
             ? base
             : base.filter { $0.matches(query: searchText) }
 
-        // Sort: In-Bin first (and if assigning to a component, best fit first), then alphabetical MPN
+        // Precompute fit severity & bin membership once before sorting (eliminates O(N log N * W) wire scans inside comparator)
         let netInfo = store.pcbAnalysis.netInfo
-        return searched.sorted { a, b in
-            if let comp = targetComponent {
-                let fa = RealPartFitEvaluator.evaluate(part: a, for: comp, snapshot: store.snapshot, netInfo: netInfo).severity
-                let fb = RealPartFitEvaluator.evaluate(part: b, for: comp, snapshot: store.snapshot, netInfo: netInfo).severity
-                if fa != fb { return fa < fb }
+        let fitSeverityByID: [String: RealPartFitSeverity] = {
+            guard let comp = targetComponent else { return [:] }
+            var map: [String: RealPartFitSeverity] = [:]
+            map.reserveCapacity(searched.count)
+            for part in searched {
+                map[part.id] = RealPartFitEvaluator.evaluate(part: part, for: comp, snapshot: store.snapshot, netInfo: netInfo).severity
             }
-            let aIn = binStore.isInBin(partID: a.id)
-            let bIn = binStore.isInBin(partID: b.id)
+            return map
+        }()
+        let inBinIDs = Set(searched.filter { binStore.isInBin(partID: $0.id) }.map(\.id))
+
+        return searched.sorted { a, b in
+            if let fa = fitSeverityByID[a.id], let fb = fitSeverityByID[b.id], fa != fb {
+                return fa < fb
+            }
+            let aIn = inBinIDs.contains(a.id)
+            let bIn = inBinIDs.contains(b.id)
             if aIn != bIn { return aIn && !bIn }
             return a.mpn < b.mpn
         }

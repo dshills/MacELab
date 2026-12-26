@@ -61,6 +61,7 @@ struct ProjectsLibrarySheet: View {
                 Picker("Library Section", selection: $selectedTab) {
                     ForEach(Tab.allCases) { t in Text(t.rawValue).tag(t) }
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 420)
 
@@ -212,10 +213,16 @@ struct ProjectsLibrarySheet: View {
         .padding(.vertical, 50)
     }
 
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoStandardFormatter = ISO8601DateFormatter()
+
     private func formatTimestamp(_ iso: String) -> String {
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = parser.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) {
+        if let date = Self.isoFractionalFormatter.date(from: iso) ?? Self.isoStandardFormatter.date(from: iso) {
             return date.formatted(date: .abbreviated, time: .shortened)
         }
         return iso

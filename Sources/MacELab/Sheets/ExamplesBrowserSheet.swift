@@ -212,7 +212,8 @@ struct ExamplesBrowserSheet: View {
                 Divider()
 
                 // Visual grid of example cards
-                if filteredExamples.isEmpty {
+                let visibleExamples = filteredExamples
+                if visibleExamples.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 28))
@@ -230,7 +231,7 @@ struct ExamplesBrowserSheet: View {
                 } else {
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 280), spacing: 14)], spacing: 14) {
-                            ForEach(filteredExamples) { ex in
+                            ForEach(visibleExamples) { ex in
                                 let isCurrent = store.snapshot?.example?.info.id == ex.id
                                 let isHovered = hoveredID == ex.id
                                 Button {
@@ -264,10 +265,14 @@ struct ExamplesBrowserSheet: View {
                                                             .background(
                                                                 IndustrialPCBExamples.isIndustrialExample(ex.id)
                                                                     ? Color.orange.opacity(0.92)
-                                                                    : palette.accent.opacity(0.88),
+                                                                    : palette.accent,
                                                                 in: Capsule()
                                                             )
-                                                            .foregroundStyle(.white)
+                                                            .foregroundStyle(
+                                                                IndustrialPCBExamples.isIndustrialExample(ex.id)
+                                                                    ? Color.white
+                                                                    : palette.onAccent
+                                                            )
                                                             .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
                                                     }
                                                     Spacer()
@@ -277,7 +282,7 @@ struct ExamplesBrowserSheet: View {
                                                             .padding(.horizontal, 7)
                                                             .padding(.vertical, 2.5)
                                                             .background(palette.accent, in: Capsule())
-                                                            .foregroundStyle(.white)
+                                                            .foregroundStyle(palette.onAccent)
                                                             .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
                                                     }
                                                 }

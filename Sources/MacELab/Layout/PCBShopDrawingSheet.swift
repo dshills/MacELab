@@ -17,6 +17,8 @@ struct PCBShopDrawingSheet: View {
     @State private var exportNotice: String?
     @State private var cachedResult: PCBShopDrawingResult?
     @State private var cachedPreviewImage: NSImage?
+    @State private var renderTask: Task<Void, Never>?
+    @State private var renderGeneration: UInt64 = 0
 
     private var assignedPartsByComponentID: [String: RealPartSpec] {
         var map: [String: RealPartSpec] = [:]
@@ -33,36 +35,49 @@ struct PCBShopDrawingSheet: View {
         "\(options.paper.rawValue)|\(options.scale.rawValue)|\(options.activeSheet.rawValue)|\(options.showCenterMarks)|\(options.showMountingDimensions)|\(options.showCopperGhost)|\(options.showPin1Markers)|\(options.showRefDes)|\(options.showTopMarkings)|\(options.showDetailView)|\(options.detailMagnification)|\(Int(options.detailCenterXFrac * 100))|\(Int(options.detailCenterYFrac * 100))|\(options.titleBlock.partNumber)|\(options.titleBlock.revision)|\(options.titleBlock.designer)|\(options.titleBlock.surfaceFinish)|\(options.titleBlock.ipcClass)|\(options.titleBlock.customNotes)|rev:\(store.pcbLayoutRevision)|title:\(store.documentTitle)|c:\(store.snapshot?.components.count ?? 0)|w:\(store.snapshot?.wires.count ?? 0)|rp:\(store.assignedRealParts.count)|sc:\(store.scene?.parts.count ?? 0)"
     }
 
-    private func rebuildPreview() {
-        let rendered = PCBShopDrawingEngine.render(
-            options: options,
-            sheets: [options.activeSheet],
-            documentTitle: store.documentTitle,
-            layout: store.pcbLayout,
-            snapshot: store.snapshot,
-            scene: store.scene,
-            physics: store.pcbAnalysis.physicsReport,
-            assignedRealParts: assignedPartsByComponentID
-        )
-        cachedResult = rendered
-        cachedPreviewImage = PCBShopDrawingEngine.renderPreviewImage(
-            pdfData: rendered.pdfData,
-            pageIndex: 0,
-            targetScale: 2.0
-        )
+    private func schedulePreviewRebuild(debounceMs: UInt64 = 0) {
+        renderTask?.cancel()
+        renderGeneration &+= 1
+        let targetGen = renderGeneration
+        let opts = options
+        let docTitle = store.documentTitle
+        let layout = store.pcbLayout
+        let snap = store.snapshot
+        let scene = store.scene
+        let physics = store.pcbAnalysis.physicsReport
+        let realParts = assignedPartsByComponentID
+
+        renderTask = Task {
+            if debounceMs > 0 {
+                try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+                if Task.isCancelled { return }
+            }
+            let output: (PCBShopDrawingResult, NSImage?) = await Task.detached(priority: .userInitiated) {
+                let rendered = PCBShopDrawingEngine.render(
+                    options: opts,
+                    sheets: [opts.activeSheet],
+                    documentTitle: docTitle,
+                    layout: layout,
+                    snapshot: snap,
+                    scene: scene,
+                    physics: physics,
+                    assignedRealParts: realParts
+                )
+                let preview = PCBShopDrawingEngine.renderPreviewImage(
+                    pdfData: rendered.pdfData,
+                    pageIndex: 0,
+                    targetScale: 2.0
+                )
+                return (rendered, preview)
+            }.value
+            guard !Task.isCancelled, renderGeneration == targetGen else { return }
+            cachedResult = output.0
+            cachedPreviewImage = output.1
+        }
     }
 
     var body: some View {
-        let result = cachedResult ?? PCBShopDrawingEngine.render(
-            options: options,
-            sheets: [options.activeSheet],
-            documentTitle: store.documentTitle,
-            layout: store.pcbLayout,
-            snapshot: store.snapshot,
-            scene: store.scene,
-            physics: store.pcbAnalysis.physicsReport,
-            assignedRealParts: assignedPartsByComponentID
-        )
+        let result = cachedResult
         VStack(spacing: 0) {
             // 1. Calm Top Drafting Toolbar
             topToolbar(result: result)
@@ -71,13 +86,17 @@ struct PCBShopDrawingSheet: View {
 
             // 2. Secondary Preview Zoom & Status Bar (MacCad style)
             HStack(spacing: 10) {
-                if let warn = result.warnings.first {
+                if let warn = result?.warnings.first {
                     Label(warn, systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.orange)
                         .lineLimit(1)
-                } else {
+                } else if let result {
                     Text("\(options.paper.displayLabel) · Scale \(result.scaleLabel) · \(result.drillTable.reduce(0) { $0 + $1.count }) drills · \(result.bomRows.count) BOM lines")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(options.paper.displayLabel) · Rendering engineering drawing…")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
@@ -152,7 +171,7 @@ struct PCBShopDrawingSheet: View {
                         Color.clear
                             .frame(minWidth: geo.size.width, minHeight: geo.size.height)
 
-                        if let img = cachedPreviewImage ?? PCBShopDrawingEngine.renderPreviewImage(pdfData: result.pdfData, pageIndex: 0, targetScale: 2.0) {
+                        if let img = cachedPreviewImage {
                             Image(nsImage: img)
                                 .resizable()
                                 .interpolation(.high)
@@ -189,16 +208,20 @@ struct PCBShopDrawingSheet: View {
                     options.titleBlock.partNumber = "EL-\(clean)"
                 }
             }
-            rebuildPreview()
+            schedulePreviewRebuild(debounceMs: 0)
         }
         .onChange(of: renderFingerprint) { _, _ in
-            rebuildPreview()
+            schedulePreviewRebuild(debounceMs: 90)
+        }
+        .onDisappear {
+            renderTask?.cancel()
+            renderTask = nil
         }
     }
 
     // MARK: - Top Drafting Toolbar
 
-    private func topToolbar(result: PCBShopDrawingResult) -> some View {
+    private func topToolbar(result: PCBShopDrawingResult?) -> some View {
         HStack(spacing: 10) {
             // Sheet Switcher (Fabrication | Assembly | Schematic)
             Picker("Sheet", selection: $options.activeSheet) {
@@ -305,15 +328,17 @@ struct PCBShopDrawingSheet: View {
                 }
                 Divider()
                 Button {
-                    exportSVG(result: result)
+                    if let result { exportSVG(result: result) }
                 } label: {
                     Label("Export Editable Vector SVG…", systemImage: "scribble.variable")
                 }
+                .disabled(result == nil)
                 Button {
-                    exportDXF(result: result)
+                    if let result { exportDXF(result: result) }
                 } label: {
                     Label("Export CAD DXF (mm, Named Layers)…", systemImage: "square.grid.3x3")
                 }
+                .disabled(result == nil)
             } label: {
                 Label("Export", systemImage: "square.and.arrow.up")
                     .font(.system(size: 11.5, weight: .semibold))

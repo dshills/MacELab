@@ -443,6 +443,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         var lastSevenSegLit: [String: [Bool]] = [:]
         var lastPotPositions: [String: Double] = [:]
         var lastSwitchStates: [String: Bool] = [:]
+        var lastLEDBrightnessBucket: [String: Int] = [:]
+        var lastStageBackgroundColor: NSColor?
         var lastMask: SolderMaskFinish?
         var lastThermalMode: Bool?
         var lastXRayMode: Bool?
@@ -598,21 +600,66 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             guard grid.cols >= 2 && grid.rows >= 2 else { return nil }
             let w = grid.cols * 4
             let h = grid.rows * 4
-            let img = NSImage(size: NSSize(width: w, height: h))
-            img.lockFocus()
             let maxScale = max(65.0, grid.maxTempC + 6.0)
+            let span = max(1.0, maxScale - grid.ambientC)
+            var rgba = [UInt8](repeating: 255, count: w * h * 4)
+
+            // Fast ironbow RGBA8 rasterizer (direct pixel buffer: <1 ms vs 25,600 NSRect.fill lockFocus calls)
             for py in 0..<h {
                 let yMM = (Double(py) / Double(max(1, h - 1))) * grid.heightMM
+                let rowBase = py * w * 4
                 for px in 0..<w {
                     let xMM = (Double(px) / Double(max(1, w - 1))) * grid.widthMM
                     let temp = grid.temperatureAt(xMM: xMM, yMM: yMM)
-                    let nsColor = NSColor(PCBPhysicsAnalyzer.ironbowColor(tempC: temp, minC: grid.ambientC, maxC: maxScale))
-                    nsColor.setFill()
-                    NSRect(x: px, y: h - 1 - py, width: 1, height: 1).fill()
+                    let t = min(1.0, max(0.0, (temp - grid.ambientC) / span))
+                    let r: Double
+                    let g: Double
+                    let b: Double
+                    if t < 0.25 {
+                        let u = t / 0.25
+                        r = 0.08 + u * 0.26
+                        g = 0.06 + u * 0.04
+                        b = 0.24 + u * 0.34
+                    } else if t < 0.55 {
+                        let u = (t - 0.25) / 0.30
+                        r = 0.34 + u * 0.56
+                        g = 0.10 + u * 0.12
+                        b = 0.58 - u * 0.32
+                    } else if t < 0.82 {
+                        let u = (t - 0.55) / 0.27
+                        r = 0.90 + u * 0.10
+                        g = 0.22 + u * 0.52
+                        b = 0.26 - u * 0.20
+                    } else {
+                        let u = (t - 0.82) / 0.18
+                        r = 1.0
+                        g = 0.74 + u * 0.25
+                        b = 0.06 + u * 0.78
+                    }
+                    let idx = rowBase + px * 4
+                    rgba[idx]     = UInt8(min(255, max(0, Int((r * 255.0).rounded()))))
+                    rgba[idx + 1] = UInt8(min(255, max(0, Int((g * 255.0).rounded()))))
+                    rgba[idx + 2] = UInt8(min(255, max(0, Int((b * 255.0).rounded()))))
+                    rgba[idx + 3] = 255
                 }
             }
-            img.unlockFocus()
-            return img
+
+            let data = Data(rgba)
+            guard let provider = CGDataProvider(data: data as CFData),
+                  let cgImg = CGImage(
+                    width: w,
+                    height: h,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    bytesPerRow: w * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: true,
+                    intent: .defaultIntent
+                  ) else { return nil }
+            return NSImage(cgImage: cgImg, size: NSSize(width: w, height: h))
         }
 
         func applyCameraPreset(_ preset: PCB3DCanvasView.CameraPreset, animated: Bool, in view: SCNView) {
@@ -650,9 +697,11 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
         func updateLEDs(_ brightness: [String: Double]) {
             for (id, mat) in ledMaterials {
-                let b = brightness[id] ?? 0
-                mat.emission.contents = NSColor(red: 1.0, green: 0.24, blue: 0.16, alpha: 1.0)
-                    .withAlphaComponent(CGFloat(max(0, min(1, b))))
+                let clamped = max(0, min(1, brightness[id] ?? 0))
+                let bucket = Int((clamped * 100.0).rounded())
+                if lastLEDBrightnessBucket[id] == bucket { continue }
+                lastLEDBrightnessBucket[id] = bucket
+                mat.emission.contents = NSColor(red: 1.0, green: 0.24, blue: 0.16, alpha: CGFloat(clamped))
             }
         }
 
@@ -1206,16 +1255,30 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         coord.updateCurrentFlow(layout: layout, enabled: currentFlowMode, xRayMode: xRayMode, netPeakCurrentA: netPeakCurrentA)
         coord.lastCircuitSignature = layout.circuitSignature
         coord.lastBoardDimsKey = "\(Int(layout.widthMM.rounded()))x\(Int(layout.heightMM.rounded()))"
+        coord.lastStageBackgroundColor = stageBackgroundColor
         coord.applyCameraPreset(cameraPreset, animated: false, in: view)
         coord.lastCameraToken = cameraRequestToken
         coord.applyAutoSpin(autoSpin)
         return view
     }
 
+    static func dismantleNSView(_ nsView: SCNView, coordinator: Coordinator) {
+        nsView.isPlaying = false
+        coordinator.boardRoot.removeAllActions()
+        for node in coordinator.motorShaftNodes.values { node.removeAllActions() }
+        for node in coordinator.buttonCapNodes.values { node.removeAllActions() }
+        coordinator.currentFlowRoot.childNodes.forEach { $0.removeAllActions() }
+        nsView.scene = nil
+        coordinator.scnView = nil
+    }
+
     func updateNSView(_ nsView: SCNView, context: Context) {
         let coord = context.coordinator
         coord.onSelectPart = onSelectPart
-        nsView.backgroundColor = stageBackgroundColor
+        if coord.lastStageBackgroundColor != stageBackgroundColor {
+            coord.lastStageBackgroundColor = stageBackgroundColor
+            nsView.backgroundColor = stageBackgroundColor
+        }
 
         // Incremental updates ONLY — never replaces nsView.scene or resets user camera orbit on live simulation polls!
         coord.applySolderMask(layout.solderMask, thermalMode: thermalMode, xRayMode: xRayMode, grid: thermalGrid)

@@ -21,24 +21,12 @@ struct SmartBOMSheet: View {
         )
     }
 
-    private var totalParts: Int {
-        rows.reduce(0) { $0 + $1.quantity }
-    }
-
-    private var assignedPartCount: Int {
-        rows.filter { $0.realPartID != nil }.reduce(0) { $0 + $1.quantity }
-    }
-
-    private var totalShortageUnits: Int {
-        rows.reduce(0) { $0 + $1.shortageCount }
-    }
-
-    private var estimatedBuildCostUSD: Double {
-        rows.reduce(0.0) { $0 + ($1.extendedCostUSD ?? 0) }
-    }
-
     var body: some View {
         let bomRows = rows
+        let totalParts = bomRows.reduce(0) { $0 + $1.quantity }
+        let assignedPartCount = bomRows.filter { $0.realPartID != nil }.reduce(0) { $0 + $1.quantity }
+        let totalShortageUnits = bomRows.reduce(0) { $0 + $1.shortageCount }
+        let estimatedBuildCostUSD = bomRows.reduce(0.0) { $0 + ($1.extendedCostUSD ?? 0) }
         VStack(spacing: 0) {
             // Header
             HStack(spacing: 10) {
