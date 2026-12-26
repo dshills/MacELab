@@ -452,6 +452,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         var lastCameraToken: Int = -1
         var lastAutoSpin: Bool = false
         var lastBoardMaxDim: CGFloat = 8.0
+        var transientAnimUntil: CFAbsoluteTime = 0
 
         private static func makeMat(
             _ color: NSColor,
@@ -557,9 +558,12 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                 var h = Hasher()
                 h.combine(grid.cols)
                 h.combine(grid.rows)
-                h.combine(Int((grid.maxTempC * 10).rounded()))
+                let safeMax = grid.maxTempC.isFinite ? min(max(grid.maxTempC, -100), 5000) : 25.0
+                h.combine(Int((safeMax * 10).rounded()))
                 for i in stride(from: 0, to: grid.tempsC.count, by: max(1, grid.tempsC.count / 32)) {
-                    h.combine(Int((grid.tempsC[i] * 2).rounded()))
+                    let t = grid.tempsC[i]
+                    let clamped = t.isFinite ? min(max(t, -100), 5000) : 25.0
+                    h.combine(Int((clamped * 2).rounded()))
                 }
                 return "\(grid.cols)x\(grid.rows):\(h.finalize())"
             }()
@@ -726,6 +730,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
             for node in motorShaftNodes.values { node.removeAllActions() }
             for node in buttonCapNodes.values { node.removeAllActions() }
+            lastLEDBrightnessBucket.removeAll()
             for child in boardRoot.childNodes where child !== haloNode && child !== currentFlowRoot {
                 child.removeFromParentNode()
             }
@@ -1130,7 +1135,19 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
 
         /// Spawns or clears GPU-animated glowing charge beads traveling along copper traces.
         func updateCurrentFlow(layout: PCBLayout, enabled: Bool, xRayMode: Bool, netPeakCurrentA: [String: Double]) {
-            let key = enabled ? "\(lastGeometrySignature)-\(xRayMode)" : "off"
+            let key: String = {
+                guard enabled else { return "off" }
+                var h = Hasher()
+                h.combine(lastGeometrySignature)
+                h.combine(xRayMode)
+                for k in netPeakCurrentA.keys.sorted() {
+                    let i = netPeakCurrentA[k] ?? 0
+                    let bucket = i.isFinite ? Int((min(2.0, max(0, i)) * 20.0).rounded()) : 0
+                    h.combine(k)
+                    h.combine(bucket)
+                }
+                return "\(h.finalize())"
+            }()
             guard key != lastCurrentFlowKey else { return }
             lastCurrentFlowKey = key
 
@@ -1155,7 +1172,14 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
             let beadGeom = SCNSphere(radius: 0.044)
             beadGeom.materials = [pulseMat]
 
-            let visibleTraces = layout.traces.filter { $0.points.count >= 2 && ($0.layer.isOuter || xRayMode) }
+            let hasLiveCurrents = netPeakCurrentA.values.contains { $0.isFinite && $0 > 1e-5 }
+            let visibleTraces = layout.traces.filter { tr in
+                guard tr.points.count >= 2 && (tr.layer.isOuter || xRayMode) else { return false }
+                if hasLiveCurrents {
+                    return (netPeakCurrentA[tr.netID] ?? 0) > 1e-5
+                }
+                return true
+            }
             // Cap animated traces to 90 highest-current/longest traces for crisp 60 FPS even on 121-part boards
             let ranked = visibleTraces.sorted {
                 let ia = netPeakCurrentA[$0.netID] ?? 0
@@ -1208,6 +1232,8 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
                         if let cap = buttonCapNodes[partID] {
                             let restY: CGFloat = 0.29
                             cap.removeAction(forKey: "press")
+                            transientAnimUntil = CFAbsoluteTimeGetCurrent() + 0.22
+                            view.isPlaying = true
                             let pressDown = SCNAction.move(to: SCNVector3(cap.position.x, restY - 0.07, cap.position.z), duration: 0.06)
                             let popUp = SCNAction.move(to: SCNVector3(cap.position.x, restY, cap.position.z), duration: 0.09)
                             cap.runAction(SCNAction.sequence([pressDown, popUp]), forKey: "press")
@@ -1289,7 +1315,7 @@ private struct SmoothPCBSceneKitView: NSViewRepresentable {
         coord.updateCurrentFlow(layout: layout, enabled: currentFlowMode, xRayMode: xRayMode, netPeakCurrentA: netPeakCurrentA)
         coord.applyAutoSpin(autoSpin)
         // Demand-driven rendering: 0% idle GPU when static; 60 FPS automatically during orbit, spin, flow, or motor motion!
-        let needsContinuousLoop = autoSpin || currentFlowMode || motorSpeeds.values.contains(where: { abs($0) > 1e-3 })
+        let needsContinuousLoop = autoSpin || currentFlowMode || motorSpeeds.values.contains(where: { abs($0) > 1e-3 }) || CFAbsoluteTimeGetCurrent() < coord.transientAnimUntil
         if nsView.isPlaying != needsContinuousLoop {
             nsView.isPlaying = needsContinuousLoop
         }

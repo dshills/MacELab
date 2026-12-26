@@ -2015,12 +2015,19 @@ private struct SpectrumBenchView: View {
         }
     }
 
+    private var safeSpectrumMaxFreqHz: Double {
+        if let nyq = activeResult?.nyquistHz, nyq.isFinite, nyq > 0 {
+            return nyq
+        }
+        return max(1e-9, bins.map(\.frequencyHz).filter { $0.isFinite && $0 > 0 }.max() ?? 1000.0)
+    }
+
     private func placeFrequencyCursor(atX x: CGFloat, totalWidth: CGFloat) {
         guard let resID = activeResult?.id, !bins.isEmpty else { return }
         let leftPad: CGFloat = 52
         let rightPad: CGFloat = 16
         let plotW = max(1, totalWidth - leftPad - rightPad)
-        let maxF = max(1e-9, activeResult?.nyquistHz ?? bins.map(\.frequencyHz).filter(\.isFinite).max() ?? 1000)
+        let maxF = safeSpectrumMaxFreqHz
         let frac = max(0, min(1, Double((x - leftPad) / plotW)))
         let hz = frac * maxF
         Task {
@@ -2051,7 +2058,7 @@ private struct SpectrumBenchView: View {
         let bottomPad: CGFloat = 22
         let rect = CGRect(x: leftPad, y: topPad, width: max(10, size.width - leftPad - rightPad), height: max(10, size.height - topPad - bottomPad))
 
-        let maxF = max(1e-9, activeResult?.nyquistHz ?? bins.map(\.frequencyHz).filter(\.isFinite).max() ?? 1000)
+        let maxF = safeSpectrumMaxFreqHz
         let finiteDBs = bins.map(\.db).filter { $0.isFinite && $0 > -290 }
         let peakDB = finiteDBs.max() ?? 0.0
         let minDB = max(peakDB - 120.0, (finiteDBs.min() ?? (peakDB - 100.0)) - 8.0)
@@ -2075,10 +2082,11 @@ private struct SpectrumBenchView: View {
             grid.move(to: CGPoint(x: x, y: rect.minY))
             grid.addLine(to: CGPoint(x: x, y: rect.maxY))
             let f = maxF * Double(i) / 5
+            let labelAnchor: UnitPoint = (i == 0) ? .topLeading : (i == 5 ? .topTrailing : .top)
             context.draw(
                 Text(EngineeringFormat.frequency(f, digits: 2)).font(.system(size: 9.5, design: .monospaced)).foregroundStyle(palette.instrumentMuted),
                 at: CGPoint(x: x, y: rect.maxY + 4),
-                anchor: .top
+                anchor: labelAnchor
             )
         }
         context.stroke(grid, with: .color(palette.instrumentGrid), lineWidth: 1)
@@ -2560,9 +2568,10 @@ private struct SweepBenchView: View {
         let rect = CGRect(x: leftPad, y: topPad, width: max(10, size.width - leftPad - rightPad), height: max(10, size.height - topPad - bottomPad))
         let xs = sweepPoints.map(\.x), ys = sweepPoints.map(\.y)
         let isLog = res.spacing == "logarithmic" && (xs.min() ?? 0) > 0
-        let xMin = xs.min() ?? 0, xMax = max(xMin + 1e-12, xs.max() ?? 1)
+        let xMin = xs.min() ?? 0
+        let xMax = max(xMin + max(1e-12, abs(xMin) * 1e-6), xs.max() ?? 1)
         let yRawMin = ys.min() ?? 0, yRawMax = ys.max() ?? 1
-        let ySpan = max(1e-12, yRawMax - yRawMin)
+        let ySpan = max(max(1e-12, max(abs(yRawMin), abs(yRawMax)) * 0.1), yRawMax - yRawMin)
         let yMin = yRawMin - ySpan * 0.12, yMax = yRawMax + ySpan * 0.12
         let xUnit = res.target.unit ?? ""
         let yUnit = activeProbe?.unit ?? ""
@@ -2598,10 +2607,11 @@ private struct SweepBenchView: View {
             grid.move(to: CGPoint(x: x, y: rect.minY))
             grid.addLine(to: CGPoint(x: x, y: rect.maxY))
             let xv = isLog ? exp(log(xMin) + frac * (log(xMax) - log(xMin))) : (xMin + frac * (xMax - xMin))
+            let labelAnchor: UnitPoint = (i == 0) ? .topLeading : (i == 5 ? .topTrailing : .top)
             context.draw(
                 Text(EngineeringFormat.value(xv, unit: xUnit, digits: 2)).font(.system(size: 9.5, design: .monospaced)).foregroundStyle(palette.instrumentMuted),
                 at: CGPoint(x: x, y: rect.maxY + 4),
-                anchor: .top
+                anchor: labelAnchor
             )
         }
         context.stroke(grid, with: .color(palette.instrumentGrid), lineWidth: 1)
@@ -2644,10 +2654,22 @@ private struct SweepBenchView: View {
             guard pt.values.indices.contains(gainIdx), pt.values[gainIdx].isFinite else { return nil }
             return max(-120.0, pt.values[gainIdx])
         }
-        let phases = res.points.compactMap { pt -> Double? in
-            guard pt.values.indices.contains(phaseIdx), pt.values[phaseIdx].isFinite else { return nil }
-            return pt.values[phaseIdx]
+        // Unwrap ±180° phase discontinuities so Bode phase plots smoothly without vertical zig-zag slashes
+        var unwrappedPhases: [Int: Double] = [:]
+        var prevPhase: Double?
+        var phaseOffset = 0.0
+        for (idx, pt) in res.points.enumerated() {
+            guard pt.values.indices.contains(phaseIdx), pt.values[phaseIdx].isFinite else { continue }
+            let raw = pt.values[phaseIdx]
+            if let prev = prevPhase {
+                let delta = raw - prev
+                if delta > 180.0 { phaseOffset -= 360.0 }
+                else if delta < -180.0 { phaseOffset += 360.0 }
+            }
+            prevPhase = raw
+            unwrappedPhases[idx] = raw + phaseOffset
         }
+        let phases = Array(unwrappedPhases.values)
         let gMinRaw = gains.min() ?? -40, gMaxRaw = gains.max() ?? 10
         let gSpan = max(6.0, gMaxRaw - gMinRaw)
         let gMin = gMinRaw - gSpan * 0.12, gMax = gMaxRaw + gSpan * 0.12
@@ -2663,7 +2685,7 @@ private struct SweepBenchView: View {
             return leftPad + plotW * CGFloat(frac)
         }
         func mapGainY(_ g: Double) -> CGFloat {
-            gainRect.minY + gainRect.height * CGFloat((gMax - max(gMin, g)) / max(1e-12, gMax - gMin))
+            gainRect.minY + gainRect.height * CGFloat((gMax - g) / max(1e-12, gMax - gMin))
         }
         func mapPhaseY(_ p: Double) -> CGFloat {
             phaseRect.minY + phaseRect.height * CGFloat((pMax - p) / max(1e-12, pMax - pMin))
@@ -2700,10 +2722,11 @@ private struct SweepBenchView: View {
             grid.move(to: CGPoint(x: x, y: gainRect.minY)); grid.addLine(to: CGPoint(x: x, y: gainRect.maxY))
             grid.move(to: CGPoint(x: x, y: phaseRect.minY)); grid.addLine(to: CGPoint(x: x, y: phaseRect.maxY))
             let xv = isLog ? exp(log(xMin) + frac * (log(xMax) - log(xMin))) : (xMin + frac * (xMax - xMin))
+            let labelAnchor: UnitPoint = (i == 0) ? .topLeading : (i == 5 ? .topTrailing : .top)
             context.draw(
                 Text(EngineeringFormat.frequency(xv, digits: 2)).font(.system(size: 9, design: .monospaced)).foregroundStyle(palette.instrumentMuted),
                 at: CGPoint(x: x, y: phaseRect.maxY + 3),
-                anchor: .top
+                anchor: labelAnchor
             )
         }
         context.stroke(grid, with: .color(palette.instrumentGrid), lineWidth: 1)
@@ -2743,15 +2766,15 @@ private struct SweepBenchView: View {
         var phasePath = Path()
         var gainStarted = false
         var phaseStarted = false
-        for pt in res.points {
+        for (idx, pt) in res.points.enumerated() {
             guard pt.input.isFinite else { continue }
             let sx = mapX(pt.input)
             if pt.values.indices.contains(gainIdx), pt.values[gainIdx].isFinite {
                 let gp = CGPoint(x: sx, y: mapGainY(pt.values[gainIdx]))
                 if !gainStarted { gainPath.move(to: gp); gainStarted = true } else { gainPath.addLine(to: gp) }
             }
-            if pt.values.indices.contains(phaseIdx), pt.values[phaseIdx].isFinite {
-                let pp = CGPoint(x: sx, y: mapPhaseY(pt.values[phaseIdx]))
+            if let unwrapped = unwrappedPhases[idx], unwrapped.isFinite {
+                let pp = CGPoint(x: sx, y: mapPhaseY(unwrapped))
                 if !phaseStarted { phasePath.move(to: pp); phaseStarted = true } else { phasePath.addLine(to: pp) }
             }
         }
@@ -3217,7 +3240,11 @@ private struct ExperimentTestsBenchView: View {
         }
         .padding(12)
         .onAppear { syncSelectedProbe() }
-        .onChange(of: store.snapshot?.document.generation ?? 0) { _, _ in syncSelectedProbe() }
+        .onChange(of: store.snapshot?.document.generation ?? 0) { _, _ in
+            lastResult = nil
+            lastError = nil
+            syncSelectedProbe()
+        }
         .onChange(of: probes.count) { _, _ in syncSelectedProbe() }
     }
 

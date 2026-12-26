@@ -165,8 +165,9 @@ struct ParsedSpiceModel: Equatable, Sendable, Identifiable {
         let isPowerPkg = (pkg == .dpak || pkg == .d2pak || pkg == .to220)
         let zenerFixedV: Double? = (elabKind == "zener") ? params["BV"].map { abs($0) } : nil
 
+        let safeSlug = slug.isEmpty ? "model" : slug
         return RealPartSpec(
-            id: "custom-spice-\(slug.isEmpty ? UUID().uuidString.prefix(8).lowercased() : slug)",
+            id: "custom-spice-\(safeSlug)-\(upperType.lowercased())",
             mpn: modelName,
             manufacturer: manufacturer,
             category: category,

@@ -2202,7 +2202,7 @@ struct PCBLayoutCanvasView: View {
     }
 
     private func drawEMIDomainBadges(in context: inout GraphicsContext, geom: PCBGeometry, report: PCBPhysicsReport) {
-        let compsByID = Dictionary(uniqueKeysWithValues: (store.snapshot?.components ?? []).map { ($0.id, $0) })
+        let compsByID = store.pcbAnalysis.componentsByID
         for pl in store.pcbLayout.placements {
             guard let comp = compsByID[pl.componentID],
                   let domain = report.componentDomains[pl.componentID] else { continue }

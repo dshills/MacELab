@@ -201,7 +201,7 @@ enum BreadboardBuildBookletExporter {
             ctx.addLine(to: CGPoint(x: tx, y: y + 10))
         }
         ctx.strokePath()
-        drawText("50 mm SCALE CHECK (1:1)", at: CGPoint(x: x, y: y - 7), font: .monospacedSystemFont(ofSize: 7.5, weight: .bold), color: NSColor(white: 0.25, alpha: 1))
+        drawText("50 mm SCALE CHECK (1:1)", at: CGPoint(x: x, y: y + 13), font: .monospacedSystemFont(ofSize: 7.5, weight: .bold), color: NSColor(white: 0.25, alpha: 1))
     }
 
     // MARK: - 1:1 Vector Breadboard Renderer

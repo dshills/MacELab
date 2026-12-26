@@ -10,8 +10,12 @@ final class WindowSessionRegistry {
     private var primaryOwnerID: UUID?
     private var activeTabManagers: [UUID: WorkbenchTabManager] = [:]
     private var pendingOpenURLs: [URL] = []
-    weak var lastFocusedStore: WorkbenchStore?
     weak var lastFocusedTabManager: WorkbenchTabManager?
+
+    var lastFocusedStore: WorkbenchStore? {
+        get { lastFocusedTabManager?.activeStore }
+        set { _ = newValue }
+    }
 
     func claimSlot(for windowID: UUID) -> Bool {
         if primaryOwnerID == nil {
@@ -50,11 +54,15 @@ final class WindowSessionRegistry {
     func release(windowID: UUID) {
         activeTabManagers.removeValue(forKey: windowID)
         if primaryOwnerID == windowID {
-            primaryOwnerID = nil
+            if let next = activeTabManagers.first {
+                primaryOwnerID = next.key
+                next.value.activeStore.promoteToPrimaryCookie()
+            } else {
+                primaryOwnerID = nil
+            }
         }
         if lastFocusedTabManager == nil || !activeTabManagers.values.contains(where: { $0 === lastFocusedTabManager }) {
             lastFocusedTabManager = activeTabManagers.values.first
-            lastFocusedStore = lastFocusedTabManager?.activeStore
         }
     }
 
@@ -70,6 +78,7 @@ final class WindowSessionRegistry {
 /// Value-type snapshot of the active tab's command state so macOS Menu Bar items
 /// (`Undo ⌘Z`, `Redo ⇧⌘Z`, Pause, Split, Focus, Appearance) update immediately when `WorkbenchStore` mutates.
 struct FocusedCommandState: Equatable {
+    let tabCount: Int
     let canvasMode: WorkspaceCanvasMode
     let canUndoSchematic: Bool
     let canRedoSchematic: Bool
@@ -139,6 +148,7 @@ private struct ObservedWorkbenchSceneHost: View {
 
     private var commandState: FocusedCommandState {
         FocusedCommandState(
+            tabCount: tabManager.tabs.count,
             canvasMode: store.canvasMode,
             canUndoSchematic: store.snapshot?.canUndo == true,
             canRedoSchematic: store.snapshot?.canRedo == true,
@@ -237,19 +247,21 @@ private struct MacELabCommands: Commands {
             Button("Open .elab File in Current Tab…") { store?.openElabFilePanel() }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
             Divider()
-            Button("Close Tab") {
-                if let mgr = tabManager {
+            let tabCount = cmdState?.tabCount ?? (tabManager?.tabs.count ?? 1)
+            Button(tabCount > 1 ? "Close Tab" : "Close Window") {
+                if let mgr = tabManager, mgr.tabs.count > 1 {
                     mgr.closeTab(mgr.activeTabID)
+                } else {
+                    NSApp.keyWindow?.performClose(nil)
                 }
             }
             .keyboardShortcut("w", modifiers: .command)
-            .disabled((tabManager?.tabs.count ?? 0) <= 1)
             Button("Previous Tab") { tabManager?.selectPreviousTab() }
                 .keyboardShortcut("[", modifiers: [.command, .shift])
-                .disabled((tabManager?.tabs.count ?? 0) <= 1)
+                .disabled(tabCount <= 1)
             Button("Next Tab") { tabManager?.selectNextTab() }
                 .keyboardShortcut("]", modifiers: [.command, .shift])
-                .disabled((tabManager?.tabs.count ?? 0) <= 1)
+                .disabled(tabCount <= 1)
             Divider()
             Menu("Open Recent") {
                 if recentStore.items.isEmpty {

@@ -63,18 +63,18 @@ enum PhysicalNetlistHelper {
             }
         }
 
-        // Identify GND net (connected to any ground component) and primary supply net (connected to positive of DC source/battery)
+        // Pass 1: Identify GND net (connected to any ground component)
         var groundNet: String?
+        for comp in snap.components where comp.kind == "ground" {
+            for t in comp.terminals {
+                if let n = termToNet["\(comp.id).\(t)"] { groundNet = n }
+            }
+        }
+        // Pass 2: Identify primary positive supply net (excluding GND so split-rail V_NEG.positive->GND never hijacks supplyNet!)
         var supplyNet: String?
-        for comp in snap.components {
-            if comp.kind == "ground" {
-                for t in comp.terminals {
-                    if let n = termToNet["\(comp.id).\(t)"] { groundNet = n }
-                }
-            } else if comp.kind == "dc-source" || comp.kind == "battery" {
-                if let n = termToNet["\(comp.id).positive"] ?? termToNet["\(comp.id).1"] {
-                    if supplyNet == nil { supplyNet = n }
-                }
+        for comp in snap.components where comp.kind == "dc-source" || comp.kind == "battery" {
+            if let n = termToNet["\(comp.id).positive"] ?? termToNet["\(comp.id).1"], n != groundNet {
+                if supplyNet == nil { supplyNet = n }
             }
         }
 
@@ -1719,8 +1719,11 @@ enum PCBDrcEngine {
             }
         }
 
-        // 3c. Through-Hole Via Manufacturing & Clearance Checks (size, board edge, via-to-via, via-to-foreign-trace, via-to-foreign-pad)
-        var viaHits = 0
+        // 3c. Through-Hole Via Manufacturing & Clearance Checks (size, board edge, mounting holes, via-via, via-trace, via-pad)
+        var viaViaHits = 0
+        var viaTraceHits = 0
+        var viaPadHits = 0
+        var viaMountHits = 0
         for (vIdx, via) in layout.vias.enumerated() {
             let vPt = PCBPointMM(x: via.xMM, y: via.yMM)
             if via.drillMM + 0.005 < rules.minViaDrillMM || via.outerMM + 0.005 < rules.minViaOuterMM {
@@ -1744,13 +1747,29 @@ enum PCBDrcEngine {
                     componentID: nil
                 ))
             }
+            for mh in mountCorners {
+                if hypot(vPt.x - mh.x, vPt.y - mh.y) < 1.6 + via.outerMM * 0.5 + minClearanceMM {
+                    viaMountHits += 1
+                    if viaMountHits <= 3 {
+                        violations.append(PCBDrcViolation(
+                            code: "via-mounting-keepout",
+                            severity: "error",
+                            title: "Via \(via.id) (\(via.netID)) collides with M3 mounting hole",
+                            action: "Move via \(via.id) outside the corner M3 mounting hole keepout.",
+                            locationMM: vPt,
+                            componentID: nil
+                        ))
+                    }
+                    break
+                }
+            }
             for j in (vIdx + 1)..<layout.vias.count {
                 let other = layout.vias[j]
                 guard via.netID != other.netID else { continue }
                 let minDist = (via.outerMM + other.outerMM) * 0.5 + minClearanceMM
                 if hypot(via.xMM - other.xMM, via.yMM - other.yMM) < minDist {
-                    viaHits += 1
-                    if viaHits <= 3 {
+                    viaViaHits += 1
+                    if viaViaHits <= 3 {
                         violations.append(PCBDrcViolation(
                             code: "via-clearance",
                             severity: "error",
@@ -1770,8 +1789,8 @@ enum PCBDrcEngine {
                 }
                 for k in 0..<(tr.points.count - 1) {
                     if PCBAutoLayoutEngine.distToSegment(p: vPt, a: tr.points[k], b: tr.points[k + 1]) < req {
-                        viaHits += 1
-                        if viaHits <= 3 {
+                        viaTraceHits += 1
+                        if viaTraceHits <= 3 {
                             violations.append(PCBDrcViolation(
                                 code: "via-trace-clearance",
                                 severity: "error",
@@ -1792,8 +1811,8 @@ enum PCBDrcEngine {
                 if PhysicalNetlistHelper.segmentToPadEdgeDistance(
                     a: vPt, b: vPt, padPt: pad.pt, hw: pad.hw, hh: pad.hh, isSMD: pad.isSMD
                 ) < viaPadReq {
-                    viaHits += 1
-                    if viaHits <= 3 {
+                    viaPadHits += 1
+                    if viaPadHits <= 3 {
                         violations.append(PCBDrcViolation(
                             code: "via-pad-clearance",
                             severity: "error",

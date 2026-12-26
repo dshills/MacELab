@@ -61,11 +61,14 @@ enum RealPartAutoAssigner {
                 var score = 0.0
                 let fit = RealPartFitEvaluator.evaluate(part: part, for: comp, snapshot: snap, netInfo: netInfo)
 
+                // Never auto-assign an electrically overloaded part
+                if fit.severity == .overload { continue }
+
                 switch fit.severity {
                 case .excellent:     score += 1000
                 case .valueMismatch: score += 350
                 case .tight:         score += 120
-                case .overload:      score -= 6000
+                case .overload:      continue
                 }
 
                 // Mounting preference (SMD-first by default)
@@ -79,16 +82,15 @@ enum RealPartAutoAssigner {
                     score += 310
                 }
 
-                // Value matching for passives & fixed-voltage parts (resistors, capacitors, inductors, zeners, regulators)
+                // Value matching for passives & fixed-voltage parts (reject grossly mismatched fixed values)
                 if let targetVal = comp.value, targetVal > 0, let partVal = part.fixedValue, partVal > 0 {
                     let relDiff = abs(partVal - targetVal) / targetVal
-                    let logDiff = abs(log10(partVal / targetVal))
+                    let maxAllowedRelDiff = (normalizedKind.contains("regulator") || normalizedKind == "zener") ? 0.08 : 0.20
+                    if relDiff > maxAllowedRelDiff { continue }
                     if relDiff <= 0.05 {
                         score += 520 // Exact or within 5% E24 tolerance
-                    } else if relDiff <= 0.15 {
-                        score += 240 // Close E12/E24 step
                     } else {
-                        score -= 950 + logDiff * 1800
+                        score += 240 // Close E12/E24 step
                     }
                 }
 

@@ -1492,6 +1492,7 @@ enum PCBPhysicsAnalyzer {
 
         // Thermal vias increase local vertical heat conduction into B.Cu heatsink
         for v in thermalVias {
+            guard v.xMM.isFinite, v.yMM.isFinite else { continue }
             let cx = max(0, min(cols - 1, Int((v.xMM / cellW).rounded())))
             let cy = max(0, min(rows - 1, Int((v.yMM / cellH).rounded())))
             sinkBoost[cy * cols + cx] += 0.35

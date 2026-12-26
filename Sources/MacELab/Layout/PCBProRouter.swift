@@ -461,24 +461,39 @@ enum PCBAStarRouter {
         topo: PCBTopologyPlan
     ) -> PCBLayout {
         let padIndex = PCB45Miter.buildPadIndex(layout: layout, snapshot: snapshot, netInfo: netInfo)
-        let baseUnrouted = PCBAutoLayoutEngine.computeRatsnest(layout: layout, snapshot: snapshot, precomputedNetInfo: netInfo).count
+        var currentUnrouted = PCBAutoLayoutEngine.computeRatsnest(layout: layout, snapshot: snapshot, precomputedNetInfo: netInfo).count
         let smoothed = smoothTraces(layout, snapshot: snapshot, topo: topo, padIndex: padIndex)
-        var result = PCBAutoLayoutEngine.computeRatsnest(layout: smoothed, snapshot: snapshot, precomputedNetInfo: netInfo).count <= baseUnrouted ? smoothed : layout
+        var result = layout
+        if smoothed.traces != layout.traces {
+            let smoothedUnrouted = PCBAutoLayoutEngine.computeRatsnest(layout: smoothed, snapshot: snapshot, precomputedNetInfo: netInfo).count
+            if smoothedUnrouted <= currentUnrouted {
+                result = smoothed
+                currentUnrouted = smoothedUnrouted
+            }
+        }
 
-        let preViaUnrouted = PCBAutoLayoutEngine.computeRatsnest(layout: result, snapshot: snapshot, precomputedNetInfo: netInfo).count
         let (viaOptLayout, rawEliminated) = eliminateRedundantVias(result, snapshot: snapshot, netInfo: netInfo, topo: topo, padIndex: padIndex)
         let eliminatedVias: Int
-        if PCBAutoLayoutEngine.computeRatsnest(layout: viaOptLayout, snapshot: snapshot, precomputedNetInfo: netInfo).count <= preViaUnrouted {
-            result = viaOptLayout
-            eliminatedVias = rawEliminated
+        if rawEliminated > 0 {
+            let viaUnrouted = PCBAutoLayoutEngine.computeRatsnest(layout: viaOptLayout, snapshot: snapshot, precomputedNetInfo: netInfo).count
+            if viaUnrouted <= currentUnrouted {
+                result = viaOptLayout
+                currentUnrouted = viaUnrouted
+                eliminatedVias = rawEliminated
+            } else {
+                eliminatedVias = 0
+            }
         } else {
             eliminatedVias = 0
         }
 
-        let preMeanderUnrouted = PCBAutoLayoutEngine.computeRatsnest(layout: result, snapshot: snapshot, precomputedNetInfo: netInfo).count
         let meandered = matchDifferentialAndBusLengths(result, snapshot: snapshot, topo: topo, padIndex: padIndex)
-        if PCBAutoLayoutEngine.computeRatsnest(layout: meandered, snapshot: snapshot, precomputedNetInfo: netInfo).count <= preMeanderUnrouted {
-            result = meandered
+        if meandered.traces != result.traces {
+            let meanderUnrouted = PCBAutoLayoutEngine.computeRatsnest(layout: meandered, snapshot: snapshot, precomputedNetInfo: netInfo).count
+            if meanderUnrouted <= currentUnrouted {
+                result = meandered
+                currentUnrouted = meanderUnrouted
+            }
         }
 
         result = addSMDFanoutVias(result, snapshot: snapshot, netInfo: netInfo, topo: topo, padIndex: padIndex)

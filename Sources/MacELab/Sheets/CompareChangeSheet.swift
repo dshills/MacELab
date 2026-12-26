@@ -11,6 +11,8 @@ struct CompareChangeSheet: View {
     @State private var result: CompareChangeResponse?
     @State private var errorMessage: String?
     @State private var isRunning = false
+    @State private var isApplying = false
+    @State private var compareTask: Task<Void, Never>?
 
     private var part: ComponentModel? {
         store.snapshot?.components.first(where: { $0.id == partID })
@@ -115,10 +117,12 @@ struct CompareChangeSheet: View {
                 Spacer()
                 Button("Discard Trial") { dismiss() }
                 Button("Keep Trial Value") {
-                    guard let compared = result else { return }
+                    guard !isApplying, !isRunning, let compared = result else { return }
                     let appliedVal = compared.trial.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !appliedVal.isEmpty else { return }
+                    isApplying = true
                     Task {
+                        defer { isApplying = false }
                         let applied = await store.runCommand("component.set", params: [
                             "id": .string(partID),
                             "value": .string(appliedVal)
@@ -127,11 +131,15 @@ struct CompareChangeSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(result == nil)
+                .disabled(result == nil || isRunning || isApplying)
             }
         }
         .padding(18)
         .frame(width: 680)
+        .onDisappear {
+            compareTask?.cancel()
+            compareTask = nil
+        }
         .onChange(of: trialValueText) { _, newText in
             if let r = result, r.trial.trimmingCharacters(in: .whitespacesAndNewlines) != newText.trimmingCharacters(in: .whitespacesAndNewlines) {
                 result = nil
@@ -152,21 +160,27 @@ struct CompareChangeSheet: View {
             errorMessage = "Enter a valid positive duration in ms."
             return
         }
+        compareTask?.cancel()
         let durMs = min(max(rawDur, 0.001), 60_000.0)
+        let requestedVal = trialValueText.trimmingCharacters(in: .whitespacesAndNewlines)
         isRunning = true
         errorMessage = nil
-        Task {
+        compareTask = Task {
             defer { isRunning = false }
             do {
-                result = try await client.compareChange(
+                let res = try await client.compareChange(
                     part: partID,
-                    value: trialValueText.trimmingCharacters(in: .whitespaces),
+                    value: requestedVal,
                     probe: selectedProbeID,
                     durationS: max(1e-6, durMs / 1000.0),
                     revision: guards.revision,
                     generation: guards.generation
                 )
+                guard !Task.isCancelled,
+                      trialValueText.trimmingCharacters(in: .whitespacesAndNewlines) == requestedVal else { return }
+                result = res
             } catch {
+                guard !Task.isCancelled && !(error is CancellationError) else { return }
                 errorMessage = error.localizedDescription
             }
         }
@@ -178,11 +192,12 @@ struct CompareChangeSheet: View {
         let leftPad: CGFloat = 54, rightPad: CGFloat = 14, topPad: CGFloat = 8, bottomPad: CGFloat = 20
         let rect = CGRect(x: leftPad, y: topPad, width: max(10, size.width - leftPad - rightPad), height: max(10, size.height - topPad - bottomPad))
 
-        let tMin = allRows.map(\.timeS).min() ?? 0
-        let tMax = max(tMin + 1e-9, allRows.map(\.timeS).max() ?? 1)
-        let vals = allRows.compactMap(\.values.first)
+        let finiteTimes = allRows.map(\.timeS).filter(\.isFinite)
+        let tMin = finiteTimes.min() ?? 0
+        let tMax = max(tMin + 1e-9, finiteTimes.max() ?? 1)
+        let vals = allRows.compactMap(\.values.first).filter(\.isFinite)
         let vRawMin = vals.min() ?? 0, vRawMax = vals.max() ?? 1
-        let span = max(1e-9, vRawMax - vRawMin)
+        let span = max(max(1e-9, max(abs(vRawMin), abs(vRawMax)) * 1e-6), vRawMax - vRawMin)
         let vMin = vRawMin - span * 0.12, vMax = vRawMax + span * 0.12
 
         var grid = Path()

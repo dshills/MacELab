@@ -453,20 +453,23 @@ extension CircuitDesignWizardEngine {
         let useSchottky = params.protUseSchottky
 
         let vDrop = useSchottky ? 0.32 : 0.70
-        let vLoad = max(0.5, vs - vDrop)
-        let rlIdeal = vLoad / (loadMA / 1000.0)
+        let rFuse = 10.0
+        let vAfterDiode = max(0.5, vs - vDrop)
+        let rlIdeal = max(22.0, vAfterDiode / (loadMA / 1000.0) - rFuse)
         let rl = pickStandardResistor(
             near: rlIdeal, minOhms: 22, maxOhms: 2_200,
             preferBin: params.preferPartsInBin, preferSMD: params.preferSMD,
             allParts: allParts, binQuantities: binQuantities
         )
-        let actualMA = (vLoad / rl) * 1000.0
+        let actualA = vAfterDiode / (rFuse + rl)
+        let actualMA = actualA * 1000.0
+        let vLoad = actualA * rl
         let diodePowerMW = vDrop * actualMA
 
         let dKind = useSchottky ? "schottky" : "diode"
         let dRP = matchRealPart(kind: dKind, targetValue: nil, minPowerW: max(0.25, diodePowerMW / 500.0), minVoltageV: vs * 2.5, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
         let zRP = matchRealPart(kind: "zener", targetValue: clampV, minPowerW: 0.5, minVoltageV: clampV, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
-        let rfRP = matchRealPart(kind: "resistor", targetValue: 10, minPowerW: 0.5, minVoltageV: vs, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
+        let rfRP = matchRealPart(kind: "resistor", targetValue: rFuse, minPowerW: max(0.25, actualA * actualA * rFuse * 1.5), minVoltageV: vs, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
         let rlRP = matchRealPart(kind: "resistor", targetValue: rl, minPowerW: (vLoad * vLoad / rl) * 1.5, minVoltageV: vs, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
         let cRP = matchRealPart(kind: "capacitor", targetValue: 10e-6, minPowerW: 0, minVoltageV: clampV * 1.5, preferSMD: params.preferSMD, preferBin: params.preferPartsInBin, allParts: allParts, binQuantities: binQuantities)
 
@@ -511,11 +514,12 @@ extension CircuitDesignWizardEngine {
         // Predicted Plot: Vout vs Vin sweep from −12 V (reverse) to +16 V (surge)
         var outPts: [(Double, Double)] = []
         var rawPts: [(Double, Double)] = []
+        let dividerRatio = rl / (rl + rFuse)
         for i in 0...56 {
             let x = Double(i) / 56.0
             let vIn = -12.0 + x * 28.0
             rawPts.append((x, vIn))
-            let vOut = vIn <= vDrop ? 0.0 : min(clampV, vIn - vDrop)
+            let vOut = vIn <= vDrop ? 0.0 : min(clampV, (vIn - vDrop) * dividerRatio)
             outPts.append((x, vOut))
         }
         let plot = WizardPredictedPlot(

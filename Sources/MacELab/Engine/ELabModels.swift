@@ -111,6 +111,7 @@ struct CommandEnvelope: Codable, Sendable {
     let duplicate: Bool?
     let revision: UInt64?
     let result: JSONValue?
+    let snapshotResult: WorkbenchSnapshot?
     let error: CommandFailure?
     let help: DiagnosticHelp?
     let workspace: WorkspaceInfo?
@@ -123,6 +124,50 @@ struct CommandEnvelope: Codable, Sendable {
         case version, id, duplicate, revision, result, error, help, workspace, agent, scene
         case instanceID = "instance_id"
         case sceneToken = "scene_token"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version)
+        id = try c.decodeIfPresent(String.self, forKey: .id)
+        duplicate = try c.decodeIfPresent(Bool.self, forKey: .duplicate)
+        revision = try c.decodeIfPresent(UInt64.self, forKey: .revision)
+        error = try c.decodeIfPresent(CommandFailure.self, forKey: .error)
+        help = try c.decodeIfPresent(DiagnosticHelp.self, forKey: .help)
+        workspace = try c.decodeIfPresent(WorkspaceInfo.self, forKey: .workspace)
+        agent = try c.decodeIfPresent(AgentStatus.self, forKey: .agent)
+        scene = try c.decodeIfPresent(SceneModel.self, forKey: .scene)
+        instanceID = try c.decodeIfPresent(String.self, forKey: .instanceID)
+        sceneToken = try c.decodeIfPresent(String.self, forKey: .sceneToken)
+        // When the backend attaches a SceneModel, `result` is a WorkbenchSnapshot: decode directly off-MainActor
+        // instead of double-decoding via JSONValue -> Data -> WorkbenchSnapshot on @MainActor!
+        if scene != nil, let snap = try? c.decodeIfPresent(WorkbenchSnapshot.self, forKey: .result) {
+            snapshotResult = snap
+            result = nil
+        } else {
+            snapshotResult = nil
+            result = try c.decodeIfPresent(JSONValue.self, forKey: .result)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(version, forKey: .version)
+        try c.encodeIfPresent(id, forKey: .id)
+        try c.encodeIfPresent(duplicate, forKey: .duplicate)
+        try c.encodeIfPresent(revision, forKey: .revision)
+        if let snapshotResult {
+            try c.encode(snapshotResult, forKey: .result)
+        } else {
+            try c.encodeIfPresent(result, forKey: .result)
+        }
+        try c.encodeIfPresent(error, forKey: .error)
+        try c.encodeIfPresent(help, forKey: .help)
+        try c.encodeIfPresent(workspace, forKey: .workspace)
+        try c.encodeIfPresent(agent, forKey: .agent)
+        try c.encodeIfPresent(scene, forKey: .scene)
+        try c.encodeIfPresent(instanceID, forKey: .instanceID)
+        try c.encodeIfPresent(sceneToken, forKey: .sceneToken)
     }
 }
 
@@ -947,7 +992,7 @@ struct ScopeStatistics: Codable, Identifiable, Equatable, Sendable {
     let acRMS: Double?
     let peakToPeak: Double?
 
-    var id: String { probeID ?? probe?.id ?? UUID().uuidString }
+    var id: String { probeID ?? probe?.id ?? "stat-\(count ?? 0)-\(min ?? 0)-\(max ?? 0)-\(mean ?? 0)" }
 
     var effectivePeakToPeak: Double? {
         if let pp = peakToPeak, pp.isFinite { return pp }

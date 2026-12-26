@@ -370,7 +370,10 @@ struct WizardPredictedTrace: Equatable, Sendable {
     let points: [(x: Double, y: Double)] // Normalized x in [0, 1], y in physical units
 
     static func == (lhs: WizardPredictedTrace, rhs: WizardPredictedTrace) -> Bool {
-        lhs.label == rhs.label && lhs.style == rhs.style && lhs.points.count == rhs.points.count
+        lhs.label == rhs.label
+            && lhs.style == rhs.style
+            && lhs.points.count == rhs.points.count
+            && lhs.points.elementsEqual(rhs.points) { $0.x == $1.x && $0.y == $1.y }
     }
 }
 
@@ -386,6 +389,8 @@ struct WizardPredictedPlot: Equatable, Sendable {
     static func == (lhs: WizardPredictedPlot, rhs: WizardPredictedPlot) -> Bool {
         lhs.title == rhs.title && lhs.xAxisLabel == rhs.xAxisLabel && lhs.yAxisUnit == rhs.yAxisUnit
             && lhs.yMin == rhs.yMin && lhs.yMax == rhs.yMax && lhs.traces == rhs.traces
+            && lhs.highlightPoint?.x == rhs.highlightPoint?.x
+            && lhs.highlightPoint?.y == rhs.highlightPoint?.y
             && lhs.highlightPoint?.label == rhs.highlightPoint?.label
     }
 }
@@ -412,8 +417,19 @@ struct WizardPartSpec: Identifiable, Equatable, Sendable {
     let matchedInBinQty: Int
 
     static func == (lhs: WizardPartSpec, rhs: WizardPartSpec) -> Bool {
-        lhs.id == rhs.id && lhs.kind == rhs.kind && lhs.valueString == rhs.valueString
+        lhs.id == rhs.id && lhs.kind == rhs.kind && lhs.roleTitle == rhs.roleTitle
+            && lhs.valueString == rhs.valueString && lhs.numericValue == rhs.numericValue
+            && lhs.valueUnit == rhs.valueUnit && lhs.displayValue == rhs.displayValue
             && lhs.position == rhs.position && lhs.rotationDeg == rhs.rotationDeg
+            && lhs.switchClosed == rhs.switchClosed && lhs.wiperPosition == rhs.wiperPosition
+            && lhs.photodiodeLightUW == rhs.photodiodeLightUW
+            && lhs.sineConfig?.ampV == rhs.sineConfig?.ampV
+            && lhs.sineConfig?.offsetV == rhs.sineConfig?.offsetV
+            && lhs.sineConfig?.freqHz == rhs.sineConfig?.freqHz
+            && lhs.pulseConfig?.highV == rhs.pulseConfig?.highV
+            && lhs.pulseConfig?.lowV == rhs.pulseConfig?.lowV
+            && lhs.pulseConfig?.freqHz == rhs.pulseConfig?.freqHz
+            && lhs.pulseConfig?.dutyPct == rhs.pulseConfig?.dutyPct
             && lhs.matchedRealPart?.id == rhs.matchedRealPart?.id && lhs.matchedInBinQty == rhs.matchedInBinQty
     }
 }
@@ -634,7 +650,9 @@ enum CircuitDesignWizardEngine {
                 detail: "No wizard for battery chargers, solar MPPT, or DC-AC inverters yet — try Constant-Current Driver or Buck Step-Down."
             ),
             UnsupportedTopic(
-                matches: hasExactWord(["counter", "flipflop", "latch", "register", "adder", "multiplexer", "decoder", "7segment"]) || hasPhrase(["flip flop", "flip-flop", "shift register", "seven segment", "7-segment", "logic gate"]),
+                matches: hasExactWord(["counter", "flipflop", "latch", "register", "multiplexer", "decoder", "7segment"])
+                    || (hasExactWord(["adder"]) && !hasExactWord(["opamp", "analog", "voltage", "signal", "audio", "inverting"]) && !hasPhrase(["op-amp", "op amp"]))
+                    || hasPhrase(["flip flop", "flip-flop", "shift register", "seven segment", "7-segment", "logic gate", "half adder", "full adder", "binary adder"]),
                 label: "Sequential / Combinational Logic",
                 exampleHint: "Counter",
                 closest: [.timer555Blinker],
@@ -835,7 +853,8 @@ enum CircuitDesignWizardEngine {
         if sigRelay { scores[.relayDriver, default: 0] += 24; scores[.bjtSwitch, default: 0] -= 10; scores[.mosfetDriver, default: 0] -= 8 }
 
         // 21. Photodiode TIA
-        if sigPhotodiode { scores[.photodiodeTIA, default: 0] += 24; scores[.darkSensorLight, default: 0] -= 8; scores[.opampGain, default: 0] -= 8 }
+        if sigPhotodiode { scores[.photodiodeTIA, default: 0] += 24; scores[.darkSensorLight, default: 0] -= 8; scores[.opampGain, default: 0] -= 10 }
+        if sigOpAmp && sigPhotodiode { scores[.photodiodeTIA, default: 0] += 12; scores[.opampGain, default: 0] -= 10 }
 
         // 22. RLC Band-Pass
         if sigBandpass { scores[.rlcBandpass, default: 0] += 24; scores[.rcFilter, default: 0] -= 10 }
@@ -846,10 +865,11 @@ enum CircuitDesignWizardEngine {
 
         // 24. Op-Amp Unity Buffer
         if sigUnityBuffer && !sigEmitterFollower { scores[.opampBuffer, default: 0] += 18 }
-        if sigOpAmp && sigUnityBuffer { scores[.opampBuffer, default: 0] += 12; scores[.opampGain, default: 0] -= 12 }
+        if sigOpAmp && sigUnityBuffer { scores[.opampBuffer, default: 0] += 12; scores[.opampGain, default: 0] -= 14 }
 
         // 25. Op-Amp Audio Mixer / Summing
-        if sigMixer { scores[.opampSumming, default: 0] += 24; scores[.opampGain, default: 0] -= 8 }
+        if sigMixer { scores[.opampSumming, default: 0] += 24; scores[.opampGain, default: 0] -= 10 }
+        if sigOpAmp && sigMixer { scores[.opampSumming, default: 0] += 12; scores[.opampGain, default: 0] -= 10 }
 
         // Rank all goals
         let ranked = scores

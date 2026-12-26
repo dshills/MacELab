@@ -307,6 +307,8 @@ final class WorkbenchStore: ObservableObject {
     private var lastGeneration: UInt64?
     private var lastSyncedLayoutStamp: (generation: UInt64, commandRev: UInt64)?
     private var lastPCBPhysicsRefreshTime: TimeInterval = 0
+    private var cachedLightweightNetInfo: (key: String, value: PhysicalNetInfo)?
+    private static let layoutSaveQueue = DispatchQueue(label: "com.dshills.macelab.layout-save", qos: .utility)
     private var consecutivePollFailures: Int = 0
     private var inFlightBootstrap: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
@@ -694,10 +696,11 @@ final class WorkbenchStore: ObservableObject {
                     expectedRevision: snapshot?.commandRevision,
                     expectedGeneration: snapshot?.document.generation
                 )
+                guard !isDetached && !Task.isCancelled else { return nil }
                 if let scene = env.scene,
-                   let resultVal = env.result,
-                   let data = try? JSONEncoder().encode(resultVal),
-                   let nextSnap = try? JSONDecoder().decode(WorkbenchSnapshot.self, from: data) {
+                   let nextSnap = env.snapshotResult ?? env.result.flatMap({
+                       (try? JSONEncoder().encode($0)).flatMap { try? JSONDecoder().decode(WorkbenchSnapshot.self, from: $0) }
+                   }) {
                     let synth = StateEnvelope(
                         state: nextSnap,
                         workspace: env.workspace ?? workspace,
@@ -716,16 +719,18 @@ final class WorkbenchStore: ObservableObject {
                 }
                 return env
             } catch let ELabClientError.commandError(code, _, _) where code == "conflict" && attempt == 0 {
+                guard !isDetached && !Task.isCancelled else { return nil }
                 // Refresh once and retry cleanly ONLY if the document generation is unchanged.
                 await pollOnce(force: true)
                 if let expectedGen = observedGen, snapshot?.document.generation == expectedGen {
                     continue
                 }
-                if !silentError {
+                if !silentError && !isDetached {
                     notify("The circuit changed before this action could run. Please try again.", isError: true)
                 }
                 return nil
             } catch {
+                guard !isDetached && !Task.isCancelled && !(error is CancellationError) else { return nil }
                 if !silentError {
                     notify(error.localizedDescription, isError: true)
                 }
@@ -781,9 +786,21 @@ final class WorkbenchStore: ObservableObject {
         return issues
     }
 
+    /// Lightweight cached netlist info independent of full PCB DRC/physics (fast for Schematic Inspector).
+    var netInfo: PhysicalNetInfo {
+        let snap = snapshot
+        let key = "\(snap?.document.generation ?? 0)|\(snap?.commandRevision ?? 0)|\(snap?.electricalRevision ?? 0)|\(snap?.components.count ?? 0)|\(snap?.wires.count ?? 0)"
+        if let cached = cachedLightweightNetInfo, cached.key == key {
+            return cached.value
+        }
+        let info = PhysicalNetlistHelper.buildNetInfo(from: snap)
+        cachedLightweightNetInfo = (key, info)
+        return info
+    }
+
     var breadboardBuildPlan: BreadboardBuildPlan {
         let snap = snapshot
-        let key = "\(breadboardLayoutRevision)|\(breadboardLayout.circuitSignature)|\(snap?.components.count ?? 0)|\(snap?.wires.count ?? 0)"
+        let key = "\(breadboardLayoutRevision)|\(breadboardLayout.circuitSignature)|\(snap?.document.generation ?? 0)|\(snap?.commandRevision ?? 0)|\(snap?.components.count ?? 0)|\(snap?.wires.count ?? 0)"
         if let cached = cachedBreadboardBuildPlan, cached.key == key {
             return cached.value
         }
@@ -1660,9 +1677,11 @@ final class WorkbenchStore: ObservableObject {
     }
 
     func toggleProbe(_ probeID: String) {
+        guard !isViewingLocalIndustrialPCB else { return }
         let previous = commandQueueTail
-        let ticket = Task<CommandEnvelope?, Never> { @MainActor in
+        let ticket = Task<CommandEnvelope?, Never> { @MainActor [weak self] in
             if let previous { await previous.value }
+            guard let self, !self.isDetached && !Task.isCancelled else { return nil }
             if self.isViewingRecording {
                 var selected = self.snapshot?.recording?.scope.selected ?? []
                 if let idx = selected.firstIndex(of: probeID) {
@@ -1926,33 +1945,71 @@ final class WorkbenchStore: ObservableObject {
         }
     }
 
+    /// Serializes project/file/import/export operations onto `commandQueueTail` while bracketing `isBusy`,
+    /// preventing races with live 15 Hz polls or concurrent commands and syncing out of Industrial PCB mode first.
+    @discardableResult
+    private func enqueueSerializedOperation<T>(
+        exitIndustrialPCB: Bool = false,
+        defaultValue: T,
+        _ body: @escaping @MainActor (ELabClient) async -> T
+    ) async -> T {
+        let previous = commandQueueTail
+        let ticket = Task<T, Never> { @MainActor [weak self] in
+            if let previous { await previous.value }
+            guard let self, !self.isDetached && !Task.isCancelled, let client = self.client else { return defaultValue }
+            self.busyCount += 1
+            self.isBusy = true
+            defer {
+                self.busyCount = max(0, self.busyCount - 1)
+                self.isBusy = self.busyCount > 0
+            }
+            if exitIndustrialPCB && self.isViewingLocalIndustrialPCB {
+                self.isViewingLocalIndustrialPCB = false
+                self.optimizingIndustrialSignature = nil
+                self.isOptimizingPCB = false
+                self.forceAcceptNextBackendEnvelope = true
+                await self.pollOnce(force: true)
+            }
+            guard !self.isDetached && !Task.isCancelled else { return defaultValue }
+            return await body(client)
+        }
+        commandQueueTail = Task<Void, Never> { @MainActor in
+            _ = await ticket.value
+        }
+        return await ticket.value
+    }
+
     @discardableResult
     func performProjectSave(name: String, existingID: String?) async -> Bool {
         if isViewingLocalIndustrialPCB {
             notify("Industrial PCB references are read-only; export Gerbers, BOM, or Shop Drawings instead.", isError: false)
             return false
         }
-        await commandQueueTail?.value
-        guard let client, let guards = currentGuards else { return false }
-        do {
-            let env = try await client.projectAction(
-                action: "save",
-                id: existingID,
-                name: name,
-                revision: guards.revision,
-                generation: guards.generation
-            )
-            applyEnvelope(env, forceFit: false)
-            savePhysicalLayouts()
-            await refreshProjects()
-            if let savedID = env.workspace?.projectID ?? existingID {
-                RecentCircuitsStore.shared.recordLibraryProject(id: savedID, name: name)
+        return await enqueueSerializedOperation(exitIndustrialPCB: false, defaultValue: false) { client in
+            guard let guards = self.currentGuards else { return false }
+            do {
+                let env = try await client.projectAction(
+                    action: "save",
+                    id: existingID,
+                    name: name,
+                    revision: guards.revision,
+                    generation: guards.generation
+                )
+                guard !self.isDetached else { return false }
+                self.applyEnvelope(env, forceFit: false)
+                self.savePhysicalLayouts()
+                await self.refreshProjects()
+                if let savedID = env.workspace?.projectID ?? existingID {
+                    RecentCircuitsStore.shared.recordLibraryProject(id: savedID, name: name)
+                }
+                self.notify("Saved “\(name)”")
+                return true
+            } catch {
+                if !self.isDetached && !(error is CancellationError) {
+                    self.notify(error.localizedDescription, isError: true)
+                }
+                return false
             }
-            notify("Saved “\(name)”")
-            return true
-        } catch {
-            notify(error.localizedDescription, isError: true)
-            return false
         }
     }
 
@@ -1962,52 +2019,56 @@ final class WorkbenchStore: ObservableObject {
             message: "Your current circuit has unsaved changes. It will be archived in Recovery History before opening."
         ) { [weak self] in
             guard let self else { return }
-            await self.commandQueueTail?.value
-            guard let client = self.client, let guards = self.currentGuards else { return }
-            do {
-                let env = try await client.projectAction(
-                    action: isRecovery ? "recover" : "open",
-                    id: entry.id,
-                    discard: true,
-                    checkpoint: entry.checkpoint ?? false,
-                    sha256: entry.sha256,
-                    revision: guards.revision,
-                    generation: guards.generation
-                )
-                if self.isViewingLocalIndustrialPCB {
-                    self.isViewingLocalIndustrialPCB = false
-                    self.optimizingIndustrialSignature = nil
-                    self.isOptimizingPCB = false
-                    self.forceAcceptNextBackendEnvelope = true
+            await self.enqueueSerializedOperation(exitIndustrialPCB: true, defaultValue: ()) { client in
+                guard let guards = self.currentGuards else { return }
+                do {
+                    let env = try await client.projectAction(
+                        action: isRecovery ? "recover" : "open",
+                        id: entry.id,
+                        discard: true,
+                        checkpoint: entry.checkpoint ?? false,
+                        sha256: entry.sha256,
+                        revision: guards.revision,
+                        generation: guards.generation
+                    )
+                    guard !self.isDetached else { return }
+                    self.applyEnvelope(env, forceFit: true)
+                    await self.refreshProjects()
+                    self.activeModal = nil
+                    if !isRecovery {
+                        RecentCircuitsStore.shared.recordLibraryProject(id: entry.id, name: entry.name)
+                    }
+                    self.notify(isRecovery ? "Recovered copy of “\(entry.name)”" : "Opened “\(entry.name)”")
+                } catch {
+                    if !self.isDetached && !(error is CancellationError) {
+                        self.notify(error.localizedDescription, isError: true)
+                    }
                 }
-                self.applyEnvelope(env, forceFit: true)
-                await self.refreshProjects()
-                self.activeModal = nil
-                if !isRecovery {
-                    RecentCircuitsStore.shared.recordLibraryProject(id: entry.id, name: entry.name)
-                }
-                self.notify(isRecovery ? "Recovered copy of “\(entry.name)”" : "Opened “\(entry.name)”")
-            } catch {
-                self.notify(error.localizedDescription, isError: true)
             }
         }
     }
 
     func setProjectTrashed(_ entry: ProjectEntry, trashed: Bool) async {
-        await commandQueueTail?.value
-        guard let client, let guards = currentGuards else { return }
-        do {
-            let env = try await client.projectAction(
-                action: trashed ? "trash" : "untrash",
-                id: entry.id,
-                revision: guards.revision,
-                generation: guards.generation
-            )
-            applyEnvelope(env, forceFit: false)
-            await refreshProjects()
-            notify(trashed ? "Moved “\(entry.name)” to Trash" : "Restored “\(entry.name)”")
-        } catch {
-            notify(error.localizedDescription, isError: true)
+        await enqueueSerializedOperation(exitIndustrialPCB: false, defaultValue: ()) { client in
+            guard let guards = self.currentGuards else { return }
+            do {
+                let env = try await client.projectAction(
+                    action: trashed ? "trash" : "untrash",
+                    id: entry.id,
+                    revision: guards.revision,
+                    generation: guards.generation
+                )
+                guard !self.isDetached else { return }
+                if !self.isViewingLocalIndustrialPCB {
+                    self.applyEnvelope(env, forceFit: false)
+                }
+                await self.refreshProjects()
+                self.notify(trashed ? "Moved “\(entry.name)” to Trash" : "Restored “\(entry.name)”")
+            } catch {
+                if !self.isDetached && !(error is CancellationError) {
+                    self.notify(error.localizedDescription, isError: true)
+                }
+            }
         }
     }
 
@@ -2035,29 +2096,29 @@ final class WorkbenchStore: ObservableObject {
             message: "Your current circuit has unsaved changes. A recovery copy will be archived before importing."
         ) { [weak self] in
             guard let self else { return }
-            await self.commandQueueTail?.value
-            guard let client = self.client, let guards = self.currentGuards else { return }
-            do {
-                let data = try Data(contentsOf: url)
-                _ = try await client.uploadProject(
-                    data: data,
-                    name: url.lastPathComponent,
-                    discard: true,
-                    revision: guards.revision,
-                    generation: guards.generation
-                )
-                if self.isViewingLocalIndustrialPCB {
-                    self.isViewingLocalIndustrialPCB = false
-                    self.optimizingIndustrialSignature = nil
-                    self.isOptimizingPCB = false
-                    self.forceAcceptNextBackendEnvelope = true
+            await self.enqueueSerializedOperation(exitIndustrialPCB: true, defaultValue: ()) { client in
+                guard let guards = self.currentGuards else { return }
+                do {
+                    let data = try await Task.detached(priority: .userInitiated) {
+                        try Data(contentsOf: url)
+                    }.value
+                    _ = try await client.uploadProject(
+                        data: data,
+                        name: url.lastPathComponent,
+                        discard: true,
+                        revision: guards.revision,
+                        generation: guards.generation
+                    )
+                    guard !self.isDetached else { return }
+                    await self.pollOnce(force: true)
+                    self.fitRequestCounter += 1
+                    RecentCircuitsStore.shared.recordFile(url: url)
+                    self.notify("Opened \(url.lastPathComponent)")
+                } catch {
+                    if !self.isDetached && !(error is CancellationError) {
+                        self.notify(error.localizedDescription, isError: true)
+                    }
                 }
-                await self.pollOnce(force: true)
-                self.fitRequestCounter += 1
-                RecentCircuitsStore.shared.recordFile(url: url)
-                self.notify("Opened \(url.lastPathComponent)")
-            } catch {
-                self.notify(error.localizedDescription, isError: true)
             }
         }
     }
@@ -2107,15 +2168,20 @@ final class WorkbenchStore: ObservableObject {
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
-            await commandQueueTail?.value
-            guard let client, let guards = currentGuards else { return }
-            do {
-                let data = try await client.downloadArtifact(kind: kind, id: id, revision: guards.revision, generation: guards.generation)
-                try data.write(to: url, options: .atomic)
-                await pollOnce(force: true)
-                notify("Exported \(url.lastPathComponent)")
-            } catch {
-                notify(error.localizedDescription, isError: true)
+            await enqueueSerializedOperation(exitIndustrialPCB: false, defaultValue: ()) { client in
+                guard let guards = self.currentGuards else { return }
+                do {
+                    let data = try await client.downloadArtifact(kind: kind, id: id, revision: guards.revision, generation: guards.generation)
+                    try await Task.detached(priority: .userInitiated) {
+                        try data.write(to: url, options: .atomic)
+                    }.value
+                    guard !self.isDetached else { return }
+                    self.notify("Exported \(url.lastPathComponent)")
+                } catch {
+                    if !self.isDetached && !(error is CancellationError) {
+                        self.notify(error.localizedDescription, isError: true)
+                    }
+                }
             }
         }
     }
@@ -2126,35 +2192,49 @@ final class WorkbenchStore: ObservableObject {
             return
         }
         Task {
-            await commandQueueTail?.value
-            guard let client, let guards = currentGuards else { return }
-            do {
-                let data = try await client.downloadArtifact(kind: kind, id: id, revision: guards.revision, generation: guards.generation)
-                let stagedURL = try NativeShareService.stageFile(data: data, suggestedFilename: defaultFilename)
-                if !NativeShareService.present(fileURL: stagedURL) {
-                    notify("Staged \(stagedURL.lastPathComponent) for sharing")
+            await enqueueSerializedOperation(exitIndustrialPCB: false, defaultValue: ()) { client in
+                guard let guards = self.currentGuards else { return }
+                do {
+                    let data = try await client.downloadArtifact(kind: kind, id: id, revision: guards.revision, generation: guards.generation)
+                    guard !self.isDetached else { return }
+                    let stagedURL = try NativeShareService.stageFile(data: data, suggestedFilename: defaultFilename)
+                    if !NativeShareService.present(fileURL: stagedURL) {
+                        self.notify("Staged \(stagedURL.lastPathComponent) for sharing")
+                    }
+                } catch {
+                    if !self.isDetached && !(error is CancellationError) {
+                        self.notify(error.localizedDescription, isError: true)
+                    }
                 }
-            } catch {
-                notify(error.localizedDescription, isError: true)
             }
         }
     }
 
     func importResultFilePanel(kind: String) {
+        if isViewingLocalIndustrialPCB {
+            notify("Switch to a live simulated circuit before importing Sweep or Recording results.", isError: false)
+            return
+        }
         let panel = NSOpenPanel()
         panel.title = kind == "sweep" ? "Import Exported Sweep JSON" : "Import Exported Recording JSON"
         panel.allowedContentTypes = [.json]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
-            await commandQueueTail?.value
-            guard let client, let guards = currentGuards else { return }
-            do {
-                let data = try Data(contentsOf: url)
-                _ = try await client.importResult(kind: kind, data: data, revision: guards.revision, generation: guards.generation)
-                await pollOnce(force: true)
-                notify("Imported \(url.lastPathComponent)")
-            } catch {
-                notify(error.localizedDescription, isError: true)
+            await enqueueSerializedOperation(exitIndustrialPCB: false, defaultValue: ()) { client in
+                guard let guards = self.currentGuards else { return }
+                do {
+                    let data = try await Task.detached(priority: .userInitiated) {
+                        try Data(contentsOf: url)
+                    }.value
+                    _ = try await client.importResult(kind: kind, data: data, revision: guards.revision, generation: guards.generation)
+                    guard !self.isDetached else { return }
+                    await self.pollOnce(force: true)
+                    self.notify("Imported \(url.lastPathComponent)")
+                } catch {
+                    if !self.isDetached && !(error is CancellationError) {
+                        self.notify(error.localizedDescription, isError: true)
+                    }
+                }
             }
         }
     }
@@ -2443,7 +2523,11 @@ final class WorkbenchStore: ObservableObject {
             pcb: pcbLayout,
             realParts: assignedRealParts.isEmpty ? nil : assignedRealParts
         )
-        PhysicalLayoutStorage.save(bundle: bundle, key: layoutStorageKey, dataDirectory: engineManager.dataDirectory)
+        let key = layoutStorageKey
+        let dir = engineManager.dataDirectory
+        Self.layoutSaveQueue.async {
+            PhysicalLayoutStorage.save(bundle: bundle, key: key, dataDirectory: dir)
+        }
     }
 
     // MARK: - Real Parts Assignment & Live ELab Solver Sync

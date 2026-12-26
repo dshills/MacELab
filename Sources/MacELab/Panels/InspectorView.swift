@@ -114,6 +114,9 @@ private struct InspectTabContent: View {
             .onChange(of: store.snapshot?.pulseTimings) { _, _ in
                 if syncedComponentID == comp.id { syncFields(for: comp) }
             }
+            .onChange(of: store.snapshot?.transientSettings) { _, _ in
+                if syncedComponentID == comp.id { syncFields(for: comp) }
+            }
         } else if let wire = store.selectedWire {
             wireInspector(wire)
         } else {
@@ -315,6 +318,8 @@ private struct InspectTabContent: View {
             sineFreq = EngineeringFormat.frequency(s.frequencyHz)
             sineOffset = EngineeringFormat.value(s.offsetV, unit: "V")
             sinePhase = String(format: "%g", s.phaseDeg ?? 0)
+        } else {
+            sineAmp = ""; sineFreq = ""; sineOffset = ""; sinePhase = "0"
         }
         if let p = comp.pulse {
             pulseLow = EngineeringFormat.value(p.lowV, unit: "V")
@@ -323,15 +328,27 @@ private struct InspectTabContent: View {
             pulseLowS = EngineeringFormat.time(p.lowS)
             pulseRiseS = EngineeringFormat.time(p.riseS)
             pulseFallS = EngineeringFormat.time(p.fallS)
+        } else {
+            pulseLow = ""; pulseHigh = ""; pulseHighS = ""; pulseLowS = ""; pulseRiseS = ""; pulseFallS = ""
         }
         if comp.kind == "pulse-source" {
             if let timing = store.snapshot?.pulseTimings?.first(where: { $0.id == comp.id }) {
-                idealPulseFreq = timing.frequencyText ?? "10 Hz"
-                idealPulseDuty = timing.dutyText ?? "50"
+                idealPulseFreq = timing.frequencyText
+                    ?? timing.frequencyHz.map { EngineeringFormat.frequency($0) }
+                    ?? "10 Hz"
+                idealPulseDuty = timing.dutyText
+                    ?? timing.dutyPercent.map { String(format: "%.1f", $0) }
+                    ?? "50"
             } else if let ts = store.snapshot?.transientSettings, let h = ts.highSeconds, let l = ts.lowSeconds, (h + l) > 0 {
                 idealPulseFreq = EngineeringFormat.frequency(1.0 / (h + l))
                 idealPulseDuty = String(format: "%.1f", 100.0 * h / (h + l))
+            } else {
+                idealPulseFreq = "10 Hz"
+                idealPulseDuty = "50"
             }
+        } else {
+            idealPulseFreq = ""
+            idealPulseDuty = ""
         }
         if comp.kind == "photodiode" {
             photodiodeUW = comp.device?["photodiode"]?["incident_light_uw"]?.doubleValue ?? 10.0
@@ -521,7 +538,7 @@ private struct InspectTabContent: View {
                 ComponentPinoutAndSafetyCard(
                     component: comp,
                     snapshot: store.snapshot,
-                    netInfo: store.pcbAnalysis.netInfo,
+                    netInfo: store.netInfo,
                     realPart: assigned,
                     palette: palette
                 )
@@ -1532,23 +1549,32 @@ private struct DocumentTabContent: View {
                         Canvas { context, size in
                             let peaks = store.audioWaveformPeaks
                             let count = peaks.count
-                            guard count > 0 else { return }
-                            let barW = max(1.5, (size.width - 12) / CGFloat(count))
+                            guard count > 0, size.width > 12 else { return }
+                            let stepX = (size.width - 12) / CGFloat(count)
+                            let strokeW = max(1.0, min(stepX * 0.65, 3.0))
                             let midY = size.height / 2
                             let maxHalfH = size.height * 0.40
+                            var playedPath = Path()
+                            var unplayedPath = Path()
                             for (i, amp) in peaks.enumerated() {
-                                let x = 6 + CGFloat(i) * barW + barW * 0.5
+                                let x = 6 + CGFloat(i) * stepX + stepX * 0.5
                                 let h = max(2, CGFloat(amp) * maxHalfH)
                                 let frac = Double(i) / Double(max(1, count - 1))
                                 let played = store.isPlayingAudio && frac <= store.audioPlayheadProgress
-                                var bar = Path()
-                                bar.move(to: CGPoint(x: x, y: midY - h))
-                                bar.addLine(to: CGPoint(x: x, y: midY + h))
-                                context.stroke(
-                                    bar,
-                                    with: .color(played ? palette.warning : palette.accent.opacity(0.85)),
-                                    style: StrokeStyle(lineWidth: max(1.5, barW * 0.62), lineCap: .round)
-                                )
+                                if played {
+                                    playedPath.move(to: CGPoint(x: x, y: midY - h))
+                                    playedPath.addLine(to: CGPoint(x: x, y: midY + h))
+                                } else {
+                                    unplayedPath.move(to: CGPoint(x: x, y: midY - h))
+                                    unplayedPath.addLine(to: CGPoint(x: x, y: midY + h))
+                                }
+                            }
+                            let style = StrokeStyle(lineWidth: strokeW, lineCap: .round)
+                            if !unplayedPath.isEmpty {
+                                context.stroke(unplayedPath, with: .color(palette.accent.opacity(0.85)), style: style)
+                            }
+                            if !playedPath.isEmpty {
+                                context.stroke(playedPath, with: .color(palette.warning), style: style)
                             }
                             if store.isPlayingAudio {
                                 let px = 6 + (size.width - 12) * CGFloat(store.audioPlayheadProgress)

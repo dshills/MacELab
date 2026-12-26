@@ -8,6 +8,7 @@ struct RecordDialogSheet: View {
     @State private var stepText = "0"
     @State private var inputMode = ""
     @State private var capInitialText = ""
+    @State private var isStarting = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -48,6 +49,7 @@ struct RecordDialogSheet: View {
                     startCapture()
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(isStarting)
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -70,6 +72,7 @@ struct RecordDialogSheet: View {
     }
 
     private func startCapture() {
+        guard !isStarting else { return }
         var params: [String: JSONValue] = [:]
         let durTrim = durationText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !durTrim.isEmpty {
@@ -90,10 +93,15 @@ struct RecordDialogSheet: View {
         if !capTrim.isEmpty {
             let lower = capTrim.lowercased()
             let isMilli = lower.hasSuffix("mv")
-            let numericPart = lower
-                .replacingOccurrences(of: "mv", with: "")
-                .replacingOccurrences(of: "v", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped: Substring
+            if isMilli {
+                stripped = lower.dropLast(2)
+            } else if lower.hasSuffix("v") {
+                stripped = lower.dropLast(1)
+            } else {
+                stripped = Substring(lower)
+            }
+            let numericPart = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
             if let rawNum = Double(numericPart), rawNum.isFinite {
                 params["initial_voltage_v"] = .number(isMilli ? rawNum * 1e-3 : rawNum)
             } else {
@@ -101,7 +109,9 @@ struct RecordDialogSheet: View {
                 return
             }
         }
+        isStarting = true
         Task {
+            defer { isStarting = false }
             let res = await store.runCommand("simulation.verify", params: params, toastMessage: "Recording started")
             if res != nil {
                 dismiss()

@@ -9,6 +9,7 @@ struct SaveProjectSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = ""
+    @State private var isSaving = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -28,7 +29,7 @@ struct SaveProjectSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button(isCopy ? "Save Copy" : "Save Project") { save() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(isSaving || name.trimmingCharacters(in: .whitespaces).isEmpty)
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -44,11 +45,15 @@ struct SaveProjectSheet: View {
     }
 
     private func save() {
+        guard !isSaving else { return }
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
+        isSaving = true
         let existingID = isCopy ? nil : store.workspace.projectID
         Task {
-            if await store.performProjectSave(name: trimmed, existingID: existingID) {
+            let ok = await store.performProjectSave(name: trimmed, existingID: existingID)
+            isSaving = false
+            if ok {
                 dismiss()
             }
         }

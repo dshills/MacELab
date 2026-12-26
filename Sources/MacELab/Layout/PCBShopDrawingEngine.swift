@@ -1947,8 +1947,15 @@ enum PCBShopDrawingEngine {
                     detailLabels.append((comp.id, CGPoint(x: c.x, y: body.maxY + 2.0)))
                 }
 
-                // 2. Crisp un-broken copper traces
+                // 2. Crisp un-broken copper traces (AABB-culled to Detail A viewport for faster & leaner PDF/SVG/DXF)
+                let viewHalfW = Double(inner.width * 0.5 / max(0.01, magPxPerMM))
+                let viewHalfH = Double(inner.height * 0.5 / max(0.01, magPxPerMM))
+                let vMinX = centerMM.x - viewHalfW, vMaxX = centerMM.x + viewHalfW
+                let vMinY = centerMM.y - viewHalfH, vMaxY = centerMM.y + viewHalfH
                 for tr in layout.traces where tr.points.count >= 2 {
+                    let b = tr.aabb
+                    let pad = tr.widthMM * 0.5 + 0.5
+                    guard b.maxX + pad >= vMinX && b.minX - pad <= vMaxX && b.maxY + pad >= vMinY && b.minY - pad <= vMaxY else { continue }
                     let style = tr.layer == .backCopper ? BlueprintColors.copperBack : (tr.layer == .frontCopper ? BlueprintColors.copperFront : BlueprintColors.copperInner)
                     let scaled = PCBDrawingVectorPage.StrokeStyleSpec(r: style.r, g: style.g, b: style.b, a: 0.78, width: max(0.85, CGFloat(tr.widthMM) * magPxPerMM), dash: [])
                     canvas.strokePolyline(tr.points.map(dPt), closed: false, style: scaled)
@@ -2302,7 +2309,7 @@ enum PCBShopDrawingEngine {
                     emitLine(pts[i], pts[(i + 1) % pts.count], layerName: layerName, clip: clip)
                 }
             case .circleStroke(let center, let rad, _), .circleFill(let center, let rad, _):
-                if let clip, !clip.insetBy(dx: -rad, dy: -rad).contains(center) { continue }
+                if let clip, !clip.contains(center) { continue }
                 dxf.append(contentsOf: [
                     "0", "CIRCLE",
                     "8", layerName,

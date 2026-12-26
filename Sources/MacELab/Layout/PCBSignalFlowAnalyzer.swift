@@ -270,7 +270,7 @@ enum PCBSignalFlowAnalyzer {
                     guard let n = netOf(bd.id, t), n != gndNet else { continue }
                     let peers = peerComponents(on: n, excluding: bd.id).map(\.id).filter { !barrierDeviceIDs.contains($0) }
                     let tl = t.lowercased()
-                    if tl.contains("prim") || tl.contains("anode") || tl.contains("cathode") || tl.contains("led") || tl.hasPrefix("p") {
+                    if tl.contains("prim") || tl.contains("anode") || tl.contains("cathode") || tl.contains("led") || tl == "p1" || tl == "p2" || tl.hasPrefix("pri") {
                         priSeeds.formUnion(peers)
                     } else {
                         secSeeds.formUnion(peers)

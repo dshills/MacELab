@@ -4014,5 +4014,44 @@ final class MacELabTests: XCTestCase {
         // 7. SVGPathParser must reject non-finite overflow numbers cleanly
         let overflowPath = SVGPathParser.parse("M 1e400 0 L 10 10")
         XCTAssertTrue(overflowPath.boundingRect.width.isFinite && overflowPath.boundingRect.height.isFinite)
+
+        // 8. Pass 2: NLP matcher allows "op-amp voltage adder" -> .opampSumming (not blocked by digital adder topic)
+        if case .matched(let m, _) = CircuitDesignWizardEngine.matchNaturalLanguageGoal("op-amp voltage adder") {
+            XCTAssertEqual(m.goal, .opampSumming, "\"op-amp voltage adder\" must route to Op-Amp Audio Mixer / Summing")
+        } else {
+            XCTFail("\"op-amp voltage adder\" must match .opampSumming")
+        }
+
+        // 9. Pass 2: ReversePolarity accounts for RFUSE (10 Ohm) series drop in output voltage
+        var revP = CircuitWizardParameters()
+        revP.protSupplyV = 5.0
+        revP.protLoadMA = 200.0
+        revP.protUseSchottky = true
+        let revBP = CircuitDesignWizardEngine.synthesize(goal: .reversePolarity, params: revP)
+        if let rlPart = revBP.parts.first(where: { $0.id == "RL" }), let rl = rlPart.numericValue {
+            let expectedVOut = (5.0 - 0.32) * rl / (rl + 10.0)
+            XCTAssertTrue(revBP.predictedPlot.traces.contains { tr in
+                tr.points.contains { $0.y <= expectedVOut + 0.35 }
+            }, "Reverse polarity predicted plot must reflect RFUSE series voltage drop")
+        }
+
+        // 10. Pass 2: WizardPredictedTrace Equatable must compare actual (x, y) coordinates, not just count
+        let wt1 = WizardPredictedTrace(label: "V", style: .primary, points: [(0, 1), (1, 2)])
+        let wt2 = WizardPredictedTrace(label: "V", style: .primary, points: [(0, 1), (1, 5)])
+        XCTAssertNotEqual(wt1, wt2)
+
+        // 11. Pass 2: SpiceModelImporter disambiguates custom IDs by model type while staying deterministic for in-place edits
+        let spiceModels = SpiceModelParser.parseAll("""
+        .MODEL QPAIR NPN(BF=200 IS=1e-14 VAF=100)
+        .MODEL QPAIR PNP(BF=180 IS=1e-14 VAF=90)
+        """)
+        XCTAssertEqual(spiceModels.count, 2)
+        if spiceModels.count == 2 {
+            let npnSpec = spiceModels[0].toRealPartSpec(packageCode: .sot23)
+            let npnEdited = spiceModels[0].toRealPartSpec(packageCode: .to92)
+            let pnpSpec = spiceModels[1].toRealPartSpec(packageCode: .sot23)
+            XCTAssertEqual(npnSpec.id, npnEdited.id, "Editing same SPICE model must keep deterministic ID")
+            XCTAssertNotEqual(npnSpec.id, pnpSpec.id, "Distinct SPICE device types sharing a model name must not collide")
+        }
     }
 }

@@ -874,6 +874,7 @@ struct CircuitDesignWizardSheet: View {
                 Text("LDO (1.1 V dropout)").tag(true)
                 Text("Classic 78xx (2.0 V dropout)").tag(false)
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
 

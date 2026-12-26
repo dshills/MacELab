@@ -1076,10 +1076,10 @@ struct BreadboardCanvasView: View {
                         selectedJumperID = nil
                         if let comp = store.pcbAnalysis.componentsByID[hitPart.componentID] {
                             if store.snapshot?.selected == comp.id {
-                                if comp.kind == "switch" {
+                                if comp.kind == "switch" || comp.kind == "spdt-switch" {
                                     store.toggleSwitch(comp.id)
                                     return
-                                } else if comp.kind == "pushbutton" || comp.kind == "bouncing-pushbutton" {
+                                } else if comp.kind == "pushbutton" || comp.kind == "bouncing-pushbutton" || comp.kind == "button" {
                                     store.pulseButton(comp.id)
                                     return
                                 }
@@ -1109,10 +1109,35 @@ struct BreadboardCanvasView: View {
     }
 
     private func hitTestJumper(at point: CGPoint, geom: BreadboardCameraGeometry) -> String? {
+        let hitDistSq: CGFloat = 8.5 * 8.5
         for j in store.breadboardLayout.jumpers.reversed() {
-            let pts = jumperArcPoints(j, geom: geom, steps: 14)
-            for p in pts {
-                if hypot(point.x - p.x, point.y - p.y) <= 8.5 { return j.id }
+            let ax = geom.boardX(forCol: j.from.col), ay = CGFloat(j.from.pitchY)
+            let bx = geom.boardX(forCol: j.to.col), by = CGFloat(j.to.pitchY)
+            let dist = hypot(bx - ax, by - ay)
+            let isShortRail = (j.from.isPowerRail || j.to.isPowerRail) && dist <= 4.5
+            let archZ: CGFloat = isShortRail ? 0.55 : min(2.4, max(0.75, dist * 0.13 + 0.55))
+
+            // Fast screen-space AABB reject using endpoints and arc apex (zero heap allocations)
+            let pStart = geom.project(bx: ax, by: ay, bz: 0)
+            let pEnd = geom.project(bx: bx, by: by, bz: 0)
+            let pMid = geom.project(bx: (ax + bx) * 0.5, by: (ay + by) * 0.5, bz: archZ)
+            let minX = min(pStart.x, min(pEnd.x, pMid.x)) - 12
+            let maxX = max(pStart.x, max(pEnd.x, pMid.x)) + 12
+            let minY = min(pStart.y, min(pEnd.y, pMid.y)) - 12
+            let maxY = max(pStart.y, max(pEnd.y, pMid.y)) + 12
+            guard point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY else { continue }
+
+            var prev = pStart
+            for s in 1...12 {
+                let t = CGFloat(s) / 12.0
+                let curr = geom.project(bx: ax + (bx - ax) * t, by: ay + (by - ay) * t, bz: sin(t * .pi) * archZ)
+                let vx = curr.x - prev.x, vy = curr.y - prev.y
+                let lenSq = vx * vx + vy * vy
+                let proj = lenSq > 1e-6 ? max(0, min(1, ((point.x - prev.x) * vx + (point.y - prev.y) * vy) / lenSq)) : 0
+                let dx = point.x - (prev.x + vx * proj)
+                let dy = point.y - (prev.y + vy * proj)
+                if dx * dx + dy * dy <= hitDistSq { return j.id }
+                prev = curr
             }
         }
         return nil
@@ -1949,22 +1974,18 @@ struct BreadboardCameraGeometry {
         let cx = boardX(forCol: col)
         guard abs(bPt.x - cx) <= 0.55 else { return nil }
 
-        let candidates: [(BreadboardHole, CGFloat)] = [
-            (BreadboardHole(zone: .topPlus, col: col, row: 0), -8.0),
-            (BreadboardHole(zone: .topMinus, col: col, row: 0), -7.0),
-            (BreadboardHole(zone: .bottomPlus, col: col, row: 0), 7.0),
-            (BreadboardHole(zone: .bottomMinus, col: col, row: 0), 8.0)
-        ] + (0..<5).map { (BreadboardHole(zone: .upperStrip, col: col, row: $0), CGFloat(-5 + $0)) }
-          + (0..<5).map { (BreadboardHole(zone: .lowerStrip, col: col, row: $0), CGFloat(1 + $0)) }
-
-        var best: (BreadboardHole, CGFloat)?
-        for (h, hy) in candidates {
-            let d = abs(bPt.y - hy)
-            if d <= 0.48 && (best == nil || d < best!.1) {
-                best = (h, d)
-            }
+        // O(1) zero-allocation board-Y lookup
+        let ry = Int(bPt.y.rounded())
+        guard abs(bPt.y - CGFloat(ry)) <= 0.48 else { return nil }
+        switch ry {
+        case -8:     return BreadboardHole(zone: .topPlus, col: col, row: 0)
+        case -7:     return BreadboardHole(zone: .topMinus, col: col, row: 0)
+        case -5 ... -1: return BreadboardHole(zone: .upperStrip, col: col, row: ry + 5)
+        case 1 ... 5:   return BreadboardHole(zone: .lowerStrip, col: col, row: ry - 1)
+        case 7:      return BreadboardHole(zone: .bottomPlus, col: col, row: 0)
+        case 8:      return BreadboardHole(zone: .bottomMinus, col: col, row: 0)
+        default:     return nil
         }
-        return best?.0
     }
 }
 

@@ -30,6 +30,9 @@ actor ELabClient {
         self.baseURL = baseURL
         let config = URLSessionConfiguration.ephemeral
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 120
         self.session = URLSession(configuration: config)
@@ -92,17 +95,19 @@ actor ELabClient {
     }
 
     private func captureCookie(from response: HTTPURLResponse) {
+        var stringHeaders: [String: String] = [:]
         for (k, v) in response.allHeaderFields {
-            if let key = k as? String, key.lowercased() == "set-cookie", let value = v as? String {
-                if let range = value.range(of: "elab-workspace=") {
-                    let rest = value[range.upperBound...]
-                    let token = String(rest.prefix { $0 != ";" }).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !token.isEmpty && token != workspaceCookieValue {
-                        workspaceCookieValue = token
-                        if let cookieFileURL {
-                            try? token.write(to: cookieFileURL, atomically: true, encoding: .utf8)
-                        }
-                    }
+            if let key = k as? String, let val = v as? String {
+                stringHeaders[key] = val
+            }
+        }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: response.url ?? baseURL)
+        if let wsCookie = cookies.first(where: { $0.name == "elab-workspace" }) {
+            let token = wsCookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty && token != workspaceCookieValue {
+                workspaceCookieValue = token
+                if let cookieFileURL {
+                    try? token.write(to: cookieFileURL, atomically: true, encoding: .utf8)
                 }
             }
         }
@@ -167,7 +172,8 @@ actor ELabClient {
         if let storageError { items.append(.init(name: "storage_error", value: storageError)) }
         if let agentEnabled { items.append(.init(name: "agent_enabled", value: agentEnabled ? "true" : "false")) }
 
-        let req = try makeRequest(path: "api/state", query: items)
+        var req = try makeRequest(path: "api/state", query: items)
+        req.timeoutInterval = 5
         let (data, http) = try await performRaw(req)
         if http.statusCode == 304 { return nil }
         return try decoder.decode(StateEnvelope.self, from: data)
